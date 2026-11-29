@@ -47,8 +47,8 @@ pub use crypto::Cipher;
 pub use decision_history::{DecisionEntry, DecisionHistoryRepo};
 pub use diesel_dualdb::DualConnection;
 pub use downloads::{
-    DownloadJob, DownloadJobRepo, DownloadJobStatus, DownloadProgress, ImportState, NewDownloadJob,
-    QueueMove,
+    DownloadJob, DownloadJobRepo, DownloadJobStatus, DownloadProgress, ImportState, MediaQueue,
+    NewDownloadJob, QueueMove,
 };
 pub use history::{HistoryCounts, HistoryCursor, HistoryEntry, HistoryQuery, HistoryRepo};
 pub use import_lists::{ImportList, ImportListExclusion, ImportListRepo};

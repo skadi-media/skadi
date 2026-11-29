@@ -77,7 +77,7 @@ fn config(l: &Layout, buffer: Option<PathBuf>, port: u16) -> Config {
         seed_policy: SeedPolicy::unlimited(),
         down_limit_bps: None,
         up_limit_bps: None,
-        max_active: None,
+        slots: skadi_downloader_worker::DownloadSlots::default(),
         stall_timeout_secs: None,
         metadata_timeout_secs: None,
         lease_secs: 120,

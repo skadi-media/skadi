@@ -3040,10 +3040,16 @@ pub async fn resume_all() -> Result<(), ApiError> {
 }
 
 /// Hot-reloadable worker settings (SKADI-T-0291) — caps + seed policy. `0` ⇒
-/// unlimited on an axis; the worker applies changes within a tick (no restart).
+/// unlimited on a bandwidth or seed axis; the worker applies changes within a
+/// tick (no restart). The download slots are per media type (SKADI-T-0787);
+/// `slots_total` is their sum, read-only.
 #[derive(Debug, Clone, Deserialize)]
 pub struct DownloadSettings {
-    pub max_active: u64,
+    pub slots_movie: u64,
+    pub slots_tv: u64,
+    pub slots_audiobook: u64,
+    #[serde(default)]
+    pub slots_total: u64,
     pub down_limit_bps: u64,
     pub up_limit_bps: u64,
     pub seed_ratio: f64,
@@ -3065,7 +3071,9 @@ pub async fn download_settings() -> Result<DownloadSettings, ApiError> {
 /// `PUT /downloads/settings` — persist worker settings; applied live (SKADI-T-0291).
 pub async fn set_download_settings(s: &DownloadSettings) -> Result<(), ApiError> {
     let body = serde_json::json!({
-        "max_active": s.max_active,
+        "slots_movie": s.slots_movie,
+        "slots_tv": s.slots_tv,
+        "slots_audiobook": s.slots_audiobook,
         "down_limit_bps": s.down_limit_bps,
         "up_limit_bps": s.up_limit_bps,
         "seed_ratio": s.seed_ratio,

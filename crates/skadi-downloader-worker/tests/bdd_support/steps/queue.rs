@@ -8,12 +8,12 @@ use cucumber::gherkin::Step;
 use cucumber::{given, then, when};
 use skadi_downloader_worker::seed_policy::{SeedAction, SeedPolicy, SeedVerdict};
 use skadi_downloader_worker::{
-    Config, bps_limit, claim_budget, claim_within_cap, effective_seed_policy, file_abs_path,
-    is_stalled, map_to_complete,
+    Config, DownloadSlots, bps_limit, claim_budget, claim_within_cap, effective_seed_policy,
+    file_abs_path, is_stalled, map_to_complete, slots_of,
 };
 use skadi_store::{
-    DownloadCategory, DownloadJobRepo, DownloadJobStatus, DownloadProgress, NewDownloadJob,
-    QueueMove,
+    DownloadCategory, DownloadJobRepo, DownloadJobStatus, DownloadProgress, MediaQueue,
+    NewDownloadJob, QueueMove,
 };
 
 use crate::bdd_support::{World, temp_store};
@@ -42,12 +42,32 @@ async fn empty_queue(w: &mut World) {
 
 #[given(regex = r#"^the daemon enqueued "([^"]+)" from "([^"]*)"$"#)]
 async fn enqueue(w: &mut World, name: String, source: String) {
+    enqueue_with(w, name, source, Some("2000")).await;
+}
+
+/// SKADI-T-0787: a row of one media type, by the Newznab category the hunter
+/// grabs it with (films 2000, TV 5000, audiobooks 3030), or with none.
+#[given(
+    regex = r#"^the daemon enqueued the (film|TV show|audiobook|download with no media type) "([^"]+)"$"#
+)]
+async fn enqueue_typed(w: &mut World, kind: String, name: String) {
+    let category = match kind.as_str() {
+        "film" => Some("2000"),
+        "TV show" => Some("5000"),
+        "audiobook" => Some("3030"),
+        _ => None,
+    };
+    let source = format!("magnet:?dn={name}");
+    enqueue_with(w, name, source, category).await;
+}
+
+async fn enqueue_with(w: &mut World, name: String, source: String, category: Option<&str>) {
     let row = w
         .store()
         .enqueue(&NewDownloadJob {
             acquirable_ref: name.clone(),
             source,
-            category: Some("2000".into()),
+            category: category.map(str::to_string),
             incomplete_dir: Some("/data/incomplete".into()),
             complete_dir: Some("/data/complete".into()),
         })
@@ -365,15 +385,10 @@ fn stalled_rule(_w: &mut World, peers: i32, secs: i64, timeout: i64, yes: String
 }
 
 #[then(
-    regex = r"^with (\d+) active transfers and a cap of (\d+) the worker claims at most (\d+) more$"
+    regex = r"^with (\d+) active transfers of a type with (\d+) slots the worker claims at most (\d+) more$"
 )]
-fn budget(_w: &mut World, active: usize, cap: usize, want: usize) {
-    assert_eq!(claim_budget(active, Some(cap)), want);
-}
-
-#[then(regex = r"^with (\d+) active transfers and no cap the worker claims without bound$")]
-fn budget_unbounded(_w: &mut World, active: usize) {
-    assert_eq!(claim_budget(active, None), usize::MAX);
+fn budget(_w: &mut World, active: usize, slots: usize, want: usize) {
+    assert_eq!(claim_budget(active, slots), want);
 }
 
 #[then(regex = r"^a configured cap of (\d+) bytes per second becomes (unlimited|\d+)$")]
@@ -447,11 +462,13 @@ fn cfg_dirs(w: &mut World, dl: String, watch: String) {
 }
 
 #[then(
-    regex = r"^the worker caps (\d+) active transfers, stalls after (\d+) seconds and leases for (\d+) seconds$"
+    regex = r"^the worker has (\d+) film, (\d+) TV and (\d+) audiobook slots, stalls after (\d+) seconds and leases for (\d+) seconds$"
 )]
-fn cfg_caps(w: &mut World, active: usize, stall: i64, lease: i64) {
+fn cfg_caps(w: &mut World, movie: usize, tv: usize, audiobook: usize, stall: i64, lease: i64) {
     let c = w.config.as_ref().expect("config");
-    assert_eq!(c.max_active, (active > 0).then_some(active));
+    assert_eq!(slots_of(&c.slots, MediaQueue::Movie), movie);
+    assert_eq!(slots_of(&c.slots, MediaQueue::Tv), tv);
+    assert_eq!(slots_of(&c.slots, MediaQueue::Audiobook), audiobook);
     assert_eq!(c.stall_timeout_secs, (stall > 0).then_some(stall));
     assert_eq!(c.lease_secs, lease);
 }
@@ -484,16 +501,39 @@ fn cfg_defaults(w: &mut World, poll: u64, tick: u64, lo: u16, hi: u16, up: u32) 
     assert!(c.seed_policy.is_unlimited());
 }
 
-/// SKADI-T-0489: bring a session restore that outran `max_active` back under the
-/// cap. Exercises the store half — `release_active_beyond` — which is where the
-/// FIFO choice and the re-queue live; the worker's `enforce_active_cap` adds only
-/// the librqbit pause on top, which needs a live session.
-#[when(regex = r"^the worker enforces a max_active of (\d+)$")]
-async fn enforce_cap(w: &mut World, keep: usize) {
-    w.store()
-        .release_active_beyond(keep)
-        .await
-        .expect("release_active_beyond");
+/// Parse "N film, N TV and N audiobook slots" (SKADI-T-0787).
+fn slots(movie: u64, tv: u64, audiobook: u64) -> DownloadSlots {
+    DownloadSlots {
+        movie,
+        tv,
+        audiobook,
+    }
+}
+
+/// SKADI-T-0489, SKADI-T-0787: bring a session restore that outran the slots
+/// back under them, one media queue at a time. Exercises the store half —
+/// `release_active_beyond_in` — which is where the order choice and the
+/// re-queue live; the worker's `enforce_active_cap` adds only the librqbit
+/// pause on top, which needs a live session.
+#[when(regex = r"^the worker enforces (\d+) film, (\d+) TV and (\d+) audiobook slots$")]
+async fn enforce_cap(w: &mut World, movie: u64, tv: u64, audiobook: u64) {
+    let s = slots(movie, tv, audiobook);
+    for q in MediaQueue::ALL {
+        w.store()
+            .release_active_beyond_in(q, slots_of(&s, q))
+            .await
+            .expect("release_active_beyond_in");
+    }
+}
+
+#[then(regex = r"^(\d+) (film|TV|audiobook) transfers? counts? as active$")]
+async fn active_in(w: &mut World, n: i64, kind: String) {
+    let q = match kind.as_str() {
+        "film" => MediaQueue::Movie,
+        "TV" => MediaQueue::Tv,
+        _ => MediaQueue::Audiobook,
+    };
+    assert_eq!(w.store().count_active_in(q).await.expect("count"), n);
 }
 
 #[then(regex = r#"^"([^"]+)" is queued again$"#)]
@@ -513,10 +553,12 @@ async fn is_queued_again(w: &mut World, name: String) {
 // --- priority (SKADI-T-0692) ---------------------------------------------------------
 
 /// One claim tick of the worker loop: `claim_within_cap`, the function `run`
-/// calls, bounded by `max_active`.
-#[when(regex = r#"^worker "([^"]+)" runs a claim tick with a max_active of (\d+)$"#)]
-async fn claim_tick(w: &mut World, worker: String, max: usize) {
-    let jobs = claim_within_cap(w.store(), &worker, Some(max)).await;
+/// calls, bounded by the slots of each media type (SKADI-T-0787).
+#[when(
+    regex = r#"^worker "([^"]+)" runs a claim tick with (\d+) film, (\d+) TV and (\d+) audiobook slots$"#
+)]
+async fn claim_tick(w: &mut World, worker: String, movie: u64, tv: u64, audiobook: u64) {
+    let jobs = claim_within_cap(w.store(), &worker, &slots(movie, tv, audiobook)).await;
     let names = jobs
         .iter()
         .map(|j| w.names.get(&j.id).cloned().unwrap_or_else(|| j.id.clone()))

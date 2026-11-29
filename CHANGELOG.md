@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- A library check: an episode, film edition or audiobook edition whose file is gone from disk becomes Missing, with its file path, quality, score and media info cleared, and is unmonitored (`library.check.unmonitor_gone`). It runs at the end of each storage pass and on `POST /library/check/run` (admin only); `GET /library/check` shows the last runs and the changes. It changes nothing and says why when the library does not answer or more than `library.check.max_gone_percent` (10) of the files read are gone (SKADI-T-0792).
+
 ## [0.1.18] - 2026-11-28
 
 ### Added

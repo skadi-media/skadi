@@ -54,6 +54,7 @@ pub fn build_app_with_schemas(
         .merge(crate::backup::backup_router())
         .merge(crate::library::library_router())
         .merge(crate::library_storage::library_storage_router())
+        .merge(crate::library_check::library_check_router())
         .merge(crate::new_imports::new_imports_router())
         .merge(crate::quality::quality_router())
         .merge(crate::search::search_router())

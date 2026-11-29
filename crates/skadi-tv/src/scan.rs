@@ -6,11 +6,11 @@
 use async_trait::async_trait;
 use diesel::prelude::*;
 use skadi_core::{MediaInfo, Result};
-use skadi_library_scan::storage::{StorageItem, StorageSource};
+use skadi_library_scan::storage::{ClearedItem, StorageItem, StorageSource};
 use skadi_library_scan::{ScanItem, ScanProgress, ScanSource};
 use skadi_store::Store;
 
-use crate::schema::episodes;
+use crate::schema::{episodes, series};
 
 /// Reads and writes `episodes.media_info`.
 pub struct EpisodeScanSource {
@@ -139,4 +139,85 @@ impl StorageSource for EpisodeStorageSource {
             })
             .await
     }
+
+    async fn clear_gone(
+        &self,
+        acquirable_ref: &str,
+        paths: &[std::path::PathBuf],
+        unmonitor: bool,
+    ) -> Result<Option<ClearedItem>> {
+        let id = acquirable_ref.to_string();
+        let paths: Vec<String> = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        self.store
+            .with_conn(move |conn| {
+                conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                    clear_gone_episode(conn, &id, &paths, unmonitor)
+                })
+                .map_err(crate::repo::db_err)
+            })
+            .await
+    }
+}
+
+/// The library check's clear of one episode (SKADI-T-0792): Missing, and no
+/// file, quality, score or media info. Only while the row names one of `paths`.
+fn clear_gone_episode(
+    conn: &mut skadi_store::DualConnection,
+    id: &str,
+    paths: &[String],
+    unmonitor: bool,
+) -> diesel::QueryResult<Option<ClearedItem>> {
+    use diesel_dualdb::types::{Json, Timestamp};
+    let row: Option<(String, Option<String>, bool, String, i32, i32)> = episodes::table
+        .inner_join(series::table)
+        .filter(episodes::id.eq(id))
+        .select((
+            episodes::status_kind,
+            episodes::file_path,
+            episodes::monitored,
+            series::title,
+            episodes::season,
+            episodes::number,
+        ))
+        .first(conn)
+        .optional()?;
+    let Some((old_status, Some(old_path), monitored, title, season, number)) = row else {
+        return Ok(None);
+    };
+    if !paths.contains(&old_path) {
+        return Ok(None);
+    }
+    let changed = diesel::update(
+        episodes::table
+            .filter(episodes::id.eq(id))
+            .filter(episodes::file_path.eq(&old_path)),
+    )
+    .set((
+        episodes::status_json.eq(Json(skadi_core::AcquisitionStatus::Missing)),
+        episodes::status_kind.eq("Missing"),
+        episodes::file_path.eq(None::<String>),
+        episodes::quality_id.eq(None::<String>),
+        episodes::format_score.eq(0),
+        episodes::media_info.eq(None::<String>),
+        episodes::updated_at.eq(Timestamp(chrono::Utc::now())),
+    ))
+    .execute(conn)?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    let unmonitored = unmonitor && monitored;
+    if unmonitored {
+        diesel::update(episodes::table.filter(episodes::id.eq(id)))
+            .set(episodes::monitored.eq(false))
+            .execute(conn)?;
+    }
+    Ok(Some(ClearedItem {
+        label: format!("{title} S{season:02}E{number:02}"),
+        old_path,
+        old_status,
+        unmonitored,
+    }))
 }

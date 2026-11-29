@@ -277,3 +277,40 @@ diesel::table! {
         cleared_by -> Nullable<Text>,
     }
 }
+
+diesel::table! {
+    use diesel::sql_types::{BigInt, Nullable, Text};
+    use diesel_dualdb::sql_types::Timestamp;
+
+    library_check_runs (id) {
+        id -> Text,
+        kind -> Text,
+        started_by -> Text,
+        started_at -> Timestamp,
+        finished_at -> Timestamp,
+        outcome -> Text,
+        reason -> Nullable<Text>,
+        checked -> BigInt,
+        gone -> BigInt,
+        unreadable -> BigInt,
+        cleared -> BigInt,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::{Bool, Text};
+    use diesel_dualdb::sql_types::Timestamp;
+
+    library_check_changes (id) {
+        id -> Text,
+        run_id -> Text,
+        at -> Timestamp,
+        kind -> Text,
+        acquirable_ref -> Text,
+        label -> Text,
+        old_path -> Text,
+        old_status -> Text,
+        reason -> Text,
+        unmonitored -> Bool,
+    }
+}

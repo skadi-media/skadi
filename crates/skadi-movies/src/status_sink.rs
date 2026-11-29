@@ -491,4 +491,111 @@ mod tests {
         let err2 = sink.get_status(&bad).await.unwrap_err();
         assert!(matches!(err2, AppError::Validation(_)));
     }
+
+    /// The library check's clear of a film edition (SKADI-T-0792): Missing,
+    /// with file, quality, score and media info cleared, and the film
+    /// unmonitored. A row that names another file is not touched.
+    #[tokio::test]
+    async fn the_library_check_clears_a_gone_edition_and_unmonitors_the_film() {
+        use skadi_library_scan::storage::StorageSource as _;
+
+        let (dir, store) = fresh_store().await;
+        let edition = seed_movie_with_edition(&store).await;
+        let path = dir.path().join("The Matrix (1999).mkv");
+        let store_arc = Arc::new(store.clone());
+        let sink = MovieStatusSink::new(store_arc.clone(), store_arc.clone());
+        let aref = edition.acquirable_ref();
+        sink.set_status(
+            &aref,
+            AcquisitionStatus::Imported {
+                file: FileRef { path: path.clone() },
+                quality: QualityId::new(),
+                score: 12,
+                at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+        sink.set_media_info(&aref, skadi_core::MediaInfo::default())
+            .await
+            .unwrap();
+        let source = crate::scan::MovieStorageSource::new(store.clone());
+
+        // Another path: the row names a new file now, so nothing changes.
+        let other = dir.path().join("old.mkv");
+        assert_eq!(
+            source.clear_gone(&aref.0, &[other], true).await.unwrap(),
+            None
+        );
+        let row = store_arc.get_edition(edition.id).await.unwrap().unwrap();
+        assert!(matches!(row.status, AcquisitionStatus::Imported { .. }));
+
+        let cleared = source
+            .clear_gone(&aref.0, std::slice::from_ref(&path), true)
+            .await
+            .unwrap()
+            .expect("cleared");
+        assert_eq!(cleared.old_path, path.to_string_lossy());
+        assert_eq!(cleared.old_status, "Imported");
+        assert!(cleared.unmonitored);
+        assert!(
+            cleared.label.starts_with("The Matrix (1999), "),
+            "{}",
+            cleared.label
+        );
+
+        let row = store_arc.get_edition(edition.id).await.unwrap().unwrap();
+        assert!(matches!(row.status, AcquisitionStatus::Missing));
+        assert_eq!(row.file, None);
+        assert_eq!(row.quality, None);
+        assert_eq!(row.format_score, 0);
+        assert_eq!(row.media_info, None);
+        let movie = store_arc
+            .get_movie(edition.movie_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!movie.monitored);
+        // The files of the sweep no longer hold it.
+        assert!(source.files().await.unwrap().is_empty());
+        // A second clear finds nothing to do.
+        assert_eq!(
+            source.clear_gone(&aref.0, &[path], true).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn the_library_check_keeps_the_film_monitored_when_asked() {
+        use skadi_library_scan::storage::StorageSource as _;
+
+        let (dir, store) = fresh_store().await;
+        let edition = seed_movie_with_edition(&store).await;
+        let path = dir.path().join("a.mkv");
+        let store_arc = Arc::new(store.clone());
+        MovieStatusSink::new(store_arc.clone(), store_arc.clone())
+            .set_status(
+                &edition.acquirable_ref(),
+                AcquisitionStatus::Imported {
+                    file: FileRef { path: path.clone() },
+                    quality: QualityId::new(),
+                    score: 0,
+                    at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let cleared = crate::scan::MovieStorageSource::new(store)
+            .clear_gone(&edition.acquirable_ref().0, &[path], false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!cleared.unmonitored);
+        let movie = store_arc
+            .get_movie(edition.movie_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(movie.monitored);
+    }
 }

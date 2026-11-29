@@ -1145,4 +1145,114 @@ mod tests {
             "season 2 should not have a season pack (only 2 episodes)"
         );
     }
+
+    /// The library check (SKADI-T-0792), TV edition: an episode whose file is
+    /// gone becomes Missing with its file details cleared, and the heal of the
+    /// wanted sweep does not set it back. An episode whose file is there, and
+    /// a Failed row with a stale path, are handled too.
+    #[tokio::test]
+    async fn the_library_check_clears_a_gone_episode_and_the_heal_leaves_it() {
+        use skadi_library_scan::ScanSource as _;
+        use skadi_library_scan::storage::StorageSweepWorker;
+        use tokio_util::sync::CancellationToken;
+
+        let db = TestDb::new(crate::SQLITE_MIGRATIONS, crate::POSTGRES_MIGRATIONS).await;
+        let store = &db.store;
+        let (profile, lo, _hi) = profile_two_ranks();
+        let series = seed_series(store, true).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tv");
+
+        // Twenty episodes on disk, so two gone files stay under the 10% guard.
+        let mut eps = Vec::new();
+        for n in 1..=20u16 {
+            let path = root.join(format!("Game of Thrones/Season 01/e{n:02}.mkv"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"x").unwrap();
+            let ep = aired_ep(&series, 1, n);
+            store.upsert_episode(&ep).await.unwrap();
+            store
+                .set_episode_status(
+                    ep.id,
+                    AcquisitionStatus::Imported {
+                        file: FileRef { path: path.clone() },
+                        quality: lo,
+                        score: 7,
+                        at: Utc::now(),
+                    },
+                )
+                .await
+                .unwrap();
+            crate::scan::EpisodeScanSource::new(db.store.clone())
+                .store(&ep.id.to_string(), Some(skadi_core::MediaInfo::default()))
+                .await
+                .unwrap();
+            eps.push((ep.id, path));
+        }
+        // E01: imported, file deleted. E02: Failed later, its stale path gone.
+        std::fs::remove_file(&eps[0].1).unwrap();
+        std::fs::remove_file(&eps[1].1).unwrap();
+        store
+            .set_episode_status(
+                eps[1].0,
+                AcquisitionStatus::Failed {
+                    reason: skadi_core::FailureReason::NoSuitableRelease,
+                    retry_at: None,
+                    attempts: 1,
+                },
+            )
+            .await
+            .unwrap();
+
+        let worker = StorageSweepWorker::new(
+            Arc::new(crate::scan::EpisodeStorageSource::new(db.store.clone())),
+            db.store.clone(),
+        )
+        .with_root(&root)
+        .with_pauses(std::time::Duration::ZERO, std::time::Duration::ZERO);
+        let report = worker.sweep_once(&CancellationToken::new()).await;
+        let check = report.check.expect("the check ran at the end of the pass");
+        assert_eq!(check.refused, None, "{check:?}");
+        assert_eq!(check.changes.len(), 2, "{check:?}");
+        let labels: Vec<&str> = check.changes.iter().map(|c| c.label.as_str()).collect();
+        assert!(labels.contains(&"Game of Thrones S01E01"), "{labels:?}");
+        let failed = check
+            .changes
+            .iter()
+            .find(|c| c.label == "Game of Thrones S01E02")
+            .unwrap();
+        assert_eq!(failed.old_status, "Failed");
+
+        for (id, _) in &eps[..2] {
+            let ep = store.get_episode(*id).await.unwrap().unwrap();
+            assert!(matches!(ep.status, AcquisitionStatus::Missing), "{ep:?}");
+            assert_eq!(ep.file, None);
+            assert_eq!(ep.quality, None);
+            assert_eq!(ep.format_score, 0);
+            assert_eq!(ep.media_info, None);
+            assert!(!ep.monitored, "unmonitor is the default");
+        }
+        // A row whose file is there is not changed.
+        let kept = store.get_episode(eps[2].0).await.unwrap().unwrap();
+        assert!(matches!(kept.status, AcquisitionStatus::Imported { .. }));
+        assert_eq!(kept.file.map(|f| f.path), Some(eps[2].1.clone()));
+        assert!(kept.media_info.is_some());
+        assert!(kept.monitored);
+
+        // The heal of the wanted sweep does not undo the fix, even with the
+        // file put back where it was.
+        std::fs::write(&eps[0].1, b"x").unwrap();
+        let q = SeriesWantedQuery::new(
+            Arc::new(db.store.clone()),
+            WantedScoring {
+                profile,
+                search_undated_episodes: false,
+                upgrade_until_format_score: 0,
+                regrab_unplayable: false,
+            },
+        );
+        assert_eq!(q.reconcile_stale().await.unwrap(), 0);
+        let ep = store.get_episode(eps[0].0).await.unwrap().unwrap();
+        assert!(matches!(ep.status, AcquisitionStatus::Missing));
+    }
 }

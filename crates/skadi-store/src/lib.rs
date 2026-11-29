@@ -31,6 +31,7 @@ mod downloads;
 mod history;
 pub mod import_lists;
 mod item_tags;
+mod library_check;
 mod library_files;
 mod repo;
 mod schema;
@@ -53,6 +54,9 @@ pub use downloads::{
 pub use history::{HistoryCounts, HistoryCursor, HistoryEntry, HistoryQuery, HistoryRepo};
 pub use import_lists::{ImportList, ImportListExclusion, ImportListRepo};
 pub use item_tags::ItemTagRepo;
+pub use library_check::{
+    LibraryCheckChange, LibraryCheckOutcome, LibraryCheckRepo, LibraryCheckRun,
+};
 pub use library_files::{
     LibraryFile, LibraryFileQuery, LibraryFileRepo, LibraryFileSort, LibraryFileStat,
     LibraryKindTotals, LibraryOrphan, ProbeState, StorageProbeRepo, StorageProbeStatus,

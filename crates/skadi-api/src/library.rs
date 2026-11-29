@@ -920,6 +920,18 @@ struct DownloadSettingsDto {
     /// replaces the single `max_active` cap, and a write ignores it.
     #[serde(default)]
     slots_total: u64,
+    /// The share of the download buffer of each media type, in GB
+    /// (SKADI-T-0788). `0` is no cap for the type. On a write, a share left out
+    /// keeps its stored value; a negative one is a `400`.
+    #[serde(default)]
+    buffer_share_movie_gb: Option<f64>,
+    #[serde(default)]
+    buffer_share_tv_gb: Option<f64>,
+    #[serde(default)]
+    buffer_share_audiobook_gb: Option<f64>,
+    /// The sum of the shares, in GB. Read-only: a write ignores it.
+    #[serde(default)]
+    buffer_share_total_gb: f64,
     /// Global download cap, bytes/sec (`0` ⇒ unlimited).
     down_limit_bps: u64,
     /// Global upload cap, bytes/sec (`0` ⇒ unlimited).
@@ -942,7 +954,12 @@ async fn download_settings(
         .ok_or_else(|| ApiError(skadi_core::AppError::Internal("no store configured".into())))?;
     let view = crate::load_config_view(store).await?;
     let slots = skadi_config::DownloadSlots::from_view(&view).unwrap_or_default();
+    let shares = skadi_config::BufferShares::from_view(&view).unwrap_or_default();
     let dto = DownloadSettingsDto {
+        buffer_share_movie_gb: Some(shares.movie_gb),
+        buffer_share_tv_gb: Some(shares.tv_gb),
+        buffer_share_audiobook_gb: Some(shares.audiobook_gb),
+        buffer_share_total_gb: shares.total_gb(),
         slots_movie: Some(slots.movie),
         slots_tv: Some(slots.tv),
         slots_audiobook: Some(slots.audiobook),
@@ -979,6 +996,26 @@ async fn set_download_settings(
     } else {
         "stop"
     };
+    let [movie_share, tv_share, audiobook_share] = skadi_config::BufferShares::KEYS;
+    let shares = [
+        (movie_share, dto.buffer_share_movie_gb),
+        (tv_share, dto.buffer_share_tv_gb),
+        (audiobook_share, dto.buffer_share_audiobook_gb),
+    ];
+    // Check every share before writing anything, so a bad one changes nothing.
+    for (key, value) in shares {
+        if let Some(v) = value {
+            skadi_config::validate_write(key, &v.to_string())
+                .map_err(|e| ApiError(skadi_core::AppError::Validation(e.to_string())))?;
+        }
+    }
+    for (key, value) in shares {
+        if let Some(v) = value {
+            store
+                .set_config(key, &v.to_string(), ConfigSource::Runtime)
+                .await?;
+        }
+    }
     let [movie_key, tv_key, audiobook_key] = skadi_config::DownloadSlots::KEYS;
     for (key, value) in [
         (movie_key, dto.slots_movie),

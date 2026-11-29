@@ -49,6 +49,9 @@ Feature: Settings store — the config key registry and env seeding (C03)
       | worker.slots_movie             | 2                       | u64    |
       | worker.slots_tv                | 4                       | u64    |
       | worker.slots_audiobook         | 2                       | u64    |
+      | worker.buffer_share_movie_gb   | 30                      | string |
+      | worker.buffer_share_tv_gb      | 50                      | string |
+      | worker.buffer_share_audiobook_gb | 20                    | string |
 
   @C03 @passing
   Scenario: an unregistered key has no default

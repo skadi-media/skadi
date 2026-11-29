@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Changed
+- The download buffer has a share per media type in place of its single size cap: films 30 GB, TV 50 GB and audiobooks 20 GB by default (`worker.buffer_share_movie_gb`, `_tv_gb`, `_audiobook_gb`; Downloads settings, or `SKADI_WORKER_BUFFER_SHARE_*_GB` in the worker's environment). A new download is admitted only when it fits in its type's share, and only seeds of its type are evicted for it. The free-space floor stays one value. A download bigger than its share gets `buffer_too_small` with the share in the reason. The buffer log line reports use per type. `SKADI_WORKER_BUFFER_MAX_GB` is no longer read (SKADI-T-0788).
 - Download slots per media type replace the single active-download cap: films 2, TV 4 and audiobooks 2 by default (`worker.slots_movie`, `worker.slots_tv`, `worker.slots_audiobook`). The worker claims each type on its own, priority then age, up to its slots; a type's free slots are not used by another type. The total is their sum. `worker.max_active` is gone, and its stored value is deleted at boot. A download with no media type waits in the film queue. Queue moves on the Downloads page stay within the row's type (SKADI-T-0787).
 
 ## [0.1.18] - 2026-11-28

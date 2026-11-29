@@ -13,7 +13,10 @@ use std::time::Duration;
 use librqbit::spawn_utils::BlockingSpawner;
 use librqbit::{CreateTorrentOptions, create_torrent};
 use skadi_downloader_worker::{Config, SeedPolicy, run};
-use skadi_store::{DownloadJob, DownloadJobRepo, DownloadJobStatus, NewDownloadJob, Store};
+use skadi_store::{
+    ConfigRepo, ConfigSource, DownloadJob, DownloadJobRepo, DownloadJobStatus, NewDownloadJob,
+    Store,
+};
 
 const REF: &str = "Some Show S01E01";
 
@@ -303,11 +306,22 @@ async fn another_torrent(l: &Layout, name: &str, salt: u8) -> (PathBuf, Vec<u8>)
 }
 
 async fn enqueue_as(store: &Store, l: &Layout, reff: &str, torrent: &Path) -> DownloadJob {
+    enqueue_typed(store, l, reff, torrent, None).await
+}
+
+/// Enqueue with a Newznab category, which names the media queue (SKADI-T-0788).
+async fn enqueue_typed(
+    store: &Store,
+    l: &Layout,
+    reff: &str,
+    torrent: &Path,
+    category: Option<&str>,
+) -> DownloadJob {
     store
         .enqueue(&NewDownloadJob {
             acquirable_ref: reff.into(),
             source: torrent.to_string_lossy().into_owned(),
-            category: None,
+            category: category.map(str::to_string),
             incomplete_dir: Some(l.incomplete.to_string_lossy().into_owned()),
             complete_dir: Some(l.complete.to_string_lossy().into_owned()),
         })
@@ -336,6 +350,22 @@ async fn wait_status(store: &Store, id: &str, want: DownloadJobStatus, secs: u64
     }
 }
 
+/// Set the buffer shares in the config table, as the Downloads settings do,
+/// and give the worker a few ticks to read them (SKADI-T-0788).
+async fn set_shares(store: &Store, movie_gb: &str, tv_gb: &str, audiobook_gb: &str) {
+    for (key, value) in [
+        ("worker.buffer_share_movie_gb", movie_gb),
+        ("worker.buffer_share_tv_gb", tv_gb),
+        ("worker.buffer_share_audiobook_gb", audiobook_gb),
+    ] {
+        store
+            .set_config(key, value, ConfigSource::Runtime)
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+}
+
 fn place(dir: &Path, payload: &[u8]) -> PathBuf {
     let f = dir.join("episode.mkv");
     std::fs::create_dir_all(dir).unwrap();
@@ -343,24 +373,26 @@ fn place(dir: &Path, payload: &[u8]) -> PathBuf {
     f
 }
 
-/// A download bigger than the cap is held as `buffer_too_small` with the
-/// reason, nothing of it stays in the buffer, and a resume tries it again.
+/// A download bigger than its type's share is held as `buffer_too_small` with
+/// the share in the reason, nothing of it stays in the buffer, and a resume
+/// tries it again (SKADI-T-0784, SKADI-T-0788).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_download_bigger_than_the_cap_is_held_with_the_reason() {
+async fn a_download_bigger_than_its_share_is_held_with_the_reason() {
     let l = layout("buffer-cap").await;
-    let mut cfg = config(&l, Some(l.buffer.clone()), 27931);
-    cfg.buffer_limits = skadi_downloader_worker::buffer::Limits {
-        cap_bytes: Some(1_000_000),
-        floor_bytes: None,
-    };
+    let cfg = config(&l, Some(l.buffer.clone()), 27931);
     let agent = tokio::spawn(run(cfg.clone()));
     let store = store_of(&cfg).await;
+    // A row with no category is in the film queue.
+    set_shares(&store, "0.001", "30", "20").await;
     let job = enqueue(&store, &l).await;
     let held = wait_status(&store, &job.id, DownloadJobStatus::BufferTooSmall, 60).await;
     let reason = held.error.clone().unwrap_or_default();
     assert!(reason.contains("1.5 MB"), "{reason}");
-    assert!(reason.contains("cap is 1.0 MB"), "{reason}");
-    assert!(reason.contains("SKADI_WORKER_BUFFER_MAX_GB"), "{reason}");
+    assert!(
+        reason.contains("film share of the buffer is 1.0 MB"),
+        "{reason}"
+    );
+    assert!(reason.contains("worker.buffer_share_movie_gb"), "{reason}");
     assert!(files_under(&l.complete).is_empty());
     assert!(files_under(&l.buffer.join(REF)).is_empty());
 
@@ -385,13 +417,11 @@ async fn a_new_download_evicts_the_oldest_seed_and_the_library_copy_stays() {
     let first_in_buffer = place(&l.buffer.join(REF), &l.payload);
     let second_in_buffer = place(&l.buffer.join("Second Show S01E01"), &second_payload);
 
-    let mut cfg = config(&l, Some(l.buffer.clone()), 27941);
-    cfg.buffer_limits = skadi_downloader_worker::buffer::Limits {
-        cap_bytes: Some(2_000_000),
-        floor_bytes: None,
-    };
+    let cfg = config(&l, Some(l.buffer.clone()), 27941);
     let agent = tokio::spawn(run(cfg.clone()));
     let store = store_of(&cfg).await;
+    // The film share holds one download (both rows are in the film queue).
+    set_shares(&store, "0.002", "30", "20").await;
     let first = enqueue(&store, &l).await;
     wait_completed(&store, &first.id, 90).await;
     let first_in_library = l.complete.join(REF).join("episode.mkv");
@@ -456,6 +486,36 @@ async fn the_seed_limit_deletes_the_buffer_copy_and_the_library_copy_stays() {
         "the library copy stays"
     );
 
+    agent.abort();
+    let _ = std::fs::remove_dir_all(&l.base);
+}
+
+/// Each type is admitted against its own share (SKADI-T-0788): with a TV share
+/// too small for the payload, a TV download is held as `buffer_too_small`,
+/// while a film of the same size, in the film share, downloads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_type_is_admitted_against_its_own_share() {
+    let l = layout("buffer-share").await;
+    let (film_torrent, film_payload) = another_torrent(&l, "film", 11).await;
+    place(&l.buffer.join(REF), &l.payload);
+    place(&l.buffer.join("Some Film"), &film_payload);
+    let cfg = config(&l, Some(l.buffer.clone()), 27961);
+    let agent = tokio::spawn(run(cfg.clone()));
+    let store = store_of(&cfg).await;
+    set_shares(&store, "0.002", "0.001", "20").await;
+    let tv = enqueue_typed(&store, &l, REF, &l.torrent, Some("5000")).await;
+    let held = wait_status(&store, &tv.id, DownloadJobStatus::BufferTooSmall, 60).await;
+    let reason = held.error.clone().unwrap_or_default();
+    assert!(
+        reason.contains("TV share of the buffer is 1.0 MB"),
+        "{reason}"
+    );
+    let film = enqueue_typed(&store, &l, "Some Film", &film_torrent, Some("2000")).await;
+    wait_completed(&store, &film.id, 90).await;
+    assert_eq!(
+        std::fs::read(l.complete.join("Some Film/episode.mkv")).unwrap(),
+        film_payload
+    );
     agent.abort();
     let _ = std::fs::remove_dir_all(&l.base);
 }

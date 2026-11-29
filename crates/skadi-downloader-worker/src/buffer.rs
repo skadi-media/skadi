@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use skadi_store::DownloadJob;
+use skadi_store::{DownloadJob, MediaQueue};
 
 /// Folder under the buffer that holds one record per buffer job.
 pub const JOBS_DIR: &str = ".skadi-jobs";
@@ -44,11 +44,15 @@ pub fn copies_peak() -> usize {
 
 /// The buffer folder, and the complete folder a buffer job uses when its row
 /// names none (a watched-folder job).
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// The limits are shared by every clone: the worker sets new shares on the
+/// tick they change (SKADI-T-0788), and a job waiting for room sees them at
+/// its next check.
+#[derive(Clone, Debug)]
 pub struct Buffer {
     root: PathBuf,
     fallback_complete: PathBuf,
-    limits: Limits,
+    limits: std::sync::Arc<std::sync::RwLock<Limits>>,
 }
 
 impl Buffer {
@@ -57,21 +61,39 @@ impl Buffer {
         Self {
             root: root.into(),
             fallback_complete: fallback_complete.into(),
-            limits: Limits::default(),
+            limits: std::sync::Arc::new(std::sync::RwLock::new(Limits::default())),
         }
     }
 
     /// The same buffer with `limits`.
     #[must_use]
-    pub fn with_limits(mut self, limits: Limits) -> Self {
-        self.limits = limits;
+    pub fn with_limits(self, limits: Limits) -> Self {
+        self.set_limits(limits);
         self
     }
 
-    /// The buffer's size cap and free-space floor.
+    /// The buffer's shares per media type and its free-space floor.
     #[must_use]
     pub fn limits(&self) -> Limits {
-        self.limits
+        *self
+            .limits
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Replace the limits, for this buffer and every clone of it.
+    pub fn set_limits(&self, limits: Limits) {
+        *self
+            .limits
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = limits;
+    }
+
+    /// Replace only the shares per media type (SKADI-T-0788); the floor stays.
+    pub fn set_shares(&self, shares: Shares) {
+        let mut l = self.limits();
+        l.shares = shares;
+        self.set_limits(l);
     }
 
     /// The buffer folder.
@@ -186,24 +208,88 @@ impl Buffer {
 /// One gigabyte, as the limits count it (decimal, like disk sizes).
 pub const GB: u64 = 1_000_000_000;
 
-/// The buffer's limits (SKADI-T-0784): a size cap on what the buffer jobs hold,
-/// and a floor of free space on the buffer's filesystem. The first one reached
-/// applies. `None` turns a limit off.
+/// The buffer's limits (SKADI-T-0784, SKADI-T-0788): a share of the buffer
+/// per media type, on what that type's buffer jobs hold, and one floor of free
+/// space on the buffer's filesystem. The first one reached applies. `None`
+/// turns a limit off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    pub cap_bytes: Option<u64>,
+    pub shares: Shares,
     pub floor_bytes: Option<u64>,
 }
 
-/// Default size cap: 100 GB.
-pub const DEFAULT_CAP_GB: f64 = 100.0;
+/// The share of the buffer of each media type, in bytes (SKADI-T-0788).
+/// `None` is no cap for that type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shares {
+    pub movie: Option<u64>,
+    pub tv: Option<u64>,
+    pub audiobook: Option<u64>,
+}
+
+impl Shares {
+    /// No cap for any type.
+    #[must_use]
+    pub fn none() -> Self {
+        Self {
+            movie: None,
+            tv: None,
+            audiobook: None,
+        }
+    }
+
+    /// From the settings in GB; `0` is no cap for that type.
+    #[must_use]
+    pub fn from_gb(gb: skadi_config::BufferShares) -> Self {
+        let b = |g: f64| gb_limit(if g.is_finite() { g } else { 0.0 });
+        Self {
+            movie: b(gb.movie_gb),
+            tv: b(gb.tv_gb),
+            audiobook: b(gb.audiobook_gb),
+        }
+    }
+
+    /// The share of `queue`.
+    #[must_use]
+    pub fn of(&self, queue: MediaQueue) -> Option<u64> {
+        match queue {
+            MediaQueue::Movie => self.movie,
+            MediaQueue::Tv => self.tv,
+            MediaQueue::Audiobook => self.audiobook,
+        }
+    }
+}
+
+/// The name of a media queue in a log line or a reason.
+#[must_use]
+pub fn queue_name(queue: MediaQueue) -> &'static str {
+    match queue {
+        MediaQueue::Movie => "film",
+        MediaQueue::Tv => "TV",
+        MediaQueue::Audiobook => "audiobook",
+    }
+}
+
+/// The config key of the share of `queue`.
+#[must_use]
+pub fn share_key(queue: MediaQueue) -> &'static str {
+    let [movie, tv, audiobook] = skadi_config::BufferShares::KEYS;
+    match queue {
+        MediaQueue::Movie => movie,
+        MediaQueue::Tv => tv,
+        MediaQueue::Audiobook => audiobook,
+    }
+}
+
 /// Default free-space floor: 20 GB.
 pub const DEFAULT_FLOOR_GB: f64 = 20.0;
 
 impl Default for Limits {
+    /// The default shares (films 30 GB, TV 50 GB, audiobooks 20 GB) and the
+    /// default floor (20 GB).
     fn default() -> Self {
         Self {
-            cap_bytes: gb_limit(DEFAULT_CAP_GB),
+            shares: Shares::from_gb(skadi_config::BufferShares::default()),
             floor_bytes: gb_limit(DEFAULT_FLOOR_GB),
         }
     }
@@ -214,26 +300,24 @@ impl Limits {
     #[must_use]
     pub fn none() -> Self {
         Self {
-            cap_bytes: None,
+            shares: Shares::none(),
             floor_bytes: None,
         }
     }
 
-    /// From the values of `SKADI_WORKER_BUFFER_MAX_GB` and
-    /// `SKADI_WORKER_BUFFER_MIN_FREE_GB`: unset, empty or unreadable gives the
-    /// default; `0` turns the limit off.
+    /// From the shares and the value of `SKADI_WORKER_BUFFER_MIN_FREE_GB`:
+    /// unset, empty or unreadable gives the default floor; `0` turns it off.
     #[must_use]
-    pub fn from_settings(cap_gb: Option<&str>, floor_gb: Option<&str>) -> Self {
-        let read = |raw: Option<&str>, default: f64| {
-            raw.map(str::trim)
-                .filter(|s| !s.is_empty())
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .unwrap_or(default)
-        };
+    pub fn from_settings(shares: skadi_config::BufferShares, floor_gb: Option<&str>) -> Self {
+        let floor = floor_gb
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(DEFAULT_FLOOR_GB);
         Self {
-            cap_bytes: gb_limit(read(cap_gb, DEFAULT_CAP_GB)),
-            floor_bytes: gb_limit(read(floor_gb, DEFAULT_FLOOR_GB)),
+            shares: Shares::from_gb(shares),
+            floor_bytes: gb_limit(floor),
         }
     }
 }
@@ -256,6 +340,8 @@ pub fn gb(bytes: u64) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held {
     pub job_id: String,
+    /// The media queue of the job (SKADI-T-0788): whose share it uses.
+    pub queue: MediaQueue,
     /// The torrent's size: what the job holds on the buffer once finished.
     pub size: u64,
     /// What it has still to download.
@@ -270,6 +356,9 @@ pub struct Held {
 pub struct Usage {
     /// Sum of the sizes of the buffer jobs.
     pub used: u64,
+    /// The same sum per media queue (SKADI-T-0788), in the order of
+    /// [`MediaQueue::ALL`].
+    pub used_by: [u64; 3],
     /// Bytes the buffer jobs still have to download.
     pub to_come: u64,
     /// Free space on the buffer's filesystem.
@@ -295,6 +384,7 @@ pub fn held_jobs(buffer: &Buffer, jobs: &[DownloadJob]) -> Vec<Held> {
             );
             Held {
                 job_id: j.id.clone(),
+                queue: j.queue(),
                 size,
                 remaining: if still_downloading { size - done } else { 0 },
                 seeding_since: (j.status == S::Completed)
@@ -307,8 +397,15 @@ pub fn held_jobs(buffer: &Buffer, jobs: &[DownloadJob]) -> Vec<Held> {
 /// Sum up `held` with the free space of the buffer.
 #[must_use]
 pub fn usage(held: &[Held], free: u64) -> Usage {
+    let used_in = |q: MediaQueue| {
+        held.iter()
+            .filter(|h| h.queue == q)
+            .map(|h| h.size)
+            .sum::<u64>()
+    };
     Usage {
         used: held.iter().map(|h| h.size).sum(),
+        used_by: MediaQueue::ALL.map(used_in),
         to_come: held.iter().map(|h| h.remaining).sum(),
         free,
         seeding: held.iter().filter(|h| h.seeding_since.is_some()).count(),
@@ -316,17 +413,37 @@ pub fn usage(held: &[Held], free: u64) -> Usage {
     }
 }
 
-/// One line on the buffer's use and limits, for the log.
+impl Usage {
+    /// What the buffer jobs of `queue` hold.
+    #[must_use]
+    pub fn used_in(&self, queue: MediaQueue) -> u64 {
+        MediaQueue::ALL
+            .iter()
+            .position(|q| *q == queue)
+            .map_or(0, |i| self.used_by[i])
+    }
+}
+
+/// One line on the buffer's use and limits, for the log: the use of each media
+/// type against its share (SKADI-T-0788), then the free space and the floor.
 #[must_use]
 pub fn status_line(u: &Usage, limits: Limits) -> String {
-    let cap = limits
-        .cap_bytes
-        .map_or_else(|| "no cap".to_string(), |c| format!("cap {}", gb(c)));
+    let per_type = MediaQueue::ALL
+        .iter()
+        .map(|q| {
+            let share = limits
+                .shares
+                .of(*q)
+                .map_or_else(|| "no cap".to_string(), |c| format!("share {}", gb(c)));
+            format!("{} {} ({share})", queue_name(*q), gb(u.used_in(*q)))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let floor = limits
         .floor_bytes
         .map_or_else(|| "no floor".to_string(), |f| format!("floor {}", gb(f)));
     format!(
-        "buffer holds {} ({cap}), {} still to download, {} free ({floor}); {} seeding, {} downloading",
+        "buffer holds {}: {per_type}; {} still to download, {} free ({floor}); {} seeding, {} downloading",
         gb(u.used),
         gb(u.to_come),
         gb(u.free),
@@ -349,31 +466,40 @@ pub enum Room {
     Never { reason: String },
 }
 
-/// Decide whether a new download of `size` bytes fits in the buffer. Pure.
+/// Decide whether a new download of `size` bytes of media queue `queue` fits
+/// in the buffer. Pure.
 ///
-/// The cap counts the sizes of the buffer jobs; the floor counts the free space
-/// left once every buffer download has finished. The first limit reached
-/// applies. Only seeding copies are evicted, the oldest seed first; nothing
-/// still downloading or being copied.
+/// The share of `queue` counts the sizes of that type's buffer jobs
+/// (SKADI-T-0788); the floor counts the free space left once every buffer
+/// download, of any type, has finished. The first limit reached applies. Only
+/// seeding copies of the same type are evicted, the oldest seed first; nothing
+/// still downloading or being copied, and nothing of another type.
 #[must_use]
-pub fn check_room(size: u64, held: &[Held], free: u64, limits: Limits) -> Room {
+pub fn check_room(size: u64, queue: MediaQueue, held: &[Held], free: u64, limits: Limits) -> Room {
     let u = usage(held, free);
-    let fix = "Raise the cap (SKADI_WORKER_BUFFER_MAX_GB), free space on the buffer, \
-               or point SKADI_WORKER_BUFFER_DIR at a larger folder, then resume the download.";
-    if let Some(cap) = limits.cap_bytes
-        && size > cap
+    let used_here = u.used_in(queue);
+    let kind = queue_name(queue);
+    let fix = format!(
+        "Raise the {kind} share ({}, in Downloads settings or its SKADI_ variable), free space on the buffer, \
+         or point SKADI_WORKER_BUFFER_DIR at a larger folder, then resume the download.",
+        share_key(queue)
+    );
+    if let Some(share) = limits.shares.of(queue)
+        && size > share
     {
         return Room::Never {
             reason: format!(
-                "Too big for the download buffer: the download is {}, the buffer's cap is {}. {fix}",
+                "Too big for the download buffer: the download is {}, the {kind} share of the buffer is {}. {fix}",
                 gb(size),
-                gb(cap)
+                gb(share)
             ),
         };
     }
     if let Some(floor) = limits.floor_bytes
         && size.saturating_add(floor) > free.saturating_add(u.used)
     {
+        // Never, only when it cannot fit with every buffer job of any type
+        // gone: the other types' seeds go at their own seed limits.
         return Room::Never {
             reason: format!(
                 "Too big for the download buffer: the download is {}, and the buffer would have {} \
@@ -385,20 +511,23 @@ pub fn check_room(size: u64, held: &[Held], free: u64, limits: Limits) -> Room {
             ),
         };
     }
-    let need_cap = limits
-        .cap_bytes
-        .map_or(0, |cap| u.used.saturating_add(size).saturating_sub(cap));
+    let need_share = limits.shares.of(queue).map_or(0, |share| {
+        used_here.saturating_add(size).saturating_sub(share)
+    });
     let need_floor = limits.floor_bytes.map_or(0, |floor| {
         floor
             .saturating_add(u.to_come)
             .saturating_add(size)
             .saturating_sub(free)
     });
-    let need = need_cap.max(need_floor);
+    let need = need_share.max(need_floor);
     if need == 0 {
         return Room::Start { evict: Vec::new() };
     }
-    let mut seeds: Vec<&Held> = held.iter().filter(|h| h.seeding_since.is_some()).collect();
+    let mut seeds: Vec<&Held> = held
+        .iter()
+        .filter(|h| h.queue == queue && h.seeding_since.is_some())
+        .collect();
     seeds.sort_by_key(|h| h.seeding_since);
     let mut freed = 0u64;
     let mut evict = Vec::new();
@@ -414,8 +543,8 @@ pub fn check_room(size: u64, held: &[Held], free: u64, limits: Limits) -> Room {
     }
     Room::Wait {
         reason: format!(
-            "waiting for room in the download buffer: the download is {}, {} more is needed \
-             than the seeding copies free; {}",
+            "waiting for room in the download buffer: the {kind} download is {}, {} more is needed \
+             than the {kind} seeding copies free; {}",
             gb(size),
             gb(need - freed),
             status_line(&u, limits)
@@ -910,46 +1039,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    // ---- Limits and eviction (SKADI-T-0784) ----
+    // ---- Limits and eviction (SKADI-T-0784, shares per type SKADI-T-0788) ----
 
-    fn seed(id: &str, size: u64, mins_ago: i64) -> Held {
+    use MediaQueue::{Audiobook, Movie, Tv};
+
+    fn seed_of(queue: MediaQueue, id: &str, size: u64, mins_ago: i64) -> Held {
         Held {
             job_id: id.into(),
+            queue,
             size,
             remaining: 0,
             seeding_since: Some(chrono::Utc::now() - chrono::Duration::minutes(mins_ago)),
         }
     }
 
+    fn seed(id: &str, size: u64, mins_ago: i64) -> Held {
+        seed_of(Movie, id, size, mins_ago)
+    }
+
     fn downloading(id: &str, size: u64, remaining: u64) -> Held {
         Held {
             job_id: id.into(),
+            queue: Movie,
             size,
             remaining,
             seeding_since: None,
         }
     }
 
+    /// A film share of `cap_gb` (the other types uncapped) and a floor.
     fn lim(cap_gb: Option<u64>, floor_gb: Option<u64>) -> Limits {
         Limits {
-            cap_bytes: cap_gb.map(|g| g * GB),
+            shares: Shares {
+                movie: cap_gb.map(|g| g * GB),
+                tv: None,
+                audiobook: None,
+            },
             floor_bytes: floor_gb.map(|g| g * GB),
         }
     }
 
     #[test]
-    fn the_limits_default_to_100_and_20_gb_and_0_turns_one_off() {
-        let d = Limits::from_settings(None, None);
-        assert_eq!(d.cap_bytes, Some(100 * GB));
+    fn the_limits_default_to_30_50_20_gb_shares_and_a_20_gb_floor() {
+        let d = Limits::from_settings(skadi_config::BufferShares::default(), None);
+        assert_eq!(d.shares.of(Movie), Some(30 * GB));
+        assert_eq!(d.shares.of(Tv), Some(50 * GB));
+        assert_eq!(d.shares.of(Audiobook), Some(20 * GB));
         assert_eq!(d.floor_bytes, Some(20 * GB));
         assert_eq!(d, Limits::default());
-        let set = Limits::from_settings(Some("250"), Some("0"));
-        assert_eq!(set.cap_bytes, Some(250 * GB));
+        let set = Limits::from_settings(
+            skadi_config::BufferShares {
+                movie_gb: 250.0,
+                tv_gb: 0.0,
+                audiobook_gb: 0.5,
+            },
+            Some("0"),
+        );
+        assert_eq!(set.shares.of(Movie), Some(250 * GB));
+        assert_eq!(set.shares.of(Tv), None, "0 is no cap for the type");
+        assert_eq!(set.shares.of(Audiobook), Some(GB / 2));
         assert_eq!(set.floor_bytes, None);
-        let junk = Limits::from_settings(Some("lots"), Some(" "));
+        let junk = Limits::from_settings(skadi_config::BufferShares::default(), Some(" "));
         assert_eq!(junk, Limits::default());
         assert_eq!(
-            Limits::from_settings(Some("1.5"), None).cap_bytes,
+            Limits::from_settings(skadi_config::BufferShares::default(), Some("1.5")).floor_bytes,
             Some(1_500_000_000)
         );
     }
@@ -958,38 +1111,125 @@ mod tests {
     fn a_download_that_fits_starts_without_evicting() {
         let held = [seed("a", 10 * GB, 60)];
         assert_eq!(
-            check_room(20 * GB, &held, 500 * GB, lim(Some(100), Some(20))),
+            check_room(20 * GB, Movie, &held, 500 * GB, lim(Some(100), Some(20))),
             Room::Start { evict: vec![] }
         );
     }
 
     #[test]
-    fn the_cap_evicts_the_oldest_seeds_first_and_never_a_download() {
+    fn the_share_evicts_the_oldest_seeds_first_and_never_a_download() {
         let held = [
             seed("newer", 30 * GB, 10),
             downloading("busy", 40 * GB, 5 * GB),
             seed("oldest", 20 * GB, 120),
         ];
-        // 90 held; 25 more needs 15 freed under the 100 cap: the oldest seed.
+        // 90 held; 25 more needs 15 freed under the 100 share: the oldest seed.
         assert_eq!(
-            check_room(25 * GB, &held, 500 * GB, lim(Some(100), None)),
+            check_room(25 * GB, Movie, &held, 500 * GB, lim(Some(100), None)),
             Room::Start {
                 evict: vec!["oldest".into()]
             }
         );
         // 45 more needs 35: both seeds, oldest first; the download stays.
         assert_eq!(
-            check_room(45 * GB, &held, 500 * GB, lim(Some(100), None)),
+            check_room(45 * GB, Movie, &held, 500 * GB, lim(Some(100), None)),
             Room::Start {
                 evict: vec!["oldest".into(), "newer".into()]
             }
         );
         // 60 more needs 50, the seeds free 50 — fits; 61 must wait for the
         // download to finish and become a seed.
-        match check_room(61 * GB, &held, 500 * GB, lim(Some(100), None)) {
+        match check_room(61 * GB, Movie, &held, 500 * GB, lim(Some(100), None)) {
             Room::Wait { reason } => assert!(reason.contains("61.0 GB"), "{reason}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// SKADI-T-0788: a new download is admitted against its own type's share,
+    /// and only seeds of its type are evicted for it.
+    #[test]
+    fn each_type_has_its_own_share_and_evicts_only_its_own_seeds() {
+        let limits = Limits {
+            shares: Shares {
+                movie: Some(30 * GB),
+                tv: Some(50 * GB),
+                audiobook: Some(20 * GB),
+            },
+            floor_bytes: None,
+        };
+        let held = [
+            seed_of(Tv, "tv-old", 45 * GB, 300),
+            seed_of(Movie, "film-old", 25 * GB, 200),
+            seed_of(Audiobook, "book", 5 * GB, 100),
+        ];
+        // 10 GB of TV: 45 + 10 > 50, so a TV seed goes, not the older-looking
+        // film seed, and not the audiobook.
+        assert_eq!(
+            check_room(10 * GB, Tv, &held, 500 * GB, limits),
+            Room::Start {
+                evict: vec!["tv-old".into()]
+            }
+        );
+        // 10 GB of audiobook fits its share without evicting anything, although
+        // the buffer as a whole holds 75 GB.
+        assert_eq!(
+            check_room(10 * GB, Audiobook, &held, 500 * GB, limits),
+            Room::Start { evict: vec![] }
+        );
+        // 10 GB of film: 25 + 10 > 30, the film seed goes.
+        assert_eq!(
+            check_room(10 * GB, Movie, &held, 500 * GB, limits),
+            Room::Start {
+                evict: vec!["film-old".into()]
+            }
+        );
+        // With no film seed to evict, a film waits; the TV seed is not taken.
+        let no_film_seed = [
+            seed_of(Tv, "tv-old", 45 * GB, 300),
+            Held {
+                job_id: "film-busy".into(),
+                queue: Movie,
+                size: 25 * GB,
+                remaining: GB,
+                seeding_since: None,
+            },
+        ];
+        assert!(matches!(
+            check_room(10 * GB, Movie, &no_film_seed, 500 * GB, limits),
+            Room::Wait { .. }
+        ));
+    }
+
+    /// SKADI-T-0788: the floor stays one value for the whole buffer: what
+    /// downloads of any type still need counts against it.
+    #[test]
+    fn the_floor_is_one_value_over_every_type() {
+        let held = [
+            Held {
+                job_id: "tv-busy".into(),
+                queue: Tv,
+                size: 30 * GB,
+                remaining: 25 * GB,
+                seeding_since: None,
+            },
+            seed("film-old", 10 * GB, 30),
+        ];
+        // 50 free, the TV download still needs 25, floor 20: 5 left.
+        assert_eq!(
+            check_room(5 * GB, Movie, &held, 50 * GB, lim(None, Some(20))),
+            Room::Start { evict: vec![] }
+        );
+        assert_eq!(
+            check_room(12 * GB, Movie, &held, 50 * GB, lim(None, Some(20))),
+            Room::Start {
+                evict: vec!["film-old".into()]
+            }
+        );
+        // An audiobook may not evict the film seed for the floor: it waits.
+        assert!(matches!(
+            check_room(12 * GB, Audiobook, &held, 50 * GB, lim(None, Some(20))),
+            Room::Wait { .. }
+        ));
     }
 
     #[test]
@@ -1000,17 +1240,17 @@ mod tests {
             seed("old", 10 * GB, 30),
         ];
         assert_eq!(
-            check_room(5 * GB, &held, 50 * GB, lim(None, Some(20))),
+            check_room(5 * GB, Movie, &held, 50 * GB, lim(None, Some(20))),
             Room::Start { evict: vec![] }
         );
         assert_eq!(
-            check_room(12 * GB, &held, 50 * GB, lim(None, Some(20))),
+            check_room(12 * GB, Movie, &held, 50 * GB, lim(None, Some(20))),
             Room::Start {
                 evict: vec!["old".into()]
             }
         );
         assert!(matches!(
-            check_room(20 * GB, &held, 50 * GB, lim(None, Some(20))),
+            check_room(20 * GB, Movie, &held, 50 * GB, lim(None, Some(20))),
             Room::Wait { .. }
         ));
     }
@@ -1018,16 +1258,16 @@ mod tests {
     #[test]
     fn the_first_limit_reached_applies() {
         let held = [seed("old", 10 * GB, 30)];
-        // Cap 100 is far; the floor bites: 25 free, floor 20, 10 wanted.
+        // Share 100 is far; the floor bites: 25 free, floor 20, 10 wanted.
         assert_eq!(
-            check_room(10 * GB, &held, 25 * GB, lim(Some(100), Some(20))),
+            check_room(10 * GB, Movie, &held, 25 * GB, lim(Some(100), Some(20))),
             Room::Start {
                 evict: vec!["old".into()]
             }
         );
-        // Plenty free; the cap bites: 10 held, cap 15, 10 wanted.
+        // Plenty free; the share bites: 10 held, share 15, 10 wanted.
         assert_eq!(
-            check_room(10 * GB, &held, 500 * GB, lim(Some(15), Some(20))),
+            check_room(10 * GB, Movie, &held, 500 * GB, lim(Some(15), Some(20))),
             Room::Start {
                 evict: vec!["old".into()]
             }
@@ -1036,18 +1276,40 @@ mod tests {
 
     #[test]
     fn a_download_that_can_never_fit_says_what_to_change() {
-        match check_room(150 * GB, &[], 500 * GB, lim(Some(100), Some(20))) {
+        // Bigger than its type's share: the reason names the share.
+        match check_room(150 * GB, Movie, &[], 500 * GB, lim(Some(100), Some(20))) {
             Room::Never { reason } => {
                 assert!(reason.contains("150.0 GB"), "{reason}");
-                assert!(reason.contains("100.0 GB"), "{reason}");
-                assert!(reason.contains("SKADI_WORKER_BUFFER_MAX_GB"), "{reason}");
+                assert!(
+                    reason.contains("film share of the buffer is 100.0 GB"),
+                    "{reason}"
+                );
+                assert!(reason.contains("worker.buffer_share_movie_gb"), "{reason}");
                 assert!(reason.contains("resume"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let tv = Limits {
+            shares: Shares {
+                movie: None,
+                tv: Some(50 * GB),
+                audiobook: None,
+            },
+            floor_bytes: None,
+        };
+        match check_room(60 * GB, Tv, &[], 500 * GB, tv) {
+            Room::Never { reason } => {
+                assert!(
+                    reason.contains("TV share of the buffer is 50.0 GB"),
+                    "{reason}"
+                );
+                assert!(reason.contains("worker.buffer_share_tv_gb"), "{reason}");
             }
             other => panic!("{other:?}"),
         }
         // Bigger than the buffer with everything in it gone, under the floor.
         let held = [seed("old", 10 * GB, 30)];
-        match check_room(40 * GB, &held, 40 * GB, lim(None, Some(20))) {
+        match check_room(40 * GB, Movie, &held, 40 * GB, lim(None, Some(20))) {
             Room::Never { reason } => {
                 assert!(
                     reason.contains("SKADI_WORKER_BUFFER_MIN_FREE_GB"),
@@ -1056,6 +1318,21 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// SKADI-T-0788: the log line reports the use of each type against its
+    /// share.
+    #[test]
+    fn the_status_line_reports_use_per_type() {
+        let held = [
+            seed_of(Tv, "t", 12 * GB, 10),
+            seed_of(Movie, "m", 3 * GB, 10),
+        ];
+        let line = status_line(&usage(&held, 100 * GB), Limits::default());
+        assert!(line.contains("film 3.0 GB (share 30.0 GB)"), "{line}");
+        assert!(line.contains("TV 12.0 GB (share 50.0 GB)"), "{line}");
+        assert!(line.contains("audiobook 0.0 MB (share 20.0 GB)"), "{line}");
+        assert!(line.contains("floor 20.0 GB"), "{line}");
     }
 
     #[test]
@@ -1089,7 +1366,7 @@ mod tests {
             (u.used, u.to_come, u.seeding, u.downloading),
             (200, 60, 1, 1)
         );
-        assert!(status_line(&u, Limits::default()).contains("cap 100.0 GB"));
+        assert!(status_line(&u, Limits::default()).contains("film 0.0 MB (share 30.0 GB)"));
         // A removed job's records go.
         b.forget("busy");
         assert!(!b.is_admitted("busy"));

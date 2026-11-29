@@ -56,9 +56,11 @@ pub struct Config {
     /// library volume. `None` (unset or empty): downloads stay on the library
     /// volume, as before.
     pub buffer_dir: Option<PathBuf>,
-    /// The buffer's size cap and free-space floor (SKADI-T-0784), from
-    /// `SKADI_WORKER_BUFFER_MAX_GB` (default 100) and
-    /// `SKADI_WORKER_BUFFER_MIN_FREE_GB` (default 20). Unused with no buffer.
+    /// The buffer's share per media type and its free-space floor
+    /// (SKADI-T-0784, SKADI-T-0788): the shares from
+    /// `worker.buffer_share_{movie,tv,audiobook}_gb` (default 30 / 50 / 20), the
+    /// floor from `SKADI_WORKER_BUFFER_MIN_FREE_GB` (default 20). Unused with
+    /// no buffer.
     pub buffer_limits: buffer::Limits,
     /// Incoming-peer TCP listen range.
     pub port_range: std::ops::Range<u16>,
@@ -288,7 +290,10 @@ impl Config {
             // Read from the worker's own environment, not the shared table: a
             // folder inside the worker container ([`resolve`](Self::resolve)).
             buffer_dir: None,
-            buffer_limits: buffer::Limits::default(),
+            buffer_limits: buffer::Limits {
+                shares: buffer::Shares::from_gb(skadi_config::BufferShares::from_view(view)?),
+                ..buffer::Limits::default()
+            },
             port_range: view.get_u16("worker.port_lo")?..view.get_u16("worker.port_hi")?,
             database_url,
             worker_id: view.get_string("worker.id")?,
@@ -362,7 +367,9 @@ impl Config {
         );
         let mut cfg = Self::from_view(&view, database_url, migrate)?;
         cfg.buffer_dir = buffer_dir_from_env();
-        cfg.buffer_limits = buffer_limits_from_env();
+        // The shares come from the table (above); the floor from this
+        // container's environment (SKADI-T-0788).
+        cfg.buffer_limits.floor_bytes = buffer_limits_from_env().floor_bytes;
         Ok(cfg)
     }
 
@@ -386,8 +393,27 @@ impl Config {
 /// `SKADI_WORKER_BUFFER_DIR`: an env-only worker setting, like
 /// `SKADI_WORKER_DISABLE_DHT`. Unset or empty means no buffer.
 pub fn buffer_limits_from_env() -> buffer::Limits {
+    if std::env::var("SKADI_WORKER_BUFFER_MAX_GB").is_ok_and(|v| !v.trim().is_empty()) {
+        tracing::warn!(
+            "SKADI_WORKER_BUFFER_MAX_GB is no longer read: the buffer has a share per media \
+             type (worker.buffer_share_movie_gb, _tv_gb, _audiobook_gb; SKADI-T-0788)"
+        );
+    }
+    let get = |key: &str, default: f64| {
+        std::env::var(skadi_config::env_name(key))
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(default)
+    };
+    let d = skadi_config::BufferShares::default();
+    let [movie, tv, audiobook] = skadi_config::BufferShares::KEYS;
     buffer::Limits::from_settings(
-        std::env::var("SKADI_WORKER_BUFFER_MAX_GB").ok().as_deref(),
+        skadi_config::BufferShares {
+            movie_gb: get(movie, d.movie_gb),
+            tv_gb: get(tv, d.tv_gb),
+            audiobook_gb: get(audiobook, d.audiobook_gb),
+        },
         std::env::var("SKADI_WORKER_BUFFER_MIN_FREE_GB")
             .ok()
             .as_deref(),
@@ -663,6 +689,9 @@ pub async fn build_api(cfg: &Config) -> anyhow::Result<Arc<Api>> {
 #[derive(Clone, Copy, PartialEq)]
 struct LiveSettings {
     slots: DownloadSlots,
+    /// The buffer shares per media type (SKADI-T-0788), pushed onto the
+    /// buffer each tick.
+    buffer_shares: buffer::Shares,
     up_limit_bps: Option<u32>,
     down_limit_bps: Option<u32>,
     seed_policy: SeedPolicy,
@@ -675,6 +704,7 @@ impl LiveSettings {
     fn from_cfg(cfg: &Config) -> Self {
         Self {
             slots: cfg.slots,
+            buffer_shares: cfg.buffer_limits.shares,
             up_limit_bps: cfg.up_limit_bps,
             down_limit_bps: cfg.down_limit_bps,
             seed_policy: cfg.seed_policy,
@@ -695,6 +725,7 @@ impl LiveSettings {
         );
         Ok(Self {
             slots: DownloadSlots::from_view(&view)?,
+            buffer_shares: buffer::Shares::from_gb(skadi_config::BufferShares::from_view(&view)?),
             up_limit_bps: bps_limit(view.get_u64("worker.up_limit_bps")?),
             down_limit_bps: bps_limit(view.get_u64("worker.down_limit_bps")?),
             seed_policy: SeedPolicy::from_config(
@@ -848,6 +879,12 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             last_live = Some(live);
         }
         live.apply_ratelimits(&api);
+        if let Some(b) = buffer.as_ref()
+            && b.limits().shares != live.buffer_shares
+        {
+            b.set_shares(live.buffer_shares);
+            log_buffer_status(&store, b).await;
+        }
 
         handle_removals(&api, &store, buffer.as_ref()).await;
         // The startup pass again, on a timer (SKADI-T-0764): a torrent that lost
@@ -1819,7 +1856,7 @@ async fn wait_for_room(
             continue;
         };
         let held = buffer::held_jobs(buffer, &jobs);
-        match buffer::check_room(size, &held, free, buffer.limits()) {
+        match buffer::check_room(size, job.queue(), &held, free, buffer.limits()) {
             buffer::Room::Start { evict } => {
                 for victim in &evict {
                     if let Some(v) = jobs.iter().find(|j| &j.id == victim) {

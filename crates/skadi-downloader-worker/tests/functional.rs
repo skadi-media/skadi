@@ -122,6 +122,7 @@ async fn picks_up_and_downloads_from_magnet_url_and_watch_folder() {
         slots: skadi_downloader_worker::DownloadSlots::default(),
         stall_timeout_secs: None,
         metadata_timeout_secs: None,
+        set_aside: skadi_store::SetAsidePolicy::default(),
         lease_secs: 120,
         extra_trackers: Vec::new(),
     };
@@ -233,6 +234,7 @@ async fn seed_time_limit_stops_seeding_after_completion() {
         slots: skadi_downloader_worker::DownloadSlots::default(),
         stall_timeout_secs: None,
         metadata_timeout_secs: None,
+        set_aside: skadi_store::SetAsidePolicy::default(),
         lease_secs: 120,
         extra_trackers: Vec::new(),
     };
@@ -306,6 +308,7 @@ async fn tracker_drops_a_torrent_whose_row_is_already_removed() {
         slots: skadi_downloader_worker::DownloadSlots::default(),
         stall_timeout_secs: None,
         metadata_timeout_secs: None,
+        set_aside: skadi_store::SetAsidePolicy::default(),
         lease_secs: 120,
         extra_trackers: Vec::new(),
     };

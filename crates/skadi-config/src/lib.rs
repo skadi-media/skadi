@@ -688,6 +688,36 @@ pub const REGISTRY: &[ConfigKeySpec] = &[
         default: "2",
         tier: Tier::Tier1,
     },
+    // A download with no progress is set aside (SKADI-T-0789): its slot goes
+    // to the next of its type and it comes back later. Minutes with no
+    // progress before a set-aside: `unstarted` while nothing was ever fetched
+    // (no metadata or no peers), `stalled` once some data was. The wait
+    // before it comes back starts at `wait` and doubles each time; the
+    // `tries`th set-aside stops it for good. `0` turns a window off.
+    ConfigKeySpec {
+        key: "worker.set_aside_unstarted_mins",
+        kind: ValueKind::U64,
+        default: "30",
+        tier: Tier::Tier1,
+    },
+    ConfigKeySpec {
+        key: "worker.set_aside_stalled_mins",
+        kind: ValueKind::U64,
+        default: "120",
+        tier: Tier::Tier1,
+    },
+    ConfigKeySpec {
+        key: "worker.set_aside_wait_mins",
+        kind: ValueKind::U64,
+        default: "60",
+        tier: Tier::Tier1,
+    },
+    ConfigKeySpec {
+        key: "worker.set_aside_tries",
+        kind: ValueKind::U64,
+        default: "5",
+        tier: Tier::Tier1,
+    },
     // The share of the download buffer of each media type, in GB
     // (SKADI-T-0788). They replace the buffer's single size cap
     // (`SKADI_WORKER_BUFFER_MAX_GB`, SKADI-T-0784); the defaults add up to its
@@ -943,6 +973,22 @@ pub const HELP: &[(&str, &str)] = &[
     (
         "worker.slots_tv",
         "How many TV downloads run at the same time. These slots are kept for TV. 0 means no TV downloads.",
+    ),
+    (
+        "worker.set_aside_unstarted_mins",
+        "Minutes a download may hold its slot with nothing fetched (no metadata or no peers) before it is set aside: its slot goes to the next download of its type, and it is tried again later. 0 turns this off.",
+    ),
+    (
+        "worker.set_aside_stalled_mins",
+        "Minutes a started download may go without fetching a byte before it is set aside and tried again later. 0 turns this off.",
+    ),
+    (
+        "worker.set_aside_wait_mins",
+        "Minutes a set-aside download waits before it goes back to the end of its type's queue. The wait doubles each time it is set aside again without progress.",
+    ),
+    (
+        "worker.set_aside_tries",
+        "The set-aside that stops a download for good. Its release is then given up on, and Skadi searches for another.",
     ),
     (
         "worker.buffer_share_movie_gb",

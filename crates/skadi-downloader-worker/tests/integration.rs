@@ -41,6 +41,7 @@ async fn downloads_via_worker_api() {
         slots: skadi_downloader_worker::DownloadSlots::default(),
         stall_timeout_secs: None,
         metadata_timeout_secs: None,
+        set_aside: skadi_store::SetAsidePolicy::default(),
         lease_secs: 120,
         extra_trackers: Vec::new(),
     };
@@ -124,6 +125,7 @@ async fn worker_db_queue_claim_track_remove() {
         slots: skadi_downloader_worker::DownloadSlots::default(),
         stall_timeout_secs: None,
         metadata_timeout_secs: None,
+        set_aside: skadi_store::SetAsidePolicy::default(),
         lease_secs: 120,
         extra_trackers: Vec::new(),
     };

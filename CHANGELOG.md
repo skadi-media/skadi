@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- A download with no progress is set aside: no metadata or no peers for 30 minutes since the claim, or no byte fetched for 2 hours once some data was. Its slot goes to the next download of its type at once; it comes back at the end of its type's queue after 1 hour, then 2, 4 and 8. A try that fetched data starts the count again; the 5th set-aside in a row stops it for good with the reason. The fetched data stays. New status `set_aside`; the timings are settings (`worker.set_aside_*`). A docs page covers the queue (SKADI-T-0789).
+
 ### Changed
 - The download buffer has a share per media type in place of its single size cap: films 30 GB, TV 50 GB and audiobooks 20 GB by default (`worker.buffer_share_movie_gb`, `_tv_gb`, `_audiobook_gb`; Downloads settings, or `SKADI_WORKER_BUFFER_SHARE_*_GB` in the worker's environment). A new download is admitted only when it fits in its type's share, and only seeds of its type are evicted for it. The free-space floor stays one value. A download bigger than its share gets `buffer_too_small` with the share in the reason. The buffer log line reports use per type. `SKADI_WORKER_BUFFER_MAX_GB` is no longer read (SKADI-T-0788).
 - Download slots per media type replace the single active-download cap: films 2, TV 4 and audiobooks 2 by default (`worker.slots_movie`, `worker.slots_tv`, `worker.slots_audiobook`). The worker claims each type on its own, priority then age, up to its slots; a type's free slots are not used by another type. The total is their sum. `worker.max_active` is gone, and its stored value is deleted at boot. A download with no media type waits in the film queue. Queue moves on the Downloads page stay within the row's type (SKADI-T-0787).

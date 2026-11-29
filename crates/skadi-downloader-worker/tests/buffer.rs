@@ -83,6 +83,7 @@ fn config(l: &Layout, buffer: Option<PathBuf>, port: u16) -> Config {
         slots: skadi_downloader_worker::DownloadSlots::default(),
         stall_timeout_secs: None,
         metadata_timeout_secs: None,
+        set_aside: skadi_store::SetAsidePolicy::default(),
         lease_secs: 120,
         extra_trackers: Vec::new(),
     }
@@ -516,6 +517,59 @@ async fn each_type_is_admitted_against_its_own_share() {
         std::fs::read(l.complete.join("Some Film/episode.mkv")).unwrap(),
         film_payload
     );
+    agent.abort();
+    let _ = std::fs::remove_dir_all(&l.base);
+}
+
+/// SKADI-T-0789, end to end: a download with part of its data on disk and no
+/// peer fetches nothing more, so after its window (1 minute here) it is set
+/// aside: its slot goes to the next film, which downloads, and the data it
+/// had stays on disk for its next try.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_with_no_progress_is_set_aside_and_its_slot_goes_to_the_next() {
+    let l = layout("set-aside").await;
+    let (next_torrent, next_payload) = another_torrent(&l, "next", 13).await;
+    // "dead": the first half of its data, no peer for the rest.
+    let partial = l.incomplete.join(REF).join("episode.mkv");
+    std::fs::create_dir_all(partial.parent().unwrap()).unwrap();
+    let half = &l.payload[..l.payload.len() / 2];
+    std::fs::write(&partial, half).unwrap();
+    // "next": all of its data, so it finishes at its first check.
+    let next_file = l.incomplete.join("Next Film").join("episode.mkv");
+    std::fs::create_dir_all(next_file.parent().unwrap()).unwrap();
+    std::fs::write(&next_file, &next_payload).unwrap();
+
+    let cfg = config(&l, None, 27971);
+    let agent = tokio::spawn(run(cfg.clone()));
+    let store = store_of(&cfg).await;
+    for (key, value) in [
+        ("worker.slots_movie", "1"),
+        ("worker.set_aside_stalled_mins", "1"),
+        ("worker.set_aside_unstarted_mins", "1"),
+    ] {
+        store
+            .set_config(key, value, ConfigSource::Runtime)
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let dead = enqueue_typed(&store, &l, REF, &l.torrent, Some("2000")).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let next = enqueue_typed(&store, &l, "Next Film", &next_torrent, Some("2000")).await;
+
+    let aside = wait_status(&store, &dead.id, DownloadJobStatus::SetAside, 150).await;
+    assert_eq!(aside.set_aside_count, 1);
+    assert!(aside.retry_after.is_some());
+    let reason = aside.error.clone().unwrap_or_default();
+    assert!(reason.contains("No data fetched for 1 minute"), "{reason}");
+    assert!(aside.progress_bytes > 0, "the try had data: {aside:?}");
+    // Its slot went to the next film.
+    wait_completed(&store, &next.id, 60).await;
+    // The data it had is kept.
+    let kept = std::fs::read(&partial).unwrap();
+    assert!(kept.len() >= half.len());
+    assert_eq!(&kept[..half.len()], half, "the fetched data stays");
+
     agent.abort();
     let _ = std::fs::remove_dir_all(&l.base);
 }

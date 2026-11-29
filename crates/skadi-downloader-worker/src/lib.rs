@@ -26,7 +26,8 @@ use librqbit::{
 pub use skadi_config::DownloadSlots;
 use skadi_store::{
     ConfigRepo, ConfigSource, DownloadCategory, DownloadCategoryRepo, DownloadJob, DownloadJobRepo,
-    DownloadJobStatus, DownloadProgress, MediaQueue, NewDownloadJob, Store, WorkerStatusRepo,
+    DownloadJobStatus, DownloadProgress, MediaQueue, NewDownloadJob, SetAsideOutcome,
+    SetAsidePolicy, Store, WorkerStatusRepo,
 };
 
 /// This worker build's version, reported in its liveness heartbeat (SKADI-T-0288).
@@ -99,6 +100,9 @@ pub struct Config {
     /// audiobooks) can take a long time to find peers — erroring them is worse than
     /// waiting, so the default is no timeout.
     pub metadata_timeout_secs: Option<i64>,
+    /// When a download with no progress is set aside, how long it waits, and
+    /// the try that stops it (SKADI-T-0789, `worker.set_aside_*`).
+    pub set_aside: SetAsidePolicy,
     /// Claim-lease length in seconds, refreshed every tick while tracking
     /// (SKADI-T-0214).
     pub lease_secs: i64,
@@ -136,12 +140,73 @@ pub fn is_stalled(no_progress_secs: i64, peers: i32, stall_timeout_secs: Option<
     matches!(stall_timeout_secs, Some(t) if t > 0 && peers <= 0 && no_progress_secs >= t)
 }
 
+/// Whether a try with no progress for `flat_for` is set aside (SKADI-T-0789),
+/// and the reason a person reads: `ever_fetched` picks the window, `unstarted`
+/// (no metadata or no peers) while nothing was fetched, `stalled` after. Pure.
+#[must_use]
+pub fn set_aside_reason(
+    policy: &SetAsidePolicy,
+    ever_fetched: bool,
+    flat_for: Duration,
+) -> Option<String> {
+    let window = policy.window(ever_fetched)?;
+    if flat_for < window {
+        return None;
+    }
+    Some(if ever_fetched {
+        format!("No data fetched for {}.", human_minutes(window))
+    } else {
+        format!(
+            "No metadata or no peers for {} since the claim.",
+            human_minutes(window)
+        )
+    })
+}
+
 /// How many new downloads of one media type to claim this tick: that type's
 /// slots minus its active count, never below 0. Pure (SKADI-T-0212,
 /// SKADI-T-0787).
 #[must_use]
 pub fn claim_budget(active: usize, slots: usize) -> usize {
     slots.saturating_sub(active)
+}
+
+/// The set-aside policy from the config table (SKADI-T-0789): the minutes of
+/// `worker.set_aside_*`, each `0` or more; the tries at least 1.
+pub fn set_aside_from_view(
+    view: &skadi_config::ConfigView,
+) -> Result<SetAsidePolicy, skadi_config::ConfigError> {
+    let mins = |key: &str| -> Result<i64, skadi_config::ConfigError> {
+        Ok(i64::try_from(view.get_u64(key)?)
+            .unwrap_or(i64::MAX / 60)
+            .saturating_mul(60))
+    };
+    Ok(SetAsidePolicy {
+        unstarted_secs: mins("worker.set_aside_unstarted_mins")?,
+        stalled_secs: mins("worker.set_aside_stalled_mins")?,
+        wait_secs: mins("worker.set_aside_wait_mins")?,
+        max_tries: i32::try_from(view.get_u64("worker.set_aside_tries")?.max(1))
+            .unwrap_or(i32::MAX),
+    })
+}
+
+/// The set-aside policy from the worker's environment, for a worker with no
+/// config table: each `SKADI_WORKER_SET_ASIDE_*` falls back to its default.
+fn set_aside_from_env() -> SetAsidePolicy {
+    let pairs = [
+        "worker.set_aside_unstarted_mins",
+        "worker.set_aside_stalled_mins",
+        "worker.set_aside_wait_mins",
+        "worker.set_aside_tries",
+    ]
+    .into_iter()
+    .filter_map(|k| {
+        std::env::var(skadi_config::env_name(k))
+            .ok()
+            .filter(|v| v.trim().parse::<u64>().is_ok())
+            .map(|v| (k.to_string(), v.trim().to_string()))
+    });
+    set_aside_from_view(&skadi_config::ConfigView::from_pairs(pairs)).unwrap_or_default()
 }
 
 /// The slots of one media queue (SKADI-T-0787).
@@ -259,6 +324,7 @@ impl Config {
                 .then(|| env_bps("SKADI_WORKER_STALL_TIMEOUT_SECS") as i64),
             metadata_timeout_secs: (env_bps("SKADI_WORKER_METADATA_TIMEOUT_SECS") > 0)
                 .then(|| env_bps("SKADI_WORKER_METADATA_TIMEOUT_SECS") as i64),
+            set_aside: set_aside_from_env(),
             lease_secs: std::env::var("SKADI_WORKER_LEASE_SECS")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -317,6 +383,7 @@ impl Config {
                 let v = view.get_u64("worker.metadata_timeout_secs")?;
                 (v > 0).then_some(v as i64)
             },
+            set_aside: set_aside_from_view(view)?,
             lease_secs: view.get_u64("worker.lease_secs")? as i64,
             extra_trackers: parse_tracker_list(&view.get_string("worker.extra_trackers")?),
         })
@@ -697,6 +764,7 @@ struct LiveSettings {
     seed_policy: SeedPolicy,
     stall_timeout_secs: Option<i64>,
     metadata_timeout_secs: Option<i64>,
+    set_aside: SetAsidePolicy,
 }
 
 impl LiveSettings {
@@ -710,6 +778,7 @@ impl LiveSettings {
             seed_policy: cfg.seed_policy,
             stall_timeout_secs: cfg.stall_timeout_secs,
             metadata_timeout_secs: cfg.metadata_timeout_secs,
+            set_aside: cfg.set_aside,
         }
     }
 
@@ -741,6 +810,7 @@ impl LiveSettings {
                 let v = view.get_u64("worker.metadata_timeout_secs")?;
                 (v > 0).then_some(v as i64)
             },
+            set_aside: set_aside_from_view(&view)?,
         })
     }
 
@@ -911,6 +981,16 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             Ok(_) => {}
             Err(e) => tracing::warn!("reclaim_expired_downloads failed: {e}"),
         }
+        // Set-aside downloads whose wait is over go back to the end of their
+        // type's queue (SKADI-T-0789), before this tick's claims.
+        match store.return_due_set_asides().await {
+            Ok(back) => {
+                for j in back {
+                    tracing::info!(job = %j.id, tries = j.set_aside_count, queue = j.queue().as_str(), "set-aside download back in the queue");
+                }
+            }
+            Err(e) => tracing::warn!("return_due_set_asides failed: {e}"),
+        }
 
         // Drain each media queue, bounded by its slots (SKADI-T-0787), in the
         // store's claim order (priority, then age; SKADI-T-0692).
@@ -925,6 +1005,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 live.seed_policy,
                 live.stall_timeout_secs,
                 live.metadata_timeout_secs,
+                live.set_aside,
                 cfg.lease_secs,
             ));
         }
@@ -1309,10 +1390,14 @@ async fn handle_pauses(api: &Arc<Api>, store: &Store) {
             return;
         }
     };
-    for job in jobs
-        .into_iter()
-        .filter(|j| j.status == DownloadJobStatus::Paused)
-    {
+    // A set-aside row's torrent stays paused too (SKADI-T-0789): a session
+    // restore starts every torrent it knows.
+    for job in jobs.into_iter().filter(|j| {
+        matches!(
+            j.status,
+            DownloadJobStatus::Paused | DownloadJobStatus::SetAside
+        )
+    }) {
         if let Some(hash) = &job.info_hash
             && let Ok(id) = TorrentIdOrHash::parse(hash)
             && let Err(e) = api.api_torrent_action_pause(id).await
@@ -1599,6 +1684,7 @@ async fn run_job(
     policy: SeedPolicy,
     stall_timeout_secs: Option<i64>,
     metadata_timeout_secs: Option<i64>,
+    set_aside: SetAsidePolicy,
     lease_secs: i64,
 ) {
     let id = job.id.clone();
@@ -1686,26 +1772,48 @@ async fn run_job(
     // `reclaim_expired_downloads` leaves it alone (no double-add) however long it
     // waits. A genuinely dead magnet then holds a slot of its type until removed —
     // set a positive cap to bound that.
+    //
+    // The set-aside window (SKADI-T-0789) bounds the same wait: no metadata
+    // within it, and the job gives its slot back to be tried again later. The
+    // smaller of the two limits applies.
+    let add_started = std::time::Instant::now();
     let add_fut = api.api_add_torrent(add, opts);
-    let added = match metadata_timeout_secs {
-        Some(t) if t > 0 => {
-            match tokio::time::timeout(Duration::from_secs(t as u64), add_fut).await {
-                Ok(r) => r,
-                Err(_) => {
-                    mark_error(
-                        &store,
-                        &id,
-                        &format!(
-                            "torrent metadata did not resolve within {t}s (no peers / dead magnet?)"
-                        ),
-                    )
-                    .await;
-                    return;
-                }
+    let meta_limit = metadata_timeout_secs
+        .filter(|t| *t > 0)
+        .map(|t| (Duration::from_secs(t as u64), false));
+    let aside_limit = set_aside.window(job.progress_bytes > 0).map(|d| (d, true));
+    let limit = [meta_limit, aside_limit]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(d, _)| *d);
+    let added = match limit {
+        None => add_fut.await,
+        Some((d, aside)) => match tokio::time::timeout(d, add_fut).await {
+            Ok(r) => r,
+            Err(_) if aside => {
+                let reason = set_aside_reason(&set_aside, job.progress_bytes > 0, d)
+                    .unwrap_or_else(|| "No metadata since the claim.".to_string());
+                set_aside_job(&api, &store, &id, None, &reason, false, &set_aside).await;
+                return;
             }
-        }
-        _ => add_fut.await,
+            Err(_) => {
+                mark_error(
+                    &store,
+                    &id,
+                    &format!(
+                        "torrent metadata did not resolve within {}s (no peers / dead magnet?)",
+                        d.as_secs()
+                    ),
+                )
+                .await;
+                return;
+            }
+        },
     };
+    // The time the add took counts toward the set-aside window of a try that
+    // has fetched nothing (no metadata, SKADI-T-0789); a wait for buffer room
+    // below does not.
+    let add_took = add_started.elapsed();
     let info_hash = match added {
         Ok(resp) => resp.details.info_hash,
         Err(e) => {
@@ -1746,9 +1854,51 @@ async fn run_job(
         false,
         policy,
         stall_timeout_secs,
+        Some((set_aside, add_took)),
         lease_secs,
     )
     .await;
+}
+
+/// `30 minutes`, `2 hours`, `90 minutes`: a window for a reason a person reads.
+fn human_minutes(d: Duration) -> String {
+    let mins = d.as_secs() / 60;
+    if mins >= 60 && mins.is_multiple_of(60) {
+        let h = mins / 60;
+        format!("{h} hour{}", if h == 1 { "" } else { "s" })
+    } else {
+        format!("{mins} minute{}", if mins == 1 { "" } else { "s" })
+    }
+}
+
+/// Set a job aside after a stretch with no progress (SKADI-T-0789): pause its
+/// torrent, which keeps the data fetched, and record the set-aside on the row,
+/// which frees its slot. At the last try the row is stopped for good instead.
+#[allow(clippy::too_many_arguments)]
+async fn set_aside_job(
+    api: &Arc<Api>,
+    store: &Store,
+    id: &str,
+    torrent_id: Option<TorrentIdOrHash>,
+    reason: &str,
+    made_progress: bool,
+    policy: &SetAsidePolicy,
+) {
+    if let Some(t) = torrent_id
+        && let Err(e) = api.api_torrent_action_pause(t).await
+    {
+        tracing::warn!(job = %id, "pausing the set-aside torrent failed (continuing): {e}");
+    }
+    match store.set_aside(id, reason, made_progress, policy).await {
+        Ok(SetAsideOutcome::SetAside { count, retry_after }) => {
+            tracing::info!(job = %id, tries = count, %retry_after, "{reason} Set aside; its slot goes to the next download of its type")
+        }
+        Ok(SetAsideOutcome::Stopped { count }) => {
+            tracing::warn!(job = %id, tries = count, "{reason} Stopped for good after {count} tries")
+        }
+        Ok(SetAsideOutcome::NotTracked) => {}
+        Err(e) => tracing::warn!(job = %id, "set_aside failed: {e}"),
+    }
 }
 
 /// One room check at a time over the worker, so two new downloads cannot both
@@ -2084,7 +2234,7 @@ async fn reattach_seed(
     );
     // Seeding rows aren't lease-tracked (`lease_secs` unused on the seeding path).
     track(
-        api, store, id, job, buffer, torrent_id, info_hash, tick, true, policy, None, 0,
+        api, store, id, job, buffer, torrent_id, info_hash, tick, true, policy, None, None, 0,
     )
     .await;
 }
@@ -2108,12 +2258,25 @@ async fn track(
     mut seeding: bool,
     policy: SeedPolicy,
     stall_timeout_secs: Option<i64>,
+    set_aside: Option<(SetAsidePolicy, Duration)>,
     lease_secs: i64,
 ) {
     // Stall tracking (SKADI-T-0213): remember the last progress and when it changed,
     // so a no-progress-no-peers stretch flips the row to `stalled` (and back).
     let mut last_progress = job.progress_bytes;
-    let mut last_progress_at = std::time::Instant::now();
+    // A try that has fetched nothing started its clock at the add
+    // (SKADI-T-0789): the metadata wait counts.
+    let mut last_progress_at = match set_aside {
+        Some((_, add_took)) if job.progress_bytes <= 0 => std::time::Instant::now()
+            .checked_sub(add_took)
+            .unwrap_or_else(std::time::Instant::now),
+        _ => std::time::Instant::now(),
+    };
+    let set_aside = set_aside.map(|(p, _)| p);
+    // What the row held at the claim: a try "made progress" when it fetched
+    // more than this (SKADI-T-0789).
+    let try_start_bytes = job.progress_bytes;
+    let mut checking_since: Option<std::time::Instant> = None;
     let mut stalled_marked = job.status == DownloadJobStatus::Stalled;
     loop {
         // Re-read the row each tick: confirm it's still in a tracked state and keep
@@ -2248,6 +2411,36 @@ async fn track(
                     let _ = store.set_download_stalled(&id, true).await;
                     stalled_marked = true;
                 }
+            }
+            // The client checking the files it has is not a stretch with no
+            // progress: the set-aside clock stops while it does (SKADI-T-0394).
+            let checking = matches!(stats.state, TorrentStatsState::Initializing { .. });
+            match (checking, checking_since) {
+                (true, None) => checking_since = Some(std::time::Instant::now()),
+                (false, Some(t)) => {
+                    last_progress_at += t.elapsed();
+                    checking_since = None;
+                }
+                _ => {}
+            }
+            // Set aside a download with no progress for its window
+            // (SKADI-T-0789): its slot goes to the next of its type.
+            if !checking
+                && let Some(p) = set_aside.as_ref()
+                && let Some(reason) =
+                    set_aside_reason(p, last_progress > 0, last_progress_at.elapsed())
+            {
+                set_aside_job(
+                    &api,
+                    &store,
+                    &id,
+                    Some(torrent_id),
+                    &reason,
+                    last_progress > try_start_bytes,
+                    p,
+                )
+                .await;
+                return;
             }
         }
 
@@ -2841,6 +3034,7 @@ mod tests {
             slots: DownloadSlots::default(),
             stall_timeout_secs: None,
             metadata_timeout_secs: None,
+            set_aside: SetAsidePolicy::default(),
             lease_secs: 120,
             extra_trackers: Vec::new(),
         }
@@ -3026,6 +3220,9 @@ mod tests {
             import_state: None,
             import_error: None,
             priority: 0,
+            set_aside_count: 0,
+            retry_after: None,
+            queued_at: None,
         }
     }
 
@@ -3212,6 +3409,9 @@ mod tests {
             import_state: None,
             import_error: None,
             priority: 0,
+            set_aside_count: 0,
+            retry_after: None,
+            queued_at: None,
         };
         let jobs = vec![
             job("1", Some("AAAA"), DownloadJobStatus::Downloading),
@@ -3319,6 +3519,52 @@ mod tests {
         let err = reject_non_torrent_body("https://x/t", "", b"")
             .expect_err("an empty body is not a torrent");
         assert!(err.to_string().contains("0 bytes"), "{err}");
+    }
+
+    /// SKADI-T-0789: 30 minutes with nothing fetched, 2 hours once data was.
+    #[test]
+    fn a_try_is_set_aside_after_its_window_with_a_reason() {
+        let p = SetAsidePolicy::default();
+        let m = |n: u64| Duration::from_secs(n * 60);
+        assert_eq!(set_aside_reason(&p, false, m(29)), None);
+        assert_eq!(
+            set_aside_reason(&p, false, m(30)).as_deref(),
+            Some("No metadata or no peers for 30 minutes since the claim.")
+        );
+        assert_eq!(set_aside_reason(&p, true, m(119)), None);
+        assert_eq!(
+            set_aside_reason(&p, true, m(120)).as_deref(),
+            Some("No data fetched for 2 hours.")
+        );
+        let off = SetAsidePolicy {
+            stalled_secs: 0,
+            ..p
+        };
+        assert_eq!(set_aside_reason(&off, true, m(10_000)), None);
+    }
+
+    #[test]
+    fn the_set_aside_timings_are_settings_with_defaults() {
+        let d = set_aside_from_view(&skadi_config::ConfigView::default()).unwrap();
+        assert_eq!(d, SetAsidePolicy::default());
+        assert_eq!(
+            (d.unstarted_secs, d.stalled_secs, d.wait_secs, d.max_tries),
+            (1800, 7200, 3600, 5)
+        );
+        let view = skadi_config::ConfigView::from_pairs([
+            (
+                "worker.set_aside_unstarted_mins".to_string(),
+                "10".to_string(),
+            ),
+            ("worker.set_aside_stalled_mins".to_string(), "0".to_string()),
+            ("worker.set_aside_wait_mins".to_string(), "15".to_string()),
+            ("worker.set_aside_tries".to_string(), "0".to_string()),
+        ]);
+        let p = set_aside_from_view(&view).unwrap();
+        assert_eq!(
+            (p.unstarted_secs, p.stalled_secs, p.wait_secs, p.max_tries),
+            (600, 0, 900, 1)
+        );
     }
 
     #[test]

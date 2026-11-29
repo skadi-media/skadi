@@ -1131,6 +1131,9 @@ mod tests {
             import_state: None,
             import_error: None,
             priority: 0,
+            set_aside_count: 0,
+            retry_after: None,
+            queued_at: None,
         }
     }
 

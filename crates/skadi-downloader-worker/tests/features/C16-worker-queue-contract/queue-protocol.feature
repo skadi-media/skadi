@@ -260,3 +260,35 @@ Feature: The worker's side of the downloads-queue contract — claim, lease, pro
     Then "t1" is downloading
     And "t2" is queued again
     And "f1" is downloading
+
+  @C16 @passing @SKADI-T-0789
+  Scenario: a set-aside download gives its slot to the next of its type at once
+    Given the daemon enqueued the audiobook "dead"
+    And the daemon enqueued the audiobook "next"
+    When worker "w1" runs a claim tick with 0 film, 0 TV and 1 audiobook slots
+    Then the tick claims "dead"
+    When the worker sets "dead" aside with no progress
+    Then "dead" is set aside for 1 hour after 1 try
+    And 0 audiobook transfers count as active
+    When worker "w1" runs a claim tick with 0 film, 0 TV and 1 audiobook slots
+    Then the tick claims "next"
+
+  @C16 @passing @SKADI-T-0789
+  Scenario: the wait doubles for each set-aside without progress, and the 5th stops it for good
+    Given the daemon enqueued the TV show "dead"
+    When "dead" is claimed and set aside with no progress 4 times
+    Then "dead" is set aside for 8 hours after 4 tries
+    When "dead" is claimed and set aside with no progress 1 time
+    Then "dead" is error
+    And "dead" carries an error that starts with "Stopped after 5 tries with no progress"
+
+  @C16 @passing @SKADI-T-0789
+  Scenario: a set-aside download whose wait is over goes back to the end of its type's queue
+    Given the daemon enqueued the film "dead"
+    And the daemon enqueued the film "f2"
+    When worker "w1" runs a claim tick with 1 film, 0 TV and 0 audiobook slots
+    And the worker sets "dead" aside with no progress and no wait
+    And the daemon enqueued the film "f3"
+    And the worker puts the due set-aside downloads back
+    And worker "w1" runs a claim tick with 3 film, 0 TV and 0 audiobook slots
+    Then the tick claims "f2", "f3", "dead"

@@ -187,6 +187,9 @@ fn download_row(w: &mut World, acquirable: String, done: i64, total: i64, eta: i
         import_state: None,
         import_error: None,
         priority: 0,
+        set_aside_count: 0,
+        retry_after: None,
+        queued_at: None,
     });
 }
 

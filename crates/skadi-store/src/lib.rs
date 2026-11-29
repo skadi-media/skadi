@@ -48,7 +48,7 @@ pub use decision_history::{DecisionEntry, DecisionHistoryRepo};
 pub use diesel_dualdb::DualConnection;
 pub use downloads::{
     DownloadJob, DownloadJobRepo, DownloadJobStatus, DownloadProgress, ImportState, MediaQueue,
-    NewDownloadJob, QueueMove,
+    NewDownloadJob, QueueMove, SetAsideOutcome, SetAsidePolicy,
 };
 pub use history::{HistoryCounts, HistoryCursor, HistoryEntry, HistoryQuery, HistoryRepo};
 pub use import_lists::{ImportList, ImportListExclusion, ImportListRepo};

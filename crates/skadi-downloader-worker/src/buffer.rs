@@ -380,7 +380,7 @@ pub fn held_jobs(buffer: &Buffer, jobs: &[DownloadJob]) -> Vec<Held> {
             let done = j.progress_bytes.clamp(0, j.total_bytes.max(0)) as u64;
             let still_downloading = matches!(
                 j.status,
-                S::Queued | S::Downloading | S::Stalled | S::Paused
+                S::Queued | S::Downloading | S::Stalled | S::Paused | S::SetAside
             );
             Held {
                 job_id: j.id.clone(),
@@ -811,6 +811,9 @@ mod tests {
             import_state: None,
             import_error: None,
             priority: 0,
+            set_aside_count: 0,
+            retry_after: None,
+            queued_at: None,
         }
     }
 

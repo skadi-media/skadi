@@ -35,14 +35,14 @@ Feature: Settings store — boot seeding order and the hot-reload contract (C03)
     When the supervisor reconciles
     And the client sends PUT "/api/v1/downloads/settings" with body:
       """
-      { "max_active": 2, "down_limit_bps": 0, "up_limit_bps": 100000, "seed_ratio": 0.0, "seed_time_mins": 0, "seed_action": "stop" }
+      { "slots_movie": 2, "down_limit_bps": 0, "up_limit_bps": 100000, "seed_ratio": 0.0, "seed_time_mins": 0, "seed_action": "stop" }
       """
     Then the response status is 204
     When the supervisor reconciles
     Then every reloader has been applied 2 times
     When the client sends PUT "/api/v1/downloads/settings" with body:
       """
-      { "max_active": 2, "down_limit_bps": 0, "up_limit_bps": 100000, "seed_ratio": 0.0, "seed_time_mins": 0, "seed_action": "stop" }
+      { "slots_movie": 2, "down_limit_bps": 0, "up_limit_bps": 100000, "seed_ratio": 0.0, "seed_time_mins": 0, "seed_action": "stop" }
       """
     And the supervisor reconciles
     Then every reloader has been applied 2 times

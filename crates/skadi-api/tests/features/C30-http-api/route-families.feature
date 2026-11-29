@@ -99,17 +99,23 @@ Feature: C30 route families on the base router
     Then the response field "path" contains "big-buck-bunny"
 
   @C30 @passing
-  Scenario: download worker settings default to unlimited and clamp the seed action
+  Scenario: download worker settings default to slots per media type and clamp the seed action
+    # SKADI-T-0787: films 2, TV 4, audiobooks 2; the total is their sum.
     When the client requests GET "/api/v1/downloads/settings"
-    Then the response field "max_active" is "0"
+    Then the response field "slots_movie" is "2"
+    And the response field "slots_tv" is "4"
+    And the response field "slots_audiobook" is "2"
+    And the response field "slots_total" is "8"
     And the response field "seed_action" is "stop"
     When the client sends PUT "/api/v1/downloads/settings" with body:
       """
-      { "max_active": 3, "down_limit_bps": 1000, "up_limit_bps": 0, "seed_ratio": 1.5, "seed_time_mins": 60, "seed_action": "banana" }
+      { "slots_movie": 3, "slots_tv": 1, "slots_audiobook": 0, "down_limit_bps": 1000, "up_limit_bps": 0, "seed_ratio": 1.5, "seed_time_mins": 60, "seed_action": "banana" }
       """
     Then the response status is 204
     When the client requests GET "/api/v1/downloads/settings"
-    Then the response field "max_active" is "3"
+    Then the response field "slots_movie" is "3"
+    And the response field "slots_audiobook" is "0"
+    And the response field "slots_total" is "4"
     And the response field "seed_ratio" is "1.5"
     And the response field "seed_action" is "stop"
 

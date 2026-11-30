@@ -62,3 +62,12 @@ count. A download held as `buffer_too_small` is never given up on.
   share of each type. The hint under a share says where it is set: the worker's
   environment (`SKADI_WORKER_BUFFER_SHARE_*_GB`, which wins at each worker
   start), these settings, or the default.
+
+## One download per item
+
+A search for an item that still has a download in flight (queued, in a slot,
+paused, set aside or held for buffer room) grabs nothing new: the run
+re-attaches to that download and watches it to its end. So a run that ends
+while its download waits, at the monitor's 20-hour limit or at a restart,
+does not lead to a second download of the item. A finished, failed or
+given-up download does not count: the item is searched as before.

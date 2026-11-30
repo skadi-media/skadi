@@ -691,3 +691,302 @@ fn concurrency_is_three_by_default_and_1_to_8() {
     assert_eq!(concurrency(Some(4)), 4);
     assert_eq!(concurrency(Some(64)), MAX_CONCURRENCY);
 }
+
+// ---- Joining the parts of a multi-file book (SKADI-T-0796) ----
+
+async fn set_holding(store: &Store, holding: &Path) {
+    store
+        .set_config(
+            "import.audiobook_parts_holding",
+            &holding.to_string_lossy(),
+            ConfigSource::Runtime,
+        )
+        .await
+        .unwrap();
+}
+
+/// The audio files of `dir`, by name.
+fn audio_names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .map(|r| {
+            r.flatten()
+                .map(|e| e.path())
+                .filter(|p| crate::import::is_audio(p))
+                .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Three generated MP3 parts, numbered 1, 2, 10, from a library import (no
+/// acquire history) and with the conversion off: the join makes one M4B in
+/// the book's folder with one chapter per part in part order, the edition
+/// points at it with M4B quality and its media info, and the parts move to
+/// the holding folder. Before the fix nothing joined them.
+#[tokio::test]
+async fn three_mp3_parts_are_joined_into_one_chaptered_m4b_and_the_parts_held() {
+    let Some(bin) = working_ffmpeg("three_mp3_parts_are_joined").await else {
+        return;
+    };
+    let (tmp, store) = fresh_store().await;
+    let root = tmp.path().join("audiobooks");
+    let holding = tmp.path().join("holding");
+    let names = [("Part 1.mp3", 2), ("Part 10.mp3", 2), ("Part 2.mp3", 2)];
+    let (_, file, dir) = imported_book(&store, &root, &names, false).await;
+    set_holding(&store, &holding).await;
+
+    queue_join(file.id);
+    let report = ConvertJob::with_ffmpeg(store.clone(), bin)
+        .join_queued(&CancellationToken::new())
+        .await;
+    assert_eq!(report.joined, 1, "{report:?}");
+
+    let now = store.get_book_file(file.id).await.unwrap().unwrap();
+    let AcquisitionStatus::Imported {
+        file: f, quality, ..
+    } = &now.status
+    else {
+        panic!("still imported");
+    };
+    assert!(
+        is_m4b(&f.path) && f.path.parent() == Some(dir.as_path()),
+        "{f:?}"
+    );
+    assert_eq!(now.file.as_ref().unwrap().path, f.path);
+    let def = skadi_quality::audiobook::default_audiobook_definitions()
+        .into_iter()
+        .find(|d| d.id == *quality)
+        .unwrap();
+    assert_eq!(def.format, AudioFormat::M4b);
+    assert!(now.media_info.is_some(), "the media info describes the M4B");
+
+    let marks = skadi_media_probe::chapters::chapters(&f.path).unwrap();
+    let titles: Vec<_> = marks.iter().map(|m| m.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["Part 1", "Part 2", "Part 10"],
+        "part order: {marks:?}"
+    );
+    let len = skadi_media_probe::audio_facts(&f.path).unwrap().duration;
+    assert!(within(len, Duration::from_secs(6), 0.05), "{len:?}");
+
+    // Only the M4B is left in the book's folder; the parts are held, under
+    // the book's folder path.
+    let m4b = f.path.file_name().unwrap().to_str().unwrap().to_string();
+    assert_eq!(audio_names(&dir), vec![m4b]);
+    let held = holding.join("robin-sample").join("the-long-road");
+    assert_eq!(
+        audio_names(&held),
+        ["Part 1.mp3", "Part 10.mp3", "Part 2.mp3"]
+    );
+    let traces = store.traces_for(&file.acquirable_ref().0).await.unwrap();
+    assert!(traces.iter().any(|t| t.event == "joined"), "{traces:?}");
+}
+
+/// M4B parts are joined by copying their AAC stream, without a re-encode.
+#[tokio::test]
+async fn m4b_parts_are_joined_without_re_encoding() {
+    let Some(bin) = working_ffmpeg("m4b_parts_are_joined_without_re_encoding").await else {
+        return;
+    };
+    let (tmp, store) = fresh_store().await;
+    let root = tmp.path().join("audiobooks");
+    let dir = root.join("robin-sample").join("the-long-road");
+    let seed = tmp.path().join("seed.mp3");
+    silent_mp3(&seed, 2);
+    std::fs::create_dir_all(&dir).unwrap();
+    for n in ["The Long Road - 01.m4b", "The Long Road - 02.m4b"] {
+        let ok = tokio::process::Command::new(&bin)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&seed)
+            .args(["-c:a", "aac", "-b:a", "48k", "-f", "mp4"])
+            .arg(dir.join(n))
+            .status()
+            .await
+            .unwrap()
+            .success();
+        assert!(ok, "making the M4B fixture");
+    }
+    let (_, file, _) = imported_book(&store, &root, &[], false).await;
+    let mut f = file.clone();
+    let first = dir.join("The Long Road - 01.m4b");
+    if let AcquisitionStatus::Imported { file: r, .. } = &mut f.status {
+        r.path = first.clone();
+    }
+    f.file = Some(FileRef { path: first });
+    store.upsert_book_file(&f).await.unwrap();
+    set_holding(&store, &tmp.path().join("holding")).await;
+
+    let report = ConvertJob::with_ffmpeg(store.clone(), bin)
+        .join_library(false, &CancellationToken::new())
+        .await;
+    assert_eq!(report.joined, 1, "{report:?}");
+    assert_eq!(report.candidates[0].audio, "copy");
+    let path = store
+        .get_book_file(f.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .file
+        .unwrap()
+        .path;
+    assert_eq!(
+        skadi_media_probe::chapters::chapters(&path).unwrap().len(),
+        2
+    );
+    // A copy keeps the parts' 48 kbps stream; a re-encode would be at 64.
+    let kbps = skadi_media_probe::audio_facts(&path)
+        .and_then(|f| f.bitrate_kbps)
+        .unwrap();
+    assert!(kbps < 60, "copied, not re-encoded: {kbps} kbps");
+}
+
+/// A join that fails leaves the parts, the edition and the holding folder as
+/// they were, and says why.
+#[tokio::test]
+async fn a_failed_join_changes_nothing() {
+    let (tmp, store) = fresh_store().await;
+    let root = tmp.path().join("audiobooks");
+    let holding = tmp.path().join("holding");
+    let names = [("1.mp3", 2), ("2.mp3", 2), ("3.mp3", 2)];
+    let (_, file, dir) = imported_book(&store, &root, &names, false).await;
+    set_holding(&store, &holding).await;
+    let bin = fake_ffmpeg(tmp.path(), "echo 'boom' >&2; exit 1");
+
+    queue_join(file.id);
+    let report = ConvertJob::with_ffmpeg(store.clone(), bin)
+        .join_queued(&CancellationToken::new())
+        .await;
+    assert_eq!(report.failed, 1, "{report:?}");
+    assert!(report.results[0].contains("unchanged"), "{report:?}");
+    assert_eq!(store.get_book_file(file.id).await.unwrap().unwrap(), file);
+    assert_eq!(audio_names(&dir), ["1.mp3", "2.mp3", "3.mp3"]);
+    assert!(hidden_files(&dir).is_empty(), "no partial output left");
+    assert!(!holding.exists(), "nothing held");
+    let traces = store.traces_for(&file.acquirable_ref().0).await.unwrap();
+    assert!(traces.iter().any(|t| t.event == "join_failed"));
+}
+
+/// An M4B more than 1% shorter than its parts is refused: the parts stay.
+#[tokio::test]
+async fn a_joined_m4b_of_the_wrong_length_is_refused() {
+    let Some(real) = working_ffmpeg("a_joined_m4b_of_the_wrong_length_is_refused").await else {
+        return;
+    };
+    let (tmp, store) = fresh_store().await;
+    let root = tmp.path().join("audiobooks");
+    let names = [("1.mp3", 3), ("2.mp3", 3)];
+    let (_, file, dir) = imported_book(&store, &root, &names, false).await;
+    set_holding(&store, &tmp.path().join("holding")).await;
+    // A stand-in that writes a valid M4B of 5 s for 6 s of parts.
+    let short = tmp.path().join("short.m4b");
+    let seed = tmp.path().join("seed.mp3");
+    silent_mp3(&seed, 5);
+    assert!(
+        tokio::process::Command::new(&real)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(&seed)
+            .args(["-c:a", "aac", "-b:a", "48k", "-f", "mp4"])
+            .arg(&short)
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    let bin = fake_ffmpeg(
+        tmp.path(),
+        &format!(
+            "for a; do out=\"$a\"; done\ncp '{}' \"$out\"",
+            short.display()
+        ),
+    );
+    let report = ConvertJob::with_ffmpeg(store.clone(), bin)
+        .join_library(false, &CancellationToken::new())
+        .await;
+    assert_eq!(report.failed, 1, "{report:?}");
+    assert!(
+        report.results[0].contains("more than 1% apart"),
+        "{report:?}"
+    );
+    assert_eq!(store.get_book_file(file.id).await.unwrap().unwrap(), file);
+    assert_eq!(audio_names(&dir), ["1.mp3", "2.mp3"]);
+}
+
+/// A single-file book is not touched, and a dry run lists only the books of
+/// several parts and changes nothing.
+#[tokio::test]
+async fn a_dry_run_lists_the_multi_file_books_and_a_single_file_book_is_left() {
+    let (tmp, store) = fresh_store().await;
+    let root = tmp.path().join("audiobooks");
+    let (_, single, single_dir) = imported_book(&store, &root, &[("book.mp3", 2)], false).await;
+    let other = tmp.path().join("other");
+    let (_, multi, multi_dir) =
+        imported_book(&store, &other, &[("a 1.mp3", 2), ("a 2.mp3", 2)], false).await;
+    set_holding(&store, &tmp.path().join("holding")).await;
+    // A broken ffmpeg: a run that reached it would fail, a dry run does not.
+    let bin = fake_ffmpeg(tmp.path(), "exit 1");
+    let job = ConvertJob::with_ffmpeg(store.clone(), bin);
+
+    let report = job.join_library(true, &CancellationToken::new()).await;
+    assert!(report.dry_run);
+    assert_eq!(report.candidates.len(), 1, "{report:?}");
+    assert_eq!(report.candidates[0].edition, multi.id.to_string());
+    assert_eq!(report.candidates[0].parts, 2);
+    assert_eq!(report.candidates[0].audio, "encode");
+    assert_eq!(report.joined + report.failed, 0);
+    assert_eq!(store.get_book_file(multi.id).await.unwrap().unwrap(), multi);
+    assert_eq!(audio_names(&multi_dir), ["a 1.mp3", "a 2.mp3"]);
+
+    // A queued single-file book is passed over.
+    queue_join(single.id);
+    let report = job.join_queued(&CancellationToken::new()).await;
+    assert!(report.candidates.is_empty(), "{report:?}");
+    assert_eq!(
+        store.get_book_file(single.id).await.unwrap().unwrap(),
+        single
+    );
+    assert_eq!(audio_names(&single_dir), ["book.mp3"]);
+}
+
+/// With no holding folder and no recycle bin, nothing is joined.
+#[tokio::test]
+async fn no_holding_folder_joins_nothing() {
+    let (tmp, store) = fresh_store().await;
+    let root = tmp.path().join("audiobooks");
+    let (_, file, dir) = imported_book(&store, &root, &[("1.mp3", 2), ("2.mp3", 2)], false).await;
+    let bin = fake_ffmpeg(tmp.path(), "exit 1");
+    let report = ConvertJob::with_ffmpeg(store.clone(), bin)
+        .join_library(false, &CancellationToken::new())
+        .await;
+    assert_eq!(report.candidates.len(), 1);
+    assert_eq!(report.joined + report.failed, 0);
+    assert!(
+        report.results[0].contains("no holding folder"),
+        "{report:?}"
+    );
+    assert_eq!(store.get_book_file(file.id).await.unwrap().unwrap(), file);
+    assert_eq!(audio_names(&dir), ["1.mp3", "2.mp3"]);
+}
+
+#[test]
+fn the_holding_folder_falls_back_to_the_recycle_bin() {
+    let view = |pairs: &[(&str, &str)]| {
+        skadi_config::ConfigView::from_pairs(
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())),
+        )
+    };
+    assert_eq!(holding_folder(&view(&[])), None);
+    assert_eq!(
+        holding_folder(&view(&[("import.recycle_bin", "/bin-x")])),
+        Some(PathBuf::from("/bin-x"))
+    );
+    assert_eq!(
+        holding_folder(&view(&[
+            ("import.recycle_bin", "/bin-x"),
+            ("import.audiobook_parts_holding", "/hold"),
+        ])),
+        Some(PathBuf::from("/hold"))
+    );
+}

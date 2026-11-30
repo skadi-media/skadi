@@ -48,16 +48,30 @@ impl RowState {
 /// buffer (SKADI-T-0784). The row carries the reason; Resume retries it.
 pub const BUFFER_TOO_SMALL: &str = "buffer_too_small";
 
-/// Whether a row offers Resume: a paused row, or one held as too big for the
-/// worker's buffer (Resume is its retry, SKADI-T-0784).
+/// Status of a job the worker set aside after a stretch with no progress
+/// (SKADI-T-0789). The row carries the reason, the try count and when it
+/// comes back; Resume brings it back now.
+pub const SET_ASIDE: &str = "set_aside";
+
+/// How the reason of a download stopped for good after its last set-aside
+/// begins (the store's `NO_PROGRESS_STOP`, SKADI-T-0789).
+pub const NO_PROGRESS_STOP: &str = "Stopped after ";
+
+/// Whether a row offers Resume: a paused row, one held as too big for the
+/// worker's buffer (Resume is its retry, SKADI-T-0784), or one set aside
+/// (Resume brings it back now, SKADI-T-0791).
 #[must_use]
 pub fn is_resumable(status: &str) -> bool {
-    status == "paused" || status == BUFFER_TOO_SMALL
+    status == "paused" || status == BUFFER_TOO_SMALL || status == SET_ASIDE
 }
 
 /// The state of one row. An error wins over the status, so a stalled or
-/// seeding row that failed counts once, under Errored.
+/// seeding row that failed counts once, under Errored. A set-aside row is held,
+/// like a paused one: its reason is not an error (SKADI-T-0791).
 pub fn row_state(d: &Download) -> RowState {
+    if d.status == SET_ASIDE {
+        return RowState::Paused;
+    }
     let has_error = d.error.as_deref().is_some_and(|e| !e.trim().is_empty());
     if has_error || d.status == "error" || d.status == BUFFER_TOO_SMALL {
         return RowState::Errored;
@@ -152,6 +166,13 @@ pub fn row_badge(d: &Download) -> Option<RowBadge> {
 /// (SKADI-T-0708).
 pub fn row_badge_at(d: &Download, stalled_for_secs: Option<f64>) -> Option<RowBadge> {
     let state = row_state(d);
+    if d.status == SET_ASIDE {
+        return Some(RowBadge {
+            label: "Set aside",
+            level: "warn",
+            title: set_aside_line(d, None).unwrap_or_default(),
+        });
+    }
     match state {
         RowState::Stalled => Some(RowBadge {
             label: "Stalled",
@@ -161,6 +182,13 @@ pub fn row_badge_at(d: &Download, stalled_for_secs: Option<f64>) -> Option<RowBa
         RowState::Errored => Some(RowBadge {
             label: if d.status == BUFFER_TOO_SMALL {
                 "Too big for buffer"
+            } else if d
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with(NO_PROGRESS_STOP))
+            {
+                // Stopped for good after its last set-aside (SKADI-T-0791).
+                "Gave up"
             } else {
                 "Error"
             },
@@ -168,6 +196,80 @@ pub fn row_badge_at(d: &Download, stalled_for_secs: Option<f64>) -> Option<RowBa
             title: error_message(d).unwrap_or_default(),
         }),
         _ => None,
+    }
+}
+
+/// The line under a set-aside row (SKADI-T-0791): why, how many times in a
+/// row, and when it comes back. `secs_to_return` is the time until
+/// `retry_after` when the caller can read the clock; `None` leaves it out.
+/// `None` for any other row. Pure.
+#[must_use]
+pub fn set_aside_line(d: &Download, secs_to_return: Option<f64>) -> Option<String> {
+    if d.status != SET_ASIDE {
+        return None;
+    }
+    let reason = d
+        .error
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .unwrap_or("No progress.");
+    let n = d.set_aside_count.max(1);
+    let times = if n == 1 {
+        "1 time".to_string()
+    } else {
+        format!("{n} times")
+    };
+    let back = match secs_to_return.filter(|s| s.is_finite()) {
+        Some(s) if s > 0.0 => format!(" Back in the queue in {}.", duration_label(s)),
+        Some(_) => " Back in the queue at the next worker tick.".to_string(),
+        None => String::new(),
+    };
+    Some(format!("Set aside {times} in a row: {reason}{back}"))
+}
+
+/// A buffer share typed in the settings form (SKADI-T-0791): a number of GB,
+/// 0 or more; anything else keeps `current`. Pure.
+#[must_use]
+pub fn parse_share(input: &str, current: f64) -> f64 {
+    input
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(current)
+}
+
+/// Where the buffer share of `queue` is set, for the hint under its field
+/// (SKADI-T-0791): the worker's environment (named, as it wins at each worker
+/// start), these settings, or the default. Pure.
+#[must_use]
+pub fn share_set_in_hint(
+    queue: &str,
+    set_in: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let var = format!(
+        "SKADI_WORKER_BUFFER_SHARE_{}_GB",
+        queue.to_ascii_uppercase()
+    );
+    match set_in.get(queue).map(String::as_str) {
+        Some("env") => format!(
+            "set in the worker's environment ({var}); it wins at each worker start · 0 = no cap"
+        ),
+        Some("runtime") => "set here · 0 = no cap".to_string(),
+        _ => "default · 0 = no cap".to_string(),
+    }
+}
+
+/// The name of a media queue for a person (`film`, `TV`, `audiobook`); empty
+/// for a row from an older daemon.
+#[must_use]
+pub fn queue_name(queue: &str) -> &'static str {
+    match queue {
+        "movie" => "film",
+        "tv" => "TV",
+        "audiobook" => "audiobook",
+        _ => "",
     }
 }
 
@@ -900,20 +1002,26 @@ pub fn queue_moves(d: &Download, role: Option<&str>, queue_len: usize) -> Vec<(Q
         .collect()
 }
 
-/// How many rows are waiting in the queue: the highest `queue_position`.
-pub fn queue_len(rows: &[Download]) -> usize {
+/// How many rows are waiting in the media queue `queue`: the highest
+/// `queue_position` among its rows (SKADI-T-0791).
+pub fn queue_len(rows: &[Download], queue: &str) -> usize {
     rows.iter()
+        .filter(|d| d.queue == queue)
         .filter_map(|d| d.queue_position)
         .max()
         .unwrap_or(0)
 }
 
-/// The place label on a queued row (`#1` is claimed next), SKADI-T-0692.
+/// The place label on a queued row, in its media queue (`#1 TV` is the next
+/// TV download claimed; SKADI-T-0692, SKADI-T-0791).
 pub fn queue_label(d: &Download) -> Option<String> {
     (d.status == "queued")
         .then_some(d.queue_position)
         .flatten()
-        .map(|p| format!("#{p}"))
+        .map(|p| match queue_name(&d.queue) {
+            "" => format!("#{p}"),
+            name => format!("#{p} {name}"),
+        })
 }
 
 #[cfg(test)]
@@ -1576,12 +1684,110 @@ mod tests {
     #[test]
     fn the_queue_label_and_length_come_from_the_positions() {
         let rows = [queued("a", 1), queued("b", 2), row("c", "downloading")];
-        assert_eq!(queue_len(&rows), 2);
-        assert_eq!(queue_len(&[]), 0);
+        assert_eq!(queue_len(&rows, ""), 2);
+        assert_eq!(queue_len(&[], "tv"), 0);
         assert_eq!(queue_label(&rows[1]).as_deref(), Some("#2"));
         assert_eq!(queue_label(&rows[2]), None);
         assert_eq!(QueueMove::Top.as_str(), "top");
         assert_eq!(QueueMove::Up.as_str(), "up");
         assert_eq!(QueueMove::Down.as_str(), "down");
+    }
+
+    fn in_queue(id: &str, queue: &str, pos: usize) -> Download {
+        Download {
+            queue: queue.into(),
+            ..queued(id, pos)
+        }
+    }
+
+    /// SKADI-T-0791: a row's place is in its own type's queue, and the last
+    /// place of one type does not depend on another type's length.
+    #[test]
+    fn each_row_shows_its_place_in_its_type_queue() {
+        let rows = [
+            in_queue("f1", "movie", 1),
+            in_queue("t1", "tv", 1),
+            in_queue("t2", "tv", 2),
+            in_queue("t3", "tv", 3),
+            in_queue("b1", "audiobook", 1),
+        ];
+        assert_eq!(queue_label(&rows[0]).as_deref(), Some("#1 film"));
+        assert_eq!(queue_label(&rows[2]).as_deref(), Some("#2 TV"));
+        assert_eq!(queue_label(&rows[4]).as_deref(), Some("#1 audiobook"));
+        assert_eq!(queue_len(&rows, "movie"), 1);
+        assert_eq!(queue_len(&rows, "tv"), 3);
+        // The only film cannot move down, though TV has three rows.
+        let film = queue_moves(&rows[0], Some("admin"), queue_len(&rows, "movie"));
+        assert!(film.iter().all(|(_, on)| !on));
+    }
+
+    fn set_aside(count: i32, error: Option<&str>) -> Download {
+        Download {
+            set_aside_count: count,
+            error: error.map(str::to_owned),
+            retry_after: Some("2026-11-30T12:00:00.000Z".into()),
+            ..row("s", SET_ASIDE)
+        }
+    }
+
+    /// SKADI-T-0791: a set-aside row is held (not an error), shows its reason,
+    /// its count and when it comes back, and offers Resume to bring it back now.
+    #[test]
+    fn a_set_aside_row_shows_why_how_often_and_when_it_comes_back() {
+        let d = set_aside(
+            2,
+            Some("No metadata or no peers for 30 minutes since the claim."),
+        );
+        assert_eq!(row_state(&d), RowState::Paused);
+        assert_eq!(error_message(&d), None, "the reason is not an error");
+        assert!(is_resumable(&d.status));
+        assert!(BulkAction::Resume.applies_to(&d));
+        let line = set_aside_line(&d, Some(4_000.0)).unwrap();
+        assert_eq!(
+            line,
+            "Set aside 2 times in a row: No metadata or no peers for 30 minutes since the claim. \
+             Back in the queue in 1h 6m."
+        );
+        assert!(
+            set_aside_line(&set_aside(1, None), Some(-5.0))
+                .unwrap()
+                .starts_with("Set aside 1 time in a row: No progress.")
+        );
+        let badge = row_badge(&d).unwrap();
+        assert_eq!(badge.label, "Set aside");
+        assert!(badge.title.contains("2 times"), "{}", badge.title);
+        assert_eq!(set_aside_line(&row("q", "queued"), Some(1.0)), None);
+    }
+
+    #[test]
+    fn the_buffer_shares_say_where_they_are_set() {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert("tv".to_string(), "env".to_string());
+        m.insert("movie".to_string(), "runtime".to_string());
+        assert!(share_set_in_hint("tv", &m).contains("SKADI_WORKER_BUFFER_SHARE_TV_GB"));
+        assert!(share_set_in_hint("movie", &m).starts_with("set here"));
+        assert!(share_set_in_hint("audiobook", &m).starts_with("default"));
+        assert_eq!(parse_share(" 12.5 ", 30.0), 12.5);
+        assert_eq!(parse_share("", 30.0), 30.0);
+        assert_eq!(parse_share("-1", 30.0), 30.0);
+    }
+
+    /// SKADI-T-0791: a download stopped after its last set-aside shows why.
+    #[test]
+    fn a_download_stopped_after_its_tries_says_why() {
+        let d = Download {
+            set_aside_count: 5,
+            error: Some("Stopped after 5 tries with no progress. Last try: No peers.".into()),
+            ..row("x", "error")
+        };
+        assert_eq!(row_state(&d), RowState::Errored);
+        let badge = row_badge(&d).unwrap();
+        assert_eq!(badge.label, "Gave up");
+        assert!(
+            error_message(&d)
+                .unwrap()
+                .starts_with("Stopped after 5 tries")
+        );
+        assert!(!is_resumable(&d.status));
     }
 }

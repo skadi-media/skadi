@@ -97,6 +97,51 @@ test("Downloads: chips filter, badges explain, the queue moves, bulk selects, a 
   await expect(page.getByRole("button", { name: "Retry import…" }).first()).toBeVisible();
 });
 
+test("Downloads: places per type, a set-aside row says why and comes back now, a gave-up row says why, settings per type", async ({ page, request }) => {
+  // SKADI-T-0791.
+  const [film, tv1, tv2, aside, gaveUp] = [
+    uniq("India"), uniq("Juliet"), uniq("Kilo"), uniq("Lima"), uniq("Mike"),
+  ];
+  await steps.givenDownloads(request, [
+    { name: aside, state: "set_aside", category: "3030" },
+    { name: gaveUp, state: "gave_up", category: "5000" },
+    { name: film, state: "queued", category: "2000" },
+    { name: tv1, state: "queued", category: "5000" },
+    { name: tv2, state: "queued", category: "5000" },
+  ]);
+  await steps.whenOpens(page, "/downloaders");
+  const row = (name: string) => page.locator("tbody tr.dl-row", { hasText: name });
+
+  // Each queued row shows its place in its own type's queue.
+  await expect(row(tv2)).toContainText(/#\d+ TV/);
+  await expect(row(film)).toContainText(/#\d+ film/);
+
+  // The set-aside row: a badge, and why, how often and when it comes back.
+  await expect(row(aside).locator(".dl-badge")).toContainText("Set aside");
+  const line = page.locator(".dl-set-aside", { hasText: "No metadata or no peers" }).first();
+  await expect(line).toContainText("Set aside 1 time in a row");
+  await expect(line).toContainText("Back in the queue in");
+  // Bring it back now.
+  await row(aside).getByRole("button", { name: `Bring back now ${aside}` }).click();
+  await expect(row(aside).locator(".dl-badge")).toHaveCount(0);
+
+  // A download stopped after its tries says why.
+  await expect(row(gaveUp).locator(".dl-badge")).toContainText("Gave up");
+  await expect(
+    page.locator(".dl-error", { hasText: "Stopped after 5 tries with no progress" }).first(),
+  ).toBeVisible();
+
+  // The settings: slots per type and their total, no single cap, and the
+  // buffer shares with where each is set.
+  await page.locator("details.dl-settings summary").click();
+  await expect(page.getByLabel("Film slots")).toHaveValue("2");
+  await expect(page.getByLabel("TV slots")).toHaveValue("4");
+  await expect(page.getByTestId("dl-slots-total")).toHaveText("Total: 8 at once");
+  await expect(page.getByLabel("Max active downloads")).toHaveCount(0);
+  await expect(page.getByLabel("TV buffer share (GB)")).toHaveValue("50");
+  await expect(page.getByTestId("dl-share-tv-set-in")).toContainText("default");
+});
+
 test("Activity lists an in-flight run with its row actions", async ({ page, request }) => {
   const name = uniq("Golf");
   await steps.givenDownloads(request, [

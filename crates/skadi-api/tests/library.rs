@@ -1422,3 +1422,106 @@ async fn download_settings_carry_a_buffer_share_per_media_type() {
     assert_eq!(body["buffer_share_audiobook_gb"], 20.0);
     assert_eq!(body["slots_movie"], 2, "a refused write changes nothing");
 }
+
+/// `GET /downloads` (SKADI-T-0791): each row names its media queue, a queued
+/// row's place counts only rows of its type, and a set-aside row carries its
+/// reason, its try count and when it comes back.
+#[tokio::test]
+async fn downloads_show_the_place_in_each_type_queue_and_the_set_aside_state() {
+    use skadi_store::{DownloadJobRepo, NewDownloadJob, SetAsidePolicy};
+    let (state, db) = state(true).await;
+    let mut ids = std::collections::HashMap::new();
+    for (name, cat) in [
+        ("t-dead", "5000"),
+        ("f-1", "2000"),
+        ("t-2", "5000"),
+        ("f-2", "2000"),
+        ("t-3", "5000"),
+    ] {
+        let j = db
+            .store
+            .enqueue(&NewDownloadJob {
+                acquirable_ref: format!("ref-0791-{name}"),
+                source: format!("magnet:?xt=urn:btih:0791{name}"),
+                category: Some(cat.into()),
+                incomplete_dir: None,
+                complete_dir: None,
+            })
+            .await
+            .unwrap();
+        ids.insert(name, j.id);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    db.store
+        .claim_next_in("w", skadi_store::MediaQueue::Tv)
+        .await
+        .unwrap()
+        .unwrap();
+    db.store
+        .set_aside(
+            &ids["t-dead"],
+            "No peers.",
+            false,
+            &SetAsidePolicy::default(),
+        )
+        .await
+        .unwrap();
+
+    let (s, body) = call(&state, "/api/v1/downloads").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let row = |name: &str| {
+        let r = format!("ref-0791-{name}");
+        body.as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["acquirable_ref"] == r.as_str())
+            .unwrap_or_else(|| panic!("{name} in {body}"))
+            .clone()
+    };
+    assert_eq!(row("f-1")["queue"], "movie");
+    assert_eq!(row("f-1")["queue_position"], 1);
+    assert_eq!(row("f-2")["queue_position"], 2);
+    assert_eq!(row("t-2")["queue"], "tv");
+    assert_eq!(row("t-2")["queue_position"], 1, "its place among TV rows");
+    assert_eq!(row("t-3")["queue_position"], 2);
+    let dead = row("t-dead");
+    assert_eq!(dead["status"], "set_aside");
+    assert_eq!(dead["error"], "No peers.");
+    assert_eq!(dead["set_aside_count"], 1);
+    assert!(dead["retry_after"].is_string(), "{dead}");
+    assert!(dead["queue_position"].is_null());
+
+    // Bring it back now: the resume route takes a set-aside row.
+    let uri = format!("/api/v1/downloads/{}/resume", ids["t-dead"]);
+    let (s, _) = call_method(&state, "POST", &uri).await;
+    assert!(s.is_success(), "{s}");
+    let (_, body) = call(&state, "/api/v1/downloads").await;
+    let back = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["acquirable_ref"] == "ref-0791-t-dead")
+        .unwrap()
+        .clone();
+    assert_eq!(back["status"], "queued");
+    assert_eq!(back["set_aside_count"], 1, "the count stays");
+}
+
+/// `GET /downloads/settings` (SKADI-T-0791): where each buffer share is set.
+#[tokio::test]
+async fn download_settings_say_where_each_buffer_share_is_set() {
+    use skadi_store::{ConfigRepo, ConfigSource};
+    let (state, db) = state(true).await;
+    db.store
+        .set_config("worker.buffer_share_tv_gb", "70", ConfigSource::Env)
+        .await
+        .unwrap();
+    db.store
+        .set_config("worker.buffer_share_movie_gb", "25", ConfigSource::Runtime)
+        .await
+        .unwrap();
+    let (_, body) = call(&state, "/api/v1/downloads/settings").await;
+    assert_eq!(body["buffer_share_set_in"]["tv"], "env");
+    assert_eq!(body["buffer_share_set_in"]["movie"], "runtime");
+    assert_eq!(body["buffer_share_set_in"]["audiobook"], "default");
+}

@@ -934,6 +934,11 @@ struct DownloadSettingsDto {
     /// The sum of the shares, in GB. Read-only: a write ignores it.
     #[serde(default)]
     buffer_share_total_gb: f64,
+    /// Where each share is set (SKADI-T-0791), by type (`movie`, `tv`,
+    /// `audiobook`): `env` (the worker's environment, which wins at each
+    /// worker start), `runtime` (these settings) or `default`. Read-only.
+    #[serde(default)]
+    buffer_share_set_in: std::collections::BTreeMap<String, String>,
     /// Global download cap, bytes/sec (`0` ⇒ unlimited).
     down_limit_bps: u64,
     /// Global upload cap, bytes/sec (`0` ⇒ unlimited).
@@ -957,7 +962,20 @@ async fn download_settings(
     let view = crate::load_config_view(store).await?;
     let slots = skadi_config::DownloadSlots::from_view(&view).unwrap_or_default();
     let shares = skadi_config::BufferShares::from_view(&view).unwrap_or_default();
+    let mut set_in = std::collections::BTreeMap::new();
+    for (queue, key) in ["movie", "tv", "audiobook"]
+        .into_iter()
+        .zip(skadi_config::BufferShares::KEYS)
+    {
+        use skadi_store::ConfigRepo;
+        let source = match store.get_config(key).await? {
+            Some(e) => e.source.as_str(),
+            None => "default",
+        };
+        set_in.insert(queue.to_string(), source.to_string());
+    }
     let dto = DownloadSettingsDto {
+        buffer_share_set_in: set_in,
         buffer_share_movie_gb: Some(shares.movie_gb),
         buffer_share_tv_gb: Some(shares.tv_gb),
         buffer_share_audiobook_gb: Some(shares.audiobook_gb),
@@ -1366,9 +1384,19 @@ struct DownloadDto {
     /// Claim priority (SKADI-T-0692): queued rows are claimed highest first,
     /// then oldest first. 0 unless the operator moved or set it.
     priority: i32,
-    /// 1-based place in the claim order, on `queued` rows only: 1 is the next
-    /// row the worker claims when a slot frees.
+    /// 1-based place in the claim order of its media queue, on `queued` rows
+    /// only: 1 is the next row of that type the worker claims when one of the
+    /// type's slots frees (SKADI-T-0692, per type since SKADI-T-0791).
     queue_position: Option<usize>,
+    /// The media queue of the row (SKADI-T-0787): `movie`, `tv` or
+    /// `audiobook`.
+    queue: &'static str,
+    /// Set-asides in a row without progress (SKADI-T-0789); 0 when never set
+    /// aside.
+    set_aside_count: i32,
+    /// When a `set_aside` row goes back in the queue (RFC 3339); `None`
+    /// otherwise.
+    retry_after: Option<String>,
     /// The manual import this row offers (SKADI-T-0689): set only on a finished
     /// (`seeding`) transfer whose grab target is known and whose files make one
     /// path to scan. Its fields are what `POST /downloads/import[/preview]` takes.
@@ -1595,14 +1623,18 @@ async fn downloads(
                     .cmp(b.info_hash.as_deref().unwrap_or(&b.id))
             })
     });
-    // Positions over the whole queue, before paging.
+    // Positions in each media queue, before paging (SKADI-T-0791): each type
+    // is claimed on its own, so a row's place counts only rows of its type.
     let mut positions: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (i, j) in jobs
+    let mut next_in: std::collections::HashMap<skadi_store::MediaQueue, usize> =
+        std::collections::HashMap::new();
+    for j in jobs
         .iter()
         .filter(|j| j.status == DownloadJobStatus::Queued)
-        .enumerate()
     {
-        positions.insert(j.id.clone(), i + 1);
+        let n = next_in.entry(j.queue()).or_insert(0);
+        *n += 1;
+        positions.insert(j.id.clone(), *n);
     }
     let total = jobs.len();
     let jobs: Vec<skadi_store::DownloadJob> = jobs
@@ -1633,6 +1665,11 @@ async fn downloads(
                 import,
                 priority: j.priority,
                 queue_position: positions.get(&j.id).copied(),
+                queue: j.queue().as_str(),
+                set_aside_count: j.set_aside_count,
+                retry_after: j
+                    .retry_after
+                    .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
                 id: j.id,
                 acquirable_ref: j.acquirable_ref,
                 info_hash: j.info_hash,

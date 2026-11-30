@@ -67,6 +67,11 @@ imported at the path where it is: no copy, no move, no rename, even when the
 naming path differs. It gets its quality, its media info and its storage row,
 and leaves the list.
 
+An audiobook of several audio files is then queued to be joined into one M4B,
+as after a library import (see Audiobooks). The join follows its own rules and
+moves the parts to the holding folder once it has checked the M4B. A
+single-file book, and a folder of one M4B beside other audio, are not queued.
+
 - `GET /api/v1/library/check/orphans` lists them.
 - `POST /api/v1/library/check/orphans/confirm` with `{"paths": [...]}` or
   `{"all": true}` imports them. Each file is matched again first.

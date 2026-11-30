@@ -1771,6 +1771,215 @@ pub async fn storage_probe_delete_credential() -> Result<StorageProbe, ApiError>
     probe_answer("remove the probe credential", resp).await
 }
 
+// --- the library check (SKADI-T-0792/0793/0794) ----------------------------
+
+/// The config keys of the library check the Library details page edits.
+pub const CHECK_UNMONITOR_KEY: &str = "library.check.unmonitor_gone";
+pub const CHECK_SKIP_KEY: &str = "library.check.skip_folders";
+pub const CHECK_MAX_GONE_KEY: &str = "library.check.max_gone_percent";
+
+/// One run of the library check for one kind (mirror of `CheckRunDto`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckRun {
+    pub kind: String,
+    #[serde(default)]
+    pub started_by: String,
+    #[serde(default)]
+    pub started_at: String,
+    #[serde(default)]
+    pub finished_at: String,
+    /// `done` or `refused`.
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub checked: i64,
+    #[serde(default)]
+    pub gone: i64,
+    #[serde(default)]
+    pub unreadable: i64,
+    #[serde(default)]
+    pub cleared: i64,
+}
+
+/// One item the check set to Missing (mirror of `CheckChangeDto`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckChange {
+    pub kind: String,
+    #[serde(default)]
+    pub acquirable_ref: String,
+    pub label: String,
+    pub old_path: String,
+    #[serde(default)]
+    pub old_status: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub unmonitored: bool,
+    #[serde(default)]
+    pub at: Option<String>,
+}
+
+/// `GET /library/check` (mirror of `LibraryCheckOverview`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckOverview {
+    #[serde(default)]
+    pub runs: Vec<CheckRun>,
+    #[serde(default)]
+    pub total_changes: i64,
+    #[serde(default)]
+    pub changes: Vec<CheckChange>,
+}
+
+/// What one "check now" did for one kind (mirror of `CheckReportDto`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckReport {
+    pub kind: String,
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub checked: usize,
+    #[serde(default)]
+    pub gone: usize,
+    #[serde(default)]
+    pub changes: Vec<CheckChange>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+struct CheckRunAnswer {
+    #[serde(default)]
+    reports: Vec<CheckReport>,
+}
+
+/// The item a file with no row matches (mirror of `OrphanMatchDto`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanMatched {
+    pub label: String,
+    #[serde(default)]
+    pub naming_path: String,
+    #[serde(default)]
+    pub naming_differs: bool,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// A file in the library that no row holds (mirror of `OrphanFindingDto`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanFinding {
+    pub kind: String,
+    pub path: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub size_bytes: i64,
+    #[serde(default)]
+    pub first_seen: String,
+    #[serde(default)]
+    pub matched: Option<OrphanMatched>,
+    #[serde(default)]
+    pub why: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+struct OrphanFindings {
+    #[serde(default)]
+    findings: Vec<OrphanFinding>,
+}
+
+/// What a confirm did with one path (mirror of `OrphanConfirmDto`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanConfirmed {
+    pub path: String,
+    #[serde(default)]
+    pub imported: bool,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+struct OrphanConfirmAnswer {
+    #[serde(default)]
+    results: Vec<OrphanConfirmed>,
+}
+
+/// `GET /library/check` — the last run per kind and the newest changes.
+/// Admin only.
+pub async fn library_check() -> Result<CheckOverview, ApiError> {
+    let resp = get(&format!("{API_BASE}/library/check?limit=50"))?
+        .send()
+        .await
+        .noted()?;
+    if !resp.ok() {
+        return Err(ApiError(format!("library check -> HTTP {}", resp.status())));
+    }
+    Ok(resp.json::<CheckOverview>().await?)
+}
+
+/// `POST /library/check/run` — run the check now. Admin only.
+pub async fn library_check_run() -> Result<Vec<CheckReport>, ApiError> {
+    let resp = post(&format!("{API_BASE}/library/check/run"))?
+        .send()
+        .await?;
+    if !resp.ok() {
+        let status = resp.status();
+        let detail = resp
+            .text()
+            .await
+            .ok()
+            .and_then(|t| extract_error_message(&t))
+            .unwrap_or_else(|| format!("check now -> HTTP {status}"));
+        return Err(ApiError(detail));
+    }
+    Ok(resp.json::<CheckRunAnswer>().await?.reports)
+}
+
+/// `GET /library/check/orphans` — the files waiting for a confirm. Admin only.
+pub async fn library_check_orphans() -> Result<Vec<OrphanFinding>, ApiError> {
+    let resp = get(&format!("{API_BASE}/library/check/orphans"))?
+        .send()
+        .await
+        .noted()?;
+    if !resp.ok() {
+        return Err(ApiError(format!("files waiting -> HTTP {}", resp.status())));
+    }
+    Ok(resp.json::<OrphanFindings>().await?.findings)
+}
+
+/// `POST /library/check/orphans/confirm` — import `paths`, or every matched
+/// file when `all`. Admin only.
+pub async fn library_check_confirm(
+    paths: &[String],
+    all: bool,
+) -> Result<Vec<OrphanConfirmed>, ApiError> {
+    let resp = post(&format!("{API_BASE}/library/check/orphans/confirm"))?
+        .json(&serde_json::json!({ "paths": paths, "all": all }))?
+        .send()
+        .await?;
+    if !resp.ok() {
+        let status = resp.status();
+        let detail = resp
+            .text()
+            .await
+            .ok()
+            .and_then(|t| extract_error_message(&t))
+            .unwrap_or_else(|| format!("confirm -> HTTP {status}"));
+        return Err(ApiError(detail));
+    }
+    Ok(resp.json::<OrphanConfirmAnswer>().await?.results)
+}
+
 /// `GET /root-folders` — per root folder free/total bytes + writability.
 pub async fn root_folders() -> Result<Vec<RootFolder>, ApiError> {
     let resp = get(&format!("{API_BASE}/root-folders"))?

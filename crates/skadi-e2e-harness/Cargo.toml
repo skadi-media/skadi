@@ -26,6 +26,7 @@ skadi-store = { workspace = true }
 skadi-hunter = { workspace = true }
 skadi-movies = { workspace = true }
 skadi-audiobooks = { workspace = true }
+skadi-library-scan = { workspace = true }
 skadi-http = { workspace = true }
 skadi-indexers = { workspace = true }
 skadi-downloaders = { workspace = true }

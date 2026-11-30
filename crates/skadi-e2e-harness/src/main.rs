@@ -330,6 +330,22 @@ async fn main() {
     let ab_routes = HttpModule::routes(&audiobooks_http);
     let seed_routes = seed::routes(store.clone());
 
+    // The library check reaches each domain through its storage sweep
+    // (SKADI-T-0794). The harness runs no sweeps, so it registers the two
+    // domains it has; their folders come from `library.root` when asked.
+    for source in [
+        Arc::new(skadi_movies::scan::MovieStorageSource::new(store.clone()))
+            as Arc<dyn skadi_library_scan::storage::StorageSource>,
+        Arc::new(skadi_audiobooks::storage::BookStorageSource::new(
+            store.clone(),
+        )),
+    ] {
+        skadi_library_scan::check::register(&skadi_library_scan::storage::StorageSweepWorker::new(
+            source,
+            store.clone(),
+        ));
+    }
+
     eprintln!(
         "skadi-e2e-harness: http://127.0.0.1:{port}  library={}",
         library.display()
@@ -381,6 +397,7 @@ mod seed {
             .route("/e2e/downloads", post(seed))
             .route("/e2e/history", post(seed_history))
             .route("/e2e/gate", post(gate))
+            .route("/e2e/orphans", post(seed_orphans))
             .with_state(store)
     }
 
@@ -441,6 +458,54 @@ mod seed {
             ids.push(id);
         }
         Json(ids)
+    }
+
+    /// A file in the library with no row (SKADI-T-0794): written under
+    /// `library.root` and recorded as the storage pass would.
+    #[derive(serde::Deserialize)]
+    struct OrphanRow {
+        /// Under `library.root`, e.g. `movie/Some_Film/a.mkv`.
+        path: String,
+        #[serde(default = "one_mib")]
+        bytes: u64,
+    }
+
+    fn one_mib() -> u64 {
+        1024 * 1024
+    }
+
+    async fn seed_orphans(
+        State(store): State<Store>,
+        Json(rows): Json<Vec<OrphanRow>>,
+    ) -> Json<Vec<String>> {
+        use skadi_store::{ConfigRepo, LibraryFileRepo};
+        let root = store
+            .get_config("library.root")
+            .await
+            .ok()
+            .flatten()
+            .map(|e| e.value)
+            .unwrap_or_else(|| "/data".into());
+        let mut out = Vec::new();
+        for r in rows {
+            let path = std::path::Path::new(&root).join(&r.path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+            std::fs::File::create(&path)
+                .and_then(|f| f.set_len(r.bytes))
+                .expect("write the file");
+            let at = chrono::Utc::now();
+            store
+                .record_library_orphan(
+                    &path.to_string_lossy(),
+                    i64::try_from(r.bytes).unwrap_or(i64::MAX),
+                    at,
+                    at,
+                )
+                .await
+                .expect("record the orphan");
+            out.push(path.to_string_lossy().into_owned());
+        }
+        Json(out)
     }
 
     /// What the server's gate decides for `role` calling `method path`

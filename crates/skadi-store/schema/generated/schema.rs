@@ -90,6 +90,9 @@ diesel::table! {
         import_error -> Nullable<Text>,
         priority -> Integer,
         stalled_at -> Nullable<Timestamp>,
+        set_aside_count -> Integer,
+        retry_after -> Nullable<Timestamp>,
+        queued_at -> Nullable<Timestamp>,
     }
 }
 

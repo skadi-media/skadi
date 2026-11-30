@@ -48,6 +48,13 @@ pub enum DownloadJobStatus {
     /// and [`resume`](DownloadJobRepo::resume) puts it back in the queue to be
     /// tried again under the limits of that time.
     BufferTooSmall,
+    /// Set aside by the worker after a stretch with no progress (SKADI-T-0789):
+    /// no metadata or no peers since the claim, or no byte fetched for a long
+    /// time. Its slot goes to the next download of its type; at `retry_after`
+    /// the worker puts it back at the end of its type's queue. `error` says
+    /// why, `set_aside_count` how many times in a row. Held, not failed: the
+    /// fetched data stays, and nothing is blocklisted.
+    SetAside,
     Completed,
     /// Finished downloading and **stopped seeding** because a seed-ratio/seed-time
     /// limit was reached (SKADI-T-0210). Terminal: the data is kept but the worker
@@ -68,6 +75,7 @@ impl DownloadJobStatus {
             DownloadJobStatus::Paused => "paused",
             DownloadJobStatus::Stalled => "stalled",
             DownloadJobStatus::BufferTooSmall => "buffer_too_small",
+            DownloadJobStatus::SetAside => "set_aside",
             DownloadJobStatus::Completed => "completed",
             DownloadJobStatus::Seeded => "seeded",
             DownloadJobStatus::Error => "error",
@@ -84,6 +92,7 @@ impl DownloadJobStatus {
             "paused" => DownloadJobStatus::Paused,
             "stalled" => DownloadJobStatus::Stalled,
             "buffer_too_small" => DownloadJobStatus::BufferTooSmall,
+            "set_aside" => DownloadJobStatus::SetAside,
             "completed" => DownloadJobStatus::Completed,
             "seeded" => DownloadJobStatus::Seeded,
             "error" => DownloadJobStatus::Error,
@@ -212,6 +221,80 @@ pub struct DownloadJob {
     /// ([`move_queued_download`](DownloadJobRepo::move_queued_download)) or sets
     /// it ([`set_download_priority`](DownloadJobRepo::set_download_priority)).
     pub priority: i32,
+    /// Set-asides in a row without progress (SKADI-T-0789); starts again from
+    /// 1 when a try made progress. 0 on a row never set aside.
+    pub set_aside_count: i32,
+    /// When a `set_aside` row goes back in the queue (SKADI-T-0789); `None`
+    /// otherwise.
+    pub retry_after: Option<DateTime<Utc>>,
+    /// When the row last entered the queue (SKADI-T-0789): the claim order
+    /// after `priority`. The creation time, until a set-aside puts it back.
+    pub queued_at: Option<DateTime<Utc>>,
+}
+
+/// What [`set_aside`](DownloadJobRepo::set_aside) did to a row (SKADI-T-0789).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SetAsideOutcome {
+    /// The row is `set_aside` until `retry_after`; `count` set-asides in a row.
+    SetAside {
+        count: i32,
+        retry_after: DateTime<Utc>,
+    },
+    /// The row reached the last try: it is `error`, for good, with the reason.
+    Stopped { count: i32 },
+    /// The row was not `downloading` or `stalled`: nothing changed.
+    NotTracked,
+}
+
+/// When and how often a download with no progress is set aside
+/// (SKADI-T-0789). Durations in seconds; `0` turns a window off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetAsidePolicy {
+    /// No progress for this long since the claim, with nothing ever fetched
+    /// (no metadata or no peers): set aside. Default 30 minutes.
+    pub unstarted_secs: i64,
+    /// No byte fetched for this long, after some data was: set aside. Default
+    /// 2 hours.
+    pub stalled_secs: i64,
+    /// The wait after the first set-aside; it doubles for each one in a row
+    /// without progress. Default 1 hour.
+    pub wait_secs: i64,
+    /// The set-aside that stops the download for good. Default 5.
+    pub max_tries: i32,
+}
+
+impl Default for SetAsidePolicy {
+    fn default() -> Self {
+        Self {
+            unstarted_secs: 30 * 60,
+            stalled_secs: 2 * 60 * 60,
+            wait_secs: 60 * 60,
+            max_tries: 5,
+        }
+    }
+}
+
+impl SetAsidePolicy {
+    /// The wait after the `count`th set-aside in a row: `wait`, then twice
+    /// that, four times … (1 h, 2 h, 4 h, 8 h by default).
+    #[must_use]
+    pub fn wait_after(&self, count: i32) -> chrono::Duration {
+        let doublings = u32::try_from(count.saturating_sub(1).clamp(0, 30)).unwrap_or(0);
+        chrono::Duration::seconds(self.wait_secs.max(0).saturating_mul(1i64 << doublings))
+    }
+
+    /// The no-progress window of a try: `unstarted` while nothing of the
+    /// download was ever fetched, `stalled` once some was. `None` when that
+    /// window is off.
+    #[must_use]
+    pub fn window(&self, ever_fetched: bool) -> Option<std::time::Duration> {
+        let secs = if ever_fetched {
+            self.stalled_secs
+        } else {
+            self.unstarted_secs
+        };
+        (secs > 0).then(|| std::time::Duration::from_secs(secs as u64))
+    }
 }
 
 /// The download queue a row belongs to (SKADI-T-0787): one per media type, each
@@ -407,14 +490,34 @@ pub trait DownloadJobRepo: Send + Sync {
     /// Pause an active (`queued`/`downloading`) job → `paused` (SKADI-T-0168). The
     /// worker pauses librqbit and stops claiming it until resumed.
     async fn request_pause(&self, id: &str) -> Result<()>;
-    /// Resume a `paused` or `buffer_too_small` job → `queued` so the worker
-    /// re-claims and re-tracks it. Clears `error`: a held job's reason is gone
-    /// once a person retries it (SKADI-T-0784).
+    /// Resume a `paused`, `buffer_too_small` or `set_aside` job → `queued` so
+    /// the worker re-claims and re-tracks it. Clears `error`: a held job's
+    /// reason is gone once a person retries it (SKADI-T-0784). A set-aside job
+    /// comes back now, at the place it had, and keeps its count (SKADI-T-0789).
     async fn resume(&self, id: &str) -> Result<()>;
     /// Hold a claimed job as `buffer_too_small` with `reason` (SKADI-T-0784): the
     /// worker found it can never fit in its download buffer. Clears the claim.
     /// Only a `downloading` or `stalled` row moves; a missing row is a no-op.
     async fn mark_buffer_too_small(&self, id: &str, reason: &str) -> Result<()>;
+    /// Set a claimed job aside after a stretch with no progress (SKADI-T-0789).
+    /// Only a `downloading` or `stalled` row moves. The count goes up by one,
+    /// or starts again at 1 when `made_progress` (the try fetched data). At
+    /// `policy.max_tries` the row is `error` for good, with the reason and the
+    /// count; else it is `set_aside` until now + [`SetAsidePolicy::wait_after`],
+    /// with `reason` in `error`. Either way the claim and the lease are
+    /// cleared; the fetched data is the worker's to keep.
+    async fn set_aside(
+        &self,
+        id: &str,
+        reason: &str,
+        made_progress: bool,
+        policy: &SetAsidePolicy,
+    ) -> Result<SetAsideOutcome>;
+    /// Put every `set_aside` row whose `retry_after` has passed back in the
+    /// queue, at the end of its type's queue (SKADI-T-0789): `queued_at` now,
+    /// and a `priority` no higher than any queued row of that type. Keeps the
+    /// count. Returns the rows put back.
+    async fn return_due_set_asides(&self) -> Result<Vec<DownloadJob>>;
     /// Reset every `downloading` row back to `queued` — called once at worker
     /// startup so jobs orphaned by a previous worker instance get re-claimed and
     /// re-tracked (SKADI-T-0168). Returns how many were reset.
@@ -550,6 +653,9 @@ struct Row {
     import_state: Option<String>,
     import_error: Option<String>,
     priority: i32,
+    set_aside_count: i32,
+    retry_after: Option<Timestamp>,
+    queued_at: Option<Timestamp>,
 }
 
 impl TryFrom<Row> for DownloadJob {
@@ -587,20 +693,26 @@ impl TryFrom<Row> for DownloadJob {
             import_state: r.import_state.as_deref().and_then(ImportState::parse),
             import_error: r.import_error,
             priority: r.priority,
+            set_aside_count: r.set_aside_count,
+            retry_after: r.retry_after.map(|t| t.0),
+            queued_at: r.queued_at.map(|t| t.0),
         })
     }
 }
 
 /// The order the worker claims queued rows in (SKADI-T-0692): highest priority
-/// first, then the oldest, then id so equal timestamps are still deterministic.
+/// first, then the longest in the queue (`queued_at`, SKADI-T-0789), then the
+/// oldest, then id so equal timestamps are still deterministic.
 #[allow(clippy::type_complexity)]
 fn claim_order() -> (
     diesel::dsl::Desc<downloads::priority>,
+    diesel::dsl::Asc<downloads::queued_at>,
     diesel::dsl::Asc<downloads::created_at>,
     diesel::dsl::Asc<downloads::id>,
 ) {
     (
         downloads::priority.desc(),
+        downloads::queued_at.asc(),
         downloads::created_at.asc(),
         downloads::id.asc(),
     )
@@ -728,6 +840,9 @@ impl DownloadJobRepo for Store {
             import_state: None,
             import_error: None,
             priority: 0,
+            set_aside_count: 0,
+            retry_after: None,
+            queued_at: Some(Timestamp(now)),
         };
         let id = row.id.clone();
         let acquirable_ref = req.acquirable_ref.clone();
@@ -745,6 +860,7 @@ impl DownloadJobRepo for Store {
                     DownloadJobStatus::Downloading.as_str(),
                     DownloadJobStatus::Paused.as_str(),
                     DownloadJobStatus::BufferTooSmall.as_str(),
+                    DownloadJobStatus::SetAside.as_str(),
                 ]))
                 .order(downloads::created_at.asc())
                 .select(downloads::id)
@@ -1130,11 +1246,13 @@ impl DownloadJobRepo for Store {
             diesel::update(downloads::table.find(&id).filter(downloads::status.eq_any([
                 DownloadJobStatus::Paused.as_str(),
                 DownloadJobStatus::BufferTooSmall.as_str(),
+                DownloadJobStatus::SetAside.as_str(),
             ])))
             .set((
                 downloads::status.eq(DownloadJobStatus::Queued.as_str()),
                 downloads::worker_id.eq(None::<String>),
                 downloads::error.eq(None::<String>),
+                downloads::retry_after.eq(None::<Timestamp>),
                 downloads::updated_at.eq(Timestamp(Utc::now())),
             ))
             .execute(conn)
@@ -1167,6 +1285,129 @@ impl DownloadJobRepo for Store {
             .execute(conn)
             .map_err(db_err)?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn set_aside(
+        &self,
+        id: &str,
+        reason: &str,
+        made_progress: bool,
+        policy: &SetAsidePolicy,
+    ) -> Result<SetAsideOutcome> {
+        let id = id.to_string();
+        let reason = reason.to_string();
+        let policy = *policy;
+        self.with_conn(move |conn| {
+            let tracked = [
+                DownloadJobStatus::Downloading.as_str(),
+                DownloadJobStatus::Stalled.as_str(),
+            ];
+            let count: Option<i32> = downloads::table
+                .find(&id)
+                .filter(downloads::status.eq_any(tracked))
+                .select(downloads::set_aside_count)
+                .first(conn)
+                .optional()
+                .map_err(db_err)?;
+            let Some(count) = count else {
+                return Ok(SetAsideOutcome::NotTracked);
+            };
+            let count = if made_progress {
+                1
+            } else {
+                count.saturating_add(1)
+            };
+            let now = Utc::now();
+            let stop = count >= policy.max_tries.max(1);
+            let (status, error, retry_after) = if stop {
+                (
+                    DownloadJobStatus::Error,
+                    format!("Stopped after {count} tries with no progress. Last try: {reason}"),
+                    None,
+                )
+            } else {
+                (
+                    DownloadJobStatus::SetAside,
+                    reason.clone(),
+                    Some(now + policy.wait_after(count)),
+                )
+            };
+            let n = diesel::update(
+                downloads::table
+                    .find(&id)
+                    .filter(downloads::status.eq_any(tracked)),
+            )
+            .set((
+                downloads::status.eq(status.as_str()),
+                downloads::error.eq(Some(error)),
+                downloads::set_aside_count.eq(count),
+                downloads::retry_after.eq(retry_after.map(Timestamp)),
+                downloads::worker_id.eq(None::<String>),
+                downloads::lease_expires_at.eq(None::<Timestamp>),
+                downloads::stalled_at.eq(None::<Timestamp>),
+                downloads::client_state.eq(None::<String>),
+                downloads::down_speed_bps.eq(None::<i64>),
+                downloads::up_speed_bps.eq(None::<i64>),
+                downloads::eta_seconds.eq(None::<i64>),
+                downloads::updated_at.eq(Timestamp(now)),
+            ))
+            .execute(conn)
+            .map_err(db_err)?;
+            Ok(match (n, retry_after) {
+                (0, _) => SetAsideOutcome::NotTracked,
+                (_, Some(at)) => SetAsideOutcome::SetAside {
+                    count,
+                    retry_after: at,
+                },
+                (_, None) => SetAsideOutcome::Stopped { count },
+            })
+        })
+        .await
+    }
+
+    async fn return_due_set_asides(&self) -> Result<Vec<DownloadJob>> {
+        self.with_conn(move |conn| {
+            let now = Utc::now();
+            let due: Vec<Row> = downloads::table
+                .filter(downloads::status.eq(DownloadJobStatus::SetAside.as_str()))
+                .filter(downloads::retry_after.le(Timestamp(now)))
+                .order((downloads::retry_after.asc(), downloads::id.asc()))
+                .select(Row::as_select())
+                .load(conn)
+                .map_err(db_err)?;
+            let mut back = Vec::with_capacity(due.len());
+            for row in due {
+                let job = DownloadJob::try_from(row)?;
+                // The end of its type's queue: no higher priority than any
+                // queued row of that type, and the latest `queued_at`.
+                let lowest = queued_in(conn, job.queue())?
+                    .into_iter()
+                    .map(|(_, p)| p)
+                    .min()
+                    .unwrap_or(0)
+                    .min(0);
+                diesel::update(
+                    downloads::table
+                        .find(&job.id)
+                        .filter(downloads::status.eq(DownloadJobStatus::SetAside.as_str())),
+                )
+                .set((
+                    downloads::status.eq(DownloadJobStatus::Queued.as_str()),
+                    downloads::priority.eq(lowest),
+                    downloads::queued_at.eq(Timestamp(Utc::now())),
+                    downloads::retry_after.eq(None::<Timestamp>),
+                    downloads::error.eq(None::<String>),
+                    downloads::updated_at.eq(Timestamp(Utc::now())),
+                ))
+                .execute(conn)
+                .map_err(db_err)?;
+                if let Some(j) = load_one(conn, &job.id)? {
+                    back.push(j);
+                }
+            }
+            Ok(back)
         })
         .await
     }
@@ -2338,5 +2579,204 @@ mod tests {
         }
         assert_eq!(films, ["m2", "m1"]);
         assert_eq!(tv, ["t2", "t1"]);
+    }
+
+    // --- set-aside (SKADI-T-0789) -------------------------------------------------
+
+    fn policy(wait_secs: i64) -> SetAsidePolicy {
+        SetAsidePolicy {
+            wait_secs,
+            ..SetAsidePolicy::default()
+        }
+    }
+
+    #[test]
+    fn the_wait_doubles_and_the_window_depends_on_data_fetched() {
+        let p = SetAsidePolicy::default();
+        let h = |n| chrono::Duration::hours(n);
+        assert_eq!(p.wait_after(1), h(1));
+        assert_eq!(p.wait_after(2), h(2));
+        assert_eq!(p.wait_after(3), h(4));
+        assert_eq!(p.wait_after(4), h(8));
+        assert_eq!(
+            p.window(false),
+            Some(std::time::Duration::from_secs(30 * 60))
+        );
+        assert_eq!(
+            p.window(true),
+            Some(std::time::Duration::from_secs(2 * 60 * 60))
+        );
+        let off = SetAsidePolicy {
+            unstarted_secs: 0,
+            ..p
+        };
+        assert_eq!(off.window(false), None);
+    }
+
+    /// A set-aside frees the slot at once, is not claimed while it waits, and
+    /// counts up with a doubling wait; the 5th stops it for good with a reason.
+    #[tokio::test]
+    async fn set_asides_count_up_wait_longer_and_stop_at_the_last_try() {
+        let store = temp_store().await;
+        let job = enqueue_cat(&store, "dead", Some("3030")).await;
+        let p = SetAsidePolicy::default();
+        for want in 1..=4 {
+            let claimed = store
+                .claim_next_in("w", MediaQueue::Audiobook)
+                .await
+                .unwrap();
+            assert_eq!(claimed.map(|j| j.id), Some(job.id.clone()), "try {want}");
+            let before = Utc::now();
+            let out = store
+                .set_aside(&job.id, "No peers.", false, &p)
+                .await
+                .unwrap();
+            let SetAsideOutcome::SetAside { count, retry_after } = out else {
+                panic!("{out:?}")
+            };
+            assert_eq!(count, want);
+            let wait = retry_after - before;
+            assert!(
+                wait >= p.wait_after(want) - chrono::Duration::seconds(1)
+                    && wait <= p.wait_after(want) + chrono::Duration::seconds(1),
+                "{wait:?}"
+            );
+            let row = store.get_download(&job.id).await.unwrap().unwrap();
+            assert_eq!(row.status, DownloadJobStatus::SetAside);
+            assert_eq!(row.error.as_deref(), Some("No peers."));
+            assert_eq!(row.worker_id, None);
+            assert_eq!(
+                store.count_active_in(MediaQueue::Audiobook).await.unwrap(),
+                0
+            );
+            // Not due: not claimed, not returned.
+            assert!(
+                store
+                    .claim_next_in("w", MediaQueue::Audiobook)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(store.return_due_set_asides().await.unwrap().is_empty());
+            // Bring it back for the next try, as the wait passing would.
+            store.resume(&job.id).await.unwrap();
+            let back = store.get_download(&job.id).await.unwrap().unwrap();
+            assert_eq!(back.set_aside_count, want, "a resume keeps the count");
+            assert_eq!(back.retry_after, None);
+        }
+        store
+            .claim_next_in("w", MediaQueue::Audiobook)
+            .await
+            .unwrap()
+            .unwrap();
+        let out = store
+            .set_aside(&job.id, "No peers.", false, &p)
+            .await
+            .unwrap();
+        assert_eq!(out, SetAsideOutcome::Stopped { count: 5 });
+        let row = store.get_download(&job.id).await.unwrap().unwrap();
+        assert_eq!(row.status, DownloadJobStatus::Error);
+        let reason = row.error.unwrap();
+        assert!(reason.contains("Stopped after 5 tries"), "{reason}");
+        assert!(reason.contains("No peers."), "{reason}");
+        // Only a tracked row is set aside.
+        assert_eq!(
+            store.set_aside(&job.id, "x", false, &p).await.unwrap(),
+            SetAsideOutcome::NotTracked
+        );
+    }
+
+    /// A try that made progress starts the count again.
+    #[tokio::test]
+    async fn progress_since_the_last_set_aside_resets_the_count() {
+        let store = temp_store().await;
+        let job = enqueue_cat(&store, "slow", Some("5000")).await;
+        let p = SetAsidePolicy::default();
+        for _ in 0..3 {
+            store
+                .claim_next_in("w", MediaQueue::Tv)
+                .await
+                .unwrap()
+                .unwrap();
+            store
+                .set_aside(&job.id, "No data.", false, &p)
+                .await
+                .unwrap();
+            store.resume(&job.id).await.unwrap();
+        }
+        assert_eq!(
+            store
+                .get_download(&job.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .set_aside_count,
+            3
+        );
+        store
+            .claim_next_in("w", MediaQueue::Tv)
+            .await
+            .unwrap()
+            .unwrap();
+        let out = store
+            .set_aside(&job.id, "No data.", true, &p)
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, SetAsideOutcome::SetAside { count: 1, .. }),
+            "{out:?}"
+        );
+    }
+
+    /// A set-aside whose wait is over goes back to the end of its own type's
+    /// queue: behind the rows already queued, and the other types untouched.
+    #[tokio::test]
+    async fn a_due_set_aside_goes_back_to_the_end_of_its_type_queue() {
+        let store = temp_store().await;
+        let dead = enqueue_cat(&store, "dead", Some("5000")).await;
+        store
+            .claim_next_in("w", MediaQueue::Tv)
+            .await
+            .unwrap()
+            .unwrap();
+        let t2 = enqueue_cat(&store, "t2", Some("5000")).await;
+        enqueue_cat(&store, "t3", Some("5000")).await;
+        enqueue_cat(&store, "f1", Some("2000")).await;
+        store.set_download_priority(&t2.id, 2).await.unwrap();
+        // A wait of 0: due at once.
+        store
+            .set_aside(&dead.id, "No peers.", false, &policy(0))
+            .await
+            .unwrap();
+        let back = store.return_due_set_asides().await.unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].status, DownloadJobStatus::Queued);
+        assert_eq!(back[0].set_aside_count, 1, "the count stays");
+        assert_eq!(back[0].error, None);
+        let mut tv = Vec::new();
+        while let Some(j) = store.claim_next_in("w", MediaQueue::Tv).await.unwrap() {
+            tv.push(j.acquirable_ref);
+        }
+        assert_eq!(tv, ["t2", "t3", "dead"]);
+        let film = store
+            .claim_next_in("w", MediaQueue::Movie)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(film.acquirable_ref, "f1");
+    }
+
+    /// A re-grab of a set-aside item returns the set-aside row, not a second.
+    #[tokio::test]
+    async fn a_set_aside_row_dedups_a_re_enqueue() {
+        let store = temp_store().await;
+        let job = enqueue_cat(&store, "dup", Some("2000")).await;
+        store.claim_next("w").await.unwrap().unwrap();
+        store
+            .set_aside(&job.id, "No peers.", false, &SetAsidePolicy::default())
+            .await
+            .unwrap();
+        let again = enqueue_cat(&store, "dup", Some("2000")).await;
+        assert_eq!(again.id, job.id);
     }
 }

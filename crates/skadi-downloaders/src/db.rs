@@ -151,6 +151,12 @@ impl Downloader for DbDownloader {
             // on 2026-11-11 for "still at 0% after 18h" without one of them
             // ever having been tried.
             DownloadJobStatus::Queued => DownloadStatus::Waiting,
+            // Set aside by the worker after a stretch with no progress
+            // (SKADI-T-0789): it gave its slot back and waits to be put back
+            // in the queue. Not live and not failed: the hunter's clocks hold,
+            // as for a row waiting in the queue. When the worker stops it for
+            // good it is `error`, below.
+            DownloadJobStatus::SetAside => DownloadStatus::Waiting,
             // A paused transfer is still in-flight from the hunter's view (it keeps
             // monitoring); the operator can resume it (SKADI-T-0168). A `stalled`
             // transfer is likewise still in-flight — just not making progress

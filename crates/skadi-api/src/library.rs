@@ -689,6 +689,7 @@ async fn activity(
                 DownloadJobStatus::Downloading,
                 DownloadJobStatus::Paused,
                 DownloadJobStatus::BufferTooSmall,
+                DownloadJobStatus::SetAside,
                 DownloadJobStatus::Stalled,
             ])
             .await
@@ -740,6 +741,7 @@ async fn activity_retry(
                 DownloadJobStatus::Downloading,
                 DownloadJobStatus::Paused,
                 DownloadJobStatus::BufferTooSmall,
+                DownloadJobStatus::SetAside,
                 DownloadJobStatus::Stalled,
             ])
             .await?;
@@ -1508,6 +1510,7 @@ async fn downloads(
             DownloadJobStatus::Downloading,
             DownloadJobStatus::Paused,
             DownloadJobStatus::BufferTooSmall,
+            DownloadJobStatus::SetAside,
             DownloadJobStatus::Stalled,
             DownloadJobStatus::Completed,
         ])
@@ -1561,7 +1564,9 @@ async fn downloads(
     let rank = |s: DownloadJobStatus| match s {
         DownloadJobStatus::Downloading => 0u8,
         DownloadJobStatus::Stalled => 1,
-        DownloadJobStatus::Paused | DownloadJobStatus::BufferTooSmall => 2,
+        DownloadJobStatus::Paused
+        | DownloadJobStatus::BufferTooSmall
+        | DownloadJobStatus::SetAside => 2,
         DownloadJobStatus::Queued => 3,
         DownloadJobStatus::Error => 4,
         _ => 5,
@@ -1573,8 +1578,11 @@ async fn downloads(
             .cmp(&rank(b.status))
             .then_with(|| {
                 if a.status == DownloadJobStatus::Queued && b.status == DownloadJobStatus::Queued {
+                    // The claim order: `queued_at` after the priority
+                    // (SKADI-T-0789), then the age.
                     b.priority
                         .cmp(&a.priority)
+                        .then(a.queued_at.cmp(&b.queued_at))
                         .then(a.created_at.cmp(&b.created_at))
                 } else {
                     std::cmp::Ordering::Equal

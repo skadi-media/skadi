@@ -1,0 +1,41 @@
+---
+title: Download queue
+description: Slots per media type, and how a download with no progress is set aside and tried again.
+---
+
+The download worker keeps one queue per media type: films, TV and audiobooks.
+
+## Slots
+
+Each type has its own number of slots: the most downloads of that type at
+once. The defaults are films 2, TV 4 and audiobooks 2. Set them in
+**Downloads → Settings** (`worker.slots_movie`, `worker.slots_tv`,
+`worker.slots_audiobook`). The total is their sum; there is no other cap.
+
+- A type's slots are kept for it. When it has nothing queued, its slots stay
+  empty; another type does not use them.
+- Within a type, the worker claims the highest priority first, then the one
+  that has waited longest. Moving a row up, down or to the top moves it among
+  the rows of its own type.
+- A download with no media type waits in the film queue.
+
+## A download with no progress
+
+A download that makes no progress is **set aside**: its slot goes to the next
+download of its type at once, and it comes back later.
+
+- Nothing fetched for 30 minutes since the claim (no metadata, or no peers):
+  set aside (`worker.set_aside_unstarted_mins`).
+- No byte fetched for 2 hours once some data was: set aside
+  (`worker.set_aside_stalled_mins`).
+- It waits 1 hour, then goes back to the end of its type's queue
+  (`worker.set_aside_wait_mins`). The wait doubles each time it is set aside
+  again without progress: 1, 2, 4, 8 hours.
+- A try that fetched data starts the count again.
+- The 5th set-aside in a row stops it for good, with the reason on the row
+  (`worker.set_aside_tries`).
+- The data already fetched stays on disk for the next try.
+
+Progress is any byte fetched, not a speed: a slow download that keeps
+fetching is never set aside. The time the client spends checking the files it
+has does not count.

@@ -50,6 +50,9 @@ async fn enqueue(w: &mut World, name: String, source: String) {
 #[given(
     regex = r#"^the daemon enqueued the (film|TV show|audiobook|download with no media type) "([^"]+)"$"#
 )]
+#[when(
+    regex = r#"^the daemon enqueued the (film|TV show|audiobook|download with no media type) "([^"]+)"$"#
+)]
 async fn enqueue_typed(w: &mut World, kind: String, name: String) {
     let category = match kind.as_str() {
         "film" => Some("2000"),
@@ -591,4 +594,89 @@ async fn move_in_queue(w: &mut World, name: String, how: String) {
         .await
         .expect("move_queued_download");
     assert!(moved.is_some(), "{name} is queued, so it moves");
+}
+
+// --- set-aside (SKADI-T-0789) ----------------------------------------------------------
+
+#[when(regex = r#"^the worker sets "([^"]+)" aside with no progress$"#)]
+async fn set_aside_step(w: &mut World, name: String) {
+    let id = w.id(&name).to_string();
+    w.store()
+        .set_aside(
+            &id,
+            "No peers.",
+            false,
+            &skadi_store::SetAsidePolicy::default(),
+        )
+        .await
+        .expect("set_aside");
+}
+
+#[when(regex = r#"^the worker sets "([^"]+)" aside with no progress and no wait$"#)]
+async fn set_aside_no_wait(w: &mut World, name: String) {
+    let id = w.id(&name).to_string();
+    let policy = skadi_store::SetAsidePolicy {
+        wait_secs: 0,
+        ..skadi_store::SetAsidePolicy::default()
+    };
+    w.store()
+        .set_aside(&id, "No peers.", false, &policy)
+        .await
+        .expect("set_aside");
+}
+
+/// Claim the row (its wait cut short by a resume) and set it aside, `n` times.
+#[when(regex = r#"^"([^"]+)" is claimed and set aside with no progress (\d+) times?$"#)]
+async fn claimed_and_set_aside(w: &mut World, name: String, n: usize) {
+    let id = w.id(&name).to_string();
+    for _ in 0..n {
+        let store = w.store();
+        store.resume(&id).await.expect("resume");
+        let job = store.get_download(&id).await.unwrap().unwrap();
+        let claimed = store
+            .claim_next_in("w1", job.queue())
+            .await
+            .expect("claim")
+            .expect("a claim");
+        assert_eq!(claimed.id, id);
+        store
+            .set_aside(
+                &id,
+                "No peers.",
+                false,
+                &skadi_store::SetAsidePolicy::default(),
+            )
+            .await
+            .expect("set_aside");
+    }
+}
+
+#[when("the worker puts the due set-aside downloads back")]
+async fn return_due(w: &mut World) {
+    w.store()
+        .return_due_set_asides()
+        .await
+        .expect("return_due_set_asides");
+}
+
+#[then(regex = r#"^"([^"]+)" is set aside for (\d+) hours? after (\d+) (?:try|tries)$"#)]
+async fn is_set_aside_for(w: &mut World, name: String, hours: i64, tries: i32) {
+    let job = w.job(&name).await;
+    assert_eq!(job.status, DownloadJobStatus::SetAside, "{job:?}");
+    assert_eq!(job.set_aside_count, tries);
+    assert!(job.worker_id.is_none(), "the slot is freed");
+    let wait = job.retry_after.expect("retry_after") - job.updated_at;
+    assert!(
+        (wait - chrono::Duration::hours(hours)).num_seconds().abs() <= 2,
+        "wait {wait:?}"
+    );
+}
+
+#[then(regex = r#"^"([^"]+)" carries an error that starts with "([^"]*)"$"#)]
+async fn error_starts_with(w: &mut World, name: String, start: String) {
+    let job = w.job(&name).await;
+    assert!(
+        job.error.as_deref().is_some_and(|e| e.starts_with(&start)),
+        "{job:?}"
+    );
 }

@@ -151,6 +151,40 @@ The deploy image carries a small static `ffmpeg` for this job and nothing else.
 
 The conversion needs free space for the new file next to the originals.
 
+## Multi-file audiobooks are joined into one M4B
+
+An audiobook that arrives as several audio files (parts) is joined into one
+M4B with one chapter per part, so every app plays the whole book. This is not
+the optional conversion above: it is on for every import, a download or a
+library import.
+
+- **Which books.** An imported edition whose folder holds two or more audio
+  parts: MP3 parts, M4A parts, or M4B parts. A single-file book is not
+  touched. A folder with one M4B beside other audio is left as it is.
+- **When.** Shortly after the import, by the same background job. It shows in
+  Activity at the stage `joining`; its result is on the book's trace stream
+  (`joined`, `join_failed`, `join_skipped`).
+- **Order and chapters.** Parts follow the numbers in their names (1, 2, 10).
+  One chapter per part, named from the file, or a `.cue` sheet that fits.
+- **Audio.** AAC parts (M4B, M4A) are copied, not re-encoded. MP3 parts are
+  encoded to AAC once: 128 kbps for a source at 112 kbps or more, else 64.
+- **Checked first.** The M4B is written under a hidden name beside the parts,
+  and kept only when its length is within 1% of the sum of the parts. Then the
+  edition points at it, with its quality and media info.
+- **The parts** move to the holding folder `import.audiobook_parts_holding`
+  (else the recycle bin `import.recycle_bin`), under the book's folder path.
+  They are never deleted. With neither folder set, no book is joined. A part
+  that is a hard link of a seeding download keeps seeding.
+- **A join that fails** leaves the parts and the edition as they were.
+
+### Books already in the library
+
+`POST /api/v1/audiobooks/join-parts` (admin only) lists the imported books of
+several parts, and changes nothing. `POST /api/v1/audiobooks/join-parts?apply=true`
+joins them in the background, one book at a time; `DELETE
+/api/v1/audiobooks/join-parts` stops it (the book being joined ends unchanged).
+Run the list first, and check that the holding folder has room for the parts.
+
 ## Metadata refresh
 
 Once added, a book's Audnexus-sourced fields are refreshed on a schedule (behind

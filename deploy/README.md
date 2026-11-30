@@ -363,7 +363,8 @@ Off by default. Set `SKADI_BUFFER_SOURCE` in `.env` to a host folder (a local
 drive, or an NFS share mounted on the host) and the worker downloads and seeds
 there, mounted at `/buffer` in the worker only; finished files are copied to
 `downloads/complete` in one sequential write, and the importer hard-links from
-there as above. `SKADI_WORKER_BUFFER_MAX_GB` (default 100) and
+there as above. A share per media type (films 30 GB, TV 50 GB, audiobooks
+20 GB by default; Downloads settings or `SKADI_WORKER_BUFFER_SHARE_*_GB`) and
 `SKADI_WORKER_BUFFER_MIN_FREE_GB` (default 20) bound it. See the docs page
 *How-to → Download buffer* for the limits, eviction and the trade-offs of each
 kind of folder.

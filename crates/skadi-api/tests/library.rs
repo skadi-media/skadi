@@ -1387,3 +1387,38 @@ async fn download_settings_carry_slots_per_media_type_and_their_sum() {
     assert_eq!(body["slots_audiobook"], 2, "left out: kept");
     assert_eq!(body["slots_total"], 9);
 }
+
+/// `GET/PUT /downloads/settings` (SKADI-T-0788): the buffer share of each
+/// media type in GB, defaults 30 / 50 / 20, and their sum. A share left out
+/// keeps its value; a negative share is refused and changes nothing.
+#[tokio::test]
+async fn download_settings_carry_a_buffer_share_per_media_type() {
+    let (state, _db) = state(true).await;
+    let (_, body) = call(&state, "/api/v1/downloads/settings").await;
+    assert_eq!(body["buffer_share_movie_gb"], 30.0);
+    assert_eq!(body["buffer_share_tv_gb"], 50.0);
+    assert_eq!(body["buffer_share_audiobook_gb"], 20.0);
+    assert_eq!(body["buffer_share_total_gb"], 100.0);
+
+    let mut write = body.clone();
+    write["buffer_share_tv_gb"] = 70.5.into();
+    write
+        .as_object_mut()
+        .unwrap()
+        .remove("buffer_share_movie_gb");
+    let (s, got) = call_json(&state, "PUT", "/api/v1/downloads/settings", write).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{got}");
+    let (_, body) = call(&state, "/api/v1/downloads/settings").await;
+    assert_eq!(body["buffer_share_movie_gb"], 30.0, "left out: kept");
+    assert_eq!(body["buffer_share_tv_gb"], 70.5);
+    assert_eq!(body["buffer_share_total_gb"], 120.5);
+
+    let mut bad = body.clone();
+    bad["buffer_share_audiobook_gb"] = (-1.0).into();
+    bad["slots_movie"] = 9.into();
+    let (s, _) = call_json(&state, "PUT", "/api/v1/downloads/settings", bad).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, body) = call(&state, "/api/v1/downloads/settings").await;
+    assert_eq!(body["buffer_share_audiobook_gb"], 20.0);
+    assert_eq!(body["slots_movie"], 2, "a refused write changes nothing");
+}

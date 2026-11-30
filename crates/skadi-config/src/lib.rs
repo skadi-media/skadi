@@ -688,6 +688,29 @@ pub const REGISTRY: &[ConfigKeySpec] = &[
         default: "2",
         tier: Tier::Tier1,
     },
+    // The share of the download buffer of each media type, in GB
+    // (SKADI-T-0788). They replace the buffer's single size cap
+    // (`SKADI_WORKER_BUFFER_MAX_GB`, SKADI-T-0784); the defaults add up to its
+    // 100 GB. `0` turns a type's cap off. The free-space floor stays one value
+    // for the whole buffer (`SKADI_WORKER_BUFFER_MIN_FREE_GB`).
+    ConfigKeySpec {
+        key: "worker.buffer_share_movie_gb",
+        kind: ValueKind::String, // GB, a number ("30", "0.5")
+        default: "30",
+        tier: Tier::Tier1,
+    },
+    ConfigKeySpec {
+        key: "worker.buffer_share_tv_gb",
+        kind: ValueKind::String, // GB, a number ("30", "0.5")
+        default: "50",
+        tier: Tier::Tier1,
+    },
+    ConfigKeySpec {
+        key: "worker.buffer_share_audiobook_gb",
+        kind: ValueKind::String, // GB, a number ("30", "0.5")
+        default: "20",
+        tier: Tier::Tier1,
+    },
     // Global bandwidth caps in bytes/sec (SKADI-T-0211); `0` = unlimited.
     ConfigKeySpec {
         key: "worker.down_limit_bps",
@@ -922,6 +945,18 @@ pub const HELP: &[(&str, &str)] = &[
         "How many TV downloads run at the same time. These slots are kept for TV. 0 means no TV downloads.",
     ),
     (
+        "worker.buffer_share_movie_gb",
+        "The space in the download buffer, in GB, that films may hold: downloading and seeding. A new film waits until it fits; only film seeds are evicted for it. 0 means no cap for films.",
+    ),
+    (
+        "worker.buffer_share_tv_gb",
+        "The space in the download buffer, in GB, that TV may hold: downloading and seeding. A new TV download waits until it fits; only TV seeds are evicted for it. 0 means no cap for TV.",
+    ),
+    (
+        "worker.buffer_share_audiobook_gb",
+        "The space in the download buffer, in GB, that audiobooks may hold: downloading and seeding. A new audiobook waits until it fits; only audiobook seeds are evicted for it. 0 means no cap for audiobooks.",
+    ),
+    (
         "worker.slots_audiobook",
         "How many audiobooks download at the same time. These slots are kept for audiobooks. 0 means no audiobook downloads.",
     ),
@@ -1001,6 +1036,64 @@ impl DownloadSlots {
         self.movie
             .saturating_add(self.tv)
             .saturating_add(self.audiobook)
+    }
+}
+
+/// The share of the download buffer of each media type, in GB (SKADI-T-0788):
+/// what that type's buffer jobs may hold, downloading and seeding. A number,
+/// as `SKADI_WORKER_BUFFER_MAX_GB` was; `0` turns a type's cap off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BufferShares {
+    pub movie_gb: f64,
+    pub tv_gb: f64,
+    pub audiobook_gb: f64,
+}
+
+impl Default for BufferShares {
+    /// The registry defaults: films 30 GB, TV 50 GB, audiobooks 20 GB.
+    fn default() -> Self {
+        Self {
+            movie_gb: 30.0,
+            tv_gb: 50.0,
+            audiobook_gb: 20.0,
+        }
+    }
+}
+
+impl BufferShares {
+    /// The config key of each type's share, in the order movie, tv, audiobook.
+    pub const KEYS: [&'static str; 3] = [
+        "worker.buffer_share_movie_gb",
+        "worker.buffer_share_tv_gb",
+        "worker.buffer_share_audiobook_gb",
+    ];
+
+    /// Read the shares from a resolved view (table value, else the default).
+    /// A value that is not a number of 0 or more is an error.
+    pub fn from_view(view: &ConfigView) -> Result<Self, ConfigError> {
+        let get = |key: &str| -> Result<f64, ConfigError> {
+            let raw = view.raw(key)?;
+            raw.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .ok_or_else(|| ConfigError::Parse {
+                    key: key.to_string(),
+                    value: raw.to_string(),
+                    kind: "number of GB",
+                })
+        };
+        Ok(Self {
+            movie_gb: get(Self::KEYS[0])?,
+            tv_gb: get(Self::KEYS[1])?,
+            audiobook_gb: get(Self::KEYS[2])?,
+        })
+    }
+
+    /// The sum of the shares, in GB.
+    #[must_use]
+    pub fn total_gb(&self) -> f64 {
+        self.movie_gb + self.tv_gb + self.audiobook_gb
     }
 }
 
@@ -1304,6 +1397,12 @@ pub fn validate_write(key: &str, value: &str) -> Result<(), ConfigError> {
         // recycle bin stays off), so it is not an error here.
         ValueKind::Path | ValueKind::String => {}
     }
+    // A buffer share is a number of GB, 0 or more (SKADI-T-0788).
+    if BufferShares::KEYS.contains(&key)
+        && !v.parse::<f64>().is_ok_and(|g| g.is_finite() && g >= 0.0)
+    {
+        return Err(bad("a number of GB, 0 or more"));
+    }
     Ok(())
 }
 
@@ -1349,6 +1448,41 @@ mod tests {
             assert!(spec(key).is_some(), "{key} is registered");
             assert!(help(key).is_some(), "{key} has help");
         }
+    }
+
+    /// SKADI-T-0788: the buffer shares default to 30 / 50 / 20 GB, the 100 GB
+    /// of the single cap they replace.
+    #[test]
+    fn buffer_shares_default_per_type_and_sum() {
+        let shares = BufferShares::from_view(&ConfigView::default()).unwrap();
+        assert_eq!(shares, BufferShares::default());
+        assert_eq!(
+            (shares.movie_gb, shares.tv_gb, shares.audiobook_gb),
+            (30.0, 50.0, 20.0)
+        );
+        assert_eq!(shares.total_gb(), 100.0);
+        for key in BufferShares::KEYS {
+            assert!(spec(key).is_some(), "{key} is registered");
+            assert!(help(key).is_some(), "{key} has help");
+        }
+        let set = ConfigView::from_pairs([
+            ("worker.buffer_share_tv_gb".into(), "0".into()),
+            ("worker.buffer_share_movie_gb".into(), " 0.5 ".into()),
+        ]);
+        let got = BufferShares::from_view(&set).unwrap();
+        assert_eq!((got.tv_gb, got.movie_gb), (0.0, 0.5));
+        for bad in ["-1", "lots", ""] {
+            let v = ConfigView::from_pairs([("worker.buffer_share_tv_gb".into(), bad.into())]);
+            assert!(BufferShares::from_view(&v).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_buffer_share_write_must_be_a_number_of_gb() {
+        assert!(validate_write("worker.buffer_share_tv_gb", "12.5").is_ok());
+        assert!(validate_write("worker.buffer_share_tv_gb", "0").is_ok());
+        assert!(validate_write("worker.buffer_share_tv_gb", "-3").is_err());
+        assert!(validate_write("worker.buffer_share_tv_gb", "big").is_err());
     }
 
     /// SKADI-T-0787: an install that only ever set the single cap gets the

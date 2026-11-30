@@ -168,9 +168,11 @@ library import.
   One chapter per part, named from the file, or a `.cue` sheet that fits.
 - **Audio.** AAC parts (M4B, M4A) are copied, not re-encoded. MP3 parts are
   encoded to AAC once: 128 kbps for a source at 112 kbps or more, else 64.
-- **Checked first.** The M4B is written under a hidden name beside the parts,
-  and kept only when its length is within 1% of the sum of the parts. Then the
-  edition points at it, with its quality and media info.
+- **Checked first.** The M4B is written in the download buffer when one is set
+  (see *How-to → Download buffer*), else under a hidden name beside the parts,
+  and kept only when its length is within 1% of the sum of the parts. A buffer
+  copy is then copied to the book's folder (a temporary name, a size check, a
+  rename). Then the edition points at it, with its quality and media info.
 - **The parts** move to the holding folder `import.audiobook_parts_holding`
   (else the recycle bin `import.recycle_bin`), under the book's folder path.
   They are never deleted. With neither folder set, no book is joined. A part

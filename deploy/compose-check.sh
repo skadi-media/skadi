@@ -59,23 +59,26 @@ render "base+secrets"     ".env.example"              -f docker-compose.yml -f d
 render "base+secrets+lab" ".env.example .env.lab"     -f docker-compose.yml -f docker-compose.secrets.yml -f docker-compose.lab.yml
 
 # The buffer setting follows the source: empty without one, /buffer with one;
-# the worker gets the mount either way (SKADI-T-0785).
-worker_config() {
+# the worker (SKADI-T-0785) and the daemon, for the audiobook join
+# (SKADI-T-0797), get the mount either way.
+service_config() {
   # shellcheck disable=SC2086
-  cat $1 > "$work/.env"
-  (cd "$work" && docker compose -f docker-compose.yml config skadi-downloader-worker 2>/dev/null)
+  cat $2 > "$work/.env"
+  (cd "$work" && docker compose -f docker-compose.yml config "$1" 2>/dev/null)
 }
-off="$(worker_config "$work/.env.example")"
-on="$(worker_config "$work/.env.example $work/.env.buffer")"
-if echo "$off" | grep -Eq 'SKADI_WORKER_BUFFER_DIR: ("")?$' && echo "$off" | grep -q 'target: /buffer'; then
-  echo "ok    buffer off: SKADI_WORKER_BUFFER_DIR empty, /buffer mounted unused"
-else
-  echo "FAIL  buffer off: expected an empty SKADI_WORKER_BUFFER_DIR"; fail=1
-fi
-if echo "$on" | grep -q 'SKADI_WORKER_BUFFER_DIR: /buffer$' && echo "$on" | grep -q 'source: /srv/skadi-buffer'; then
-  echo "ok    buffer on: SKADI_WORKER_BUFFER_DIR=/buffer from /srv/skadi-buffer"
-else
-  echo "FAIL  buffer on: expected SKADI_WORKER_BUFFER_DIR=/buffer and source /srv/skadi-buffer"; fail=1
-fi
+for svc in skadi-downloader-worker skadi; do
+  off="$(service_config "$svc" "$work/.env.example")"
+  on="$(service_config "$svc" "$work/.env.example $work/.env.buffer")"
+  if echo "$off" | grep -Eq 'SKADI_WORKER_BUFFER_DIR: ("")?$' && echo "$off" | grep -q 'target: /buffer'; then
+    echo "ok    $svc buffer off: SKADI_WORKER_BUFFER_DIR empty, /buffer mounted unused"
+  else
+    echo "FAIL  $svc buffer off: expected an empty SKADI_WORKER_BUFFER_DIR"; fail=1
+  fi
+  if echo "$on" | grep -q 'SKADI_WORKER_BUFFER_DIR: /buffer$' && echo "$on" | grep -q 'source: /srv/skadi-buffer'; then
+    echo "ok    $svc buffer on: SKADI_WORKER_BUFFER_DIR=/buffer from /srv/skadi-buffer"
+  else
+    echo "FAIL  $svc buffer on: expected SKADI_WORKER_BUFFER_DIR=/buffer and source /srv/skadi-buffer"; fail=1
+  fi
+done
 
 exit "$fail"

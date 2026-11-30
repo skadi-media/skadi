@@ -26,8 +26,10 @@ SKADI_BUFFER_SOURCE=/srv/skadi-buffer
 SKADI_WORKER_BUFFER_MIN_FREE_GB= # free space to keep, default 20; 0 = no floor
 ```
 
-Create the folder first, writable by the worker's `PUID:PGID`, then recreate
-the worker container. Only the worker mounts the buffer; the server does not.
+Create the folder first, writable by the worker's `PUID:PGID` (the server runs
+as the same user), then recreate the worker and the server containers. The
+server mounts the buffer too, for the audiobook join (below); it writes only
+under `.skadi-join` in it.
 
 - New downloads download and seed in the buffer. Downloads that started on the
   library volume finish there.
@@ -129,6 +131,23 @@ containers:
       - name: download-buffer
         mountPath: /buffer
 ```
+
+## Audiobook joins
+
+The join of a multi-file audiobook into one M4B (see *How-to → Audiobooks*)
+works in the buffer when one is set: ffmpeg writes the M4B under `.skadi-join`
+in the buffer, and its length is checked there. Only then is it copied to the
+book's folder in the library in one sequential write (a temporary name, a size
+check, a rename), the book points at it, and the parts move to the holding
+folder on the library volume. The buffer copy is removed after the copy, and
+after a failure. Leftovers from a restart are cleared when the server starts.
+
+A join counts against the buffer's free-space floor
+(`SKADI_WORKER_BUFFER_MIN_FREE_GB`), not against the shares per type. A join
+that would take the buffer below its floor does not start: it is tried again
+later, and its reason is on the book's trace stream (`join_waiting`).
+
+Without a buffer, the join works beside the book, in the library.
 
 ## Turn it off
 

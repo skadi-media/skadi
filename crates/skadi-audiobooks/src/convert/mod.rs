@@ -103,6 +103,16 @@ pub fn queue_join(file: skadi_core::BookFileId) {
     nudge();
 }
 
+/// Put `file` back in the import queue without waking the worker: it is tried
+/// at the next pass (SKADI-T-0797).
+fn requeue_join(file: skadi_core::BookFileId) {
+    if let Ok(mut q) = JOIN_QUEUE.lock()
+        && !q.contains(&file)
+    {
+        q.push(file);
+    }
+}
+
 fn take_join_queue() -> Vec<skadi_core::BookFileId> {
     JOIN_QUEUE
         .lock()
@@ -156,6 +166,9 @@ pub struct JoinReport {
     pub joined: usize,
     pub failed: usize,
     pub skipped: usize,
+    /// Not started for want of room in the buffer (SKADI-T-0797); an import's
+    /// join is tried again at the worker's next pass.
+    pub waiting: usize,
     /// Stopped before every candidate was tried.
     pub stopped: bool,
     /// One line per book tried: `title: what happened`.
@@ -189,6 +202,9 @@ pub enum Outcome {
         kept: usize,
         holding: PathBuf,
     },
+    /// The join cannot start now (the buffer is at its free-space floor); it
+    /// is tried again later (SKADI-T-0797).
+    Waiting(String),
     /// The conversion does not apply to this book; not tried again.
     Skipped(String),
     /// The conversion failed; the import is unchanged. Tried again later.
@@ -214,19 +230,105 @@ pub struct PassReport {
 pub struct ConvertJob {
     store: Store,
     ffmpeg: PathBuf,
+    /// Where a join works, when the download buffer is set (SKADI-T-0797).
+    buffer: Option<JoinBuffer>,
+}
+
+/// The download buffer as a join uses it (SKADI-T-0797): ffmpeg writes and
+/// the length check runs in [`JOIN_DIR`] under `root`, and the checked M4B is
+/// then copied to the book's folder. Only the buffer's free-space floor
+/// applies, not the per-type shares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinBuffer {
+    pub root: PathBuf,
+    /// Free space to keep on the buffer's filesystem; `0` is no floor.
+    pub floor_bytes: u64,
+}
+
+/// The folder under the buffer a join works in (SKADI-T-0797). Separate from
+/// the worker's folders; it alone is cleared at start.
+pub const JOIN_DIR: &str = ".skadi-join";
+
+/// The default free-space floor of the buffer, as the worker's (20 GB).
+pub const DEFAULT_BUFFER_FLOOR_GB: f64 = 20.0;
+
+impl JoinBuffer {
+    /// From the worker's settings, read from this process's environment:
+    /// `SKADI_WORKER_BUFFER_DIR` (unset or empty: no buffer) and
+    /// `SKADI_WORKER_BUFFER_MIN_FREE_GB` (unset, empty or unreadable: 20;
+    /// `0`: no floor). Compose passes both to the daemon too.
+    #[must_use]
+    pub fn from_env() -> Option<Self> {
+        Self::from_settings(
+            std::env::var("SKADI_WORKER_BUFFER_DIR").ok().as_deref(),
+            std::env::var("SKADI_WORKER_BUFFER_MIN_FREE_GB")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    /// [`from_env`](Self::from_env) over the two raw values. Pure.
+    #[must_use]
+    pub fn from_settings(dir: Option<&str>, floor_gb: Option<&str>) -> Option<Self> {
+        let root = dir.map(str::trim).filter(|d| !d.is_empty())?;
+        let gb = floor_gb
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(DEFAULT_BUFFER_FLOOR_GB);
+        Some(Self {
+            root: PathBuf::from(root),
+            floor_bytes: (gb * 1_000_000_000.0) as u64,
+        })
+    }
+
+    /// The join folder under the buffer.
+    #[must_use]
+    pub fn join_dir(&self) -> PathBuf {
+        self.root.join(JOIN_DIR)
+    }
+
+    /// Clear what joins left in the buffer (a crash, a restart). Only the
+    /// join folder is touched.
+    pub fn clear_leftovers(&self) {
+        let dir = self.join_dir();
+        if dir.exists() {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => {
+                    tracing::info!(dir = %dir.display(), "cleared leftover audiobook joins from the buffer")
+                }
+                Err(e) => {
+                    tracing::warn!(dir = %dir.display(), error = %e, "could not clear leftover joins from the buffer")
+                }
+            }
+        }
+    }
 }
 
 impl ConvertJob {
-    /// A job using `ffmpeg` from `PATH`.
+    /// A job using `ffmpeg` from `PATH`, with the download buffer of this
+    /// process's environment for joins (SKADI-T-0797).
     #[must_use]
     pub fn new(store: Store) -> Self {
-        Self::with_ffmpeg(store, PathBuf::from("ffmpeg"))
+        Self::with_ffmpeg(store, PathBuf::from("ffmpeg")).with_buffer(JoinBuffer::from_env())
     }
 
-    /// A job using the ffmpeg binary at `ffmpeg`.
+    /// A job using the ffmpeg binary at `ffmpeg`, with no buffer.
     #[must_use]
     pub fn with_ffmpeg(store: Store, ffmpeg: PathBuf) -> Self {
-        Self { store, ffmpeg }
+        Self {
+            store,
+            ffmpeg,
+            buffer: None,
+        }
+    }
+
+    /// The same job with joins working in `buffer` (`None`: beside the book).
+    #[must_use]
+    pub fn with_buffer(mut self, buffer: Option<JoinBuffer>) -> Self {
+        self.buffer = buffer;
+        self
     }
 
     async fn config(&self) -> skadi_config::ConfigView {
@@ -283,7 +385,7 @@ impl ConvertJob {
                 Some(Outcome::Converted { .. } | Outcome::Joined { .. }) => report.converted += 1,
                 Some(Outcome::Adopted { .. }) => report.adopted += 1,
                 Some(Outcome::Failed(_)) => report.failed += 1,
-                Some(Outcome::Skipped(_)) => report.skipped += 1,
+                Some(Outcome::Skipped(_) | Outcome::Waiting(_)) => report.skipped += 1,
                 None => {}
             }
         }
@@ -317,7 +419,7 @@ impl ConvertJob {
             .iter()
             .flat_map(|b| b.files.iter().map(move |f| (b.clone(), f.clone())))
             .collect();
-        self.join_these(editions, dry_run, cancel).await
+        self.join_these(editions, dry_run, false, cancel).await
     }
 
     /// The import-time join (SKADI-T-0796): the editions imports queued with
@@ -333,13 +435,16 @@ impl ConvertJob {
             };
             editions.push((book, file));
         }
-        self.join_these(editions, false, cancel).await
+        self.join_these(editions, false, true, cancel).await
     }
 
+    /// Join `editions`. `requeue`: an edition that waits for buffer room goes
+    /// back in the import queue, for the worker's next pass.
     async fn join_these(
         &self,
         editions: Vec<(Book, BookFile)>,
         dry_run: bool,
+        requeue: bool,
         cancel: &CancellationToken,
     ) -> JoinReport {
         let view = self.config().await;
@@ -425,6 +530,13 @@ impl ConvertJob {
                 Outcome::Skipped(why) => {
                     report.skipped += 1;
                     format!("{}: skipped: {why}", book.title)
+                }
+                Outcome::Waiting(why) => {
+                    report.waiting += 1;
+                    if requeue {
+                        requeue_join(file.id);
+                    }
+                    format!("{}: waits, tried again later: {why}", book.title)
                 }
                 other => format!("{}: {other:?}", book.title),
             };
@@ -549,6 +661,11 @@ impl ConvertJob {
                 None,
             ),
             Outcome::Skipped(why) if join => ("join_skipped", format!("not joined: {why}"), None),
+            Outcome::Waiting(why) => (
+                "join_waiting",
+                format!("not joined yet, tried again later: {why}"),
+                None,
+            ),
             Outcome::Failed(why) if join => (
                 "join_failed",
                 "the join failed; the parts and the edition are unchanged".to_string(),
@@ -667,9 +784,42 @@ impl ConvertJob {
                 Err(e) => return Outcome::Failed(format!("prepare task panicked: {e}")),
             }
         };
-        let prep = match job {
+        let mut prep = match job {
             Job::Convert(p) => p,
             Job::Adopt(a) => return self.adopt(file, &primary, a, &guards).await,
+        };
+
+        // A join works in the download buffer when one is set (SKADI-T-0797):
+        // ffmpeg writes and the length check runs there, and only the checked
+        // M4B is copied to the book's folder, under the hidden name `partial`.
+        let in_buffer = match (mode, &self.buffer) {
+            (Mode::Join { .. }, Some(b)) => {
+                let need = prep.need_bytes;
+                let verdict = skadi_importer::space_check(
+                    need,
+                    skadi_importer::available_space(&b.root),
+                    b.floor_bytes,
+                );
+                if let skadi_importer::SpaceVerdict::Insufficient { need, available } = verdict {
+                    return Outcome::Waiting(format!(
+                        "the download buffer is at its free-space floor: the join needs {need} bytes, {available} are free above the floor"
+                    ));
+                }
+                let folder = b.join_dir().join(uuid::Uuid::new_v4().to_string());
+                if let Err(e) = std::fs::create_dir_all(&folder) {
+                    return Outcome::Failed(format!(
+                        "creating the join folder {} in the buffer: {e}",
+                        folder.display()
+                    ));
+                }
+                let name = prep
+                    .final_path
+                    .file_name()
+                    .map_or_else(|| "book.m4b".into(), |n| n.to_os_string());
+                let library_partial = std::mem::replace(&mut prep.partial, folder.join(name));
+                Some((folder, library_partial))
+            }
+            _ => None,
         };
 
         let work = std::env::temp_dir().join(format!("skadi-m4b-{}", uuid::Uuid::new_v4()));
@@ -679,9 +829,28 @@ impl ConvertJob {
             Ok(v) => v,
             Err(e) => {
                 let _ = std::fs::remove_file(&prep.partial);
+                if let Some((folder, _)) = &in_buffer {
+                    let _ = std::fs::remove_dir_all(folder);
+                }
                 return Outcome::Failed(e);
             }
         };
+
+        // The checked buffer copy goes to the book's folder in one sequential
+        // write: a temporary name, a size check, then the hidden name the
+        // rest of this works from. The buffer copy goes either way.
+        if let Some((folder, library_partial)) = in_buffer {
+            let (from, to) = (prep.partial.clone(), library_partial.clone());
+            let copied = tokio::task::spawn_blocking(move || copy_checked(&from, &to))
+                .await
+                .unwrap_or_else(|e| Err(format!("copy task panicked: {e}")));
+            let _ = std::fs::remove_dir_all(&folder);
+            if let Err(e) = copied {
+                let _ = std::fs::remove_file(&library_partial);
+                return Outcome::Failed(e);
+            }
+            prep.partial = library_partial;
+        }
 
         // The edition must still be what we converted: an upgrade that landed
         // meanwhile wins, and our output is discarded.
@@ -1108,6 +1277,8 @@ struct Adopt {
 struct Prepared {
     /// Check the output within [`JOIN_TOLERANCE`] of the sources (a join).
     strict: bool,
+    /// The sum of the sources' sizes: the most the output can take.
+    need_bytes: u64,
     aref: String,
     sources: Vec<plan::Source>,
     source_kbps: Option<u32>,
@@ -1284,6 +1455,7 @@ fn prepare(
     }
 
     Ok(Job::Convert(Prepared {
+        need_bytes: need,
         strict: join,
         aref: file.acquirable_ref().0,
         sources,
@@ -1341,6 +1513,39 @@ fn check_output(
 pub fn within(a: Duration, b: Duration, tolerance: f64) -> bool {
     let (a, b) = (a.as_secs_f64(), b.as_secs_f64());
     b > 0.0 && ((a - b).abs() / b) <= tolerance
+}
+
+/// Copy `src` to `dest` as the worker copies a finished download to the
+/// library (SKADI-T-0784, SKADI-T-0797): a temporary name beside `dest`, a
+/// size check, then a rename. `dest` is replaced only by a whole copy; a
+/// failure removes the temporary file. Blocking.
+pub fn copy_checked(src: &Path, dest: &Path) -> Result<(), String> {
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("no file name in {}", dest.display()))?;
+    let temp = dest.with_file_name(format!("{name}.skadi-copy"));
+    let fail = |e: String| {
+        let _ = std::fs::remove_file(&temp);
+        Err(e)
+    };
+    let want = match std::fs::metadata(src) {
+        Ok(m) => m.len(),
+        Err(e) => return fail(format!("reading {}: {e}", src.display())),
+    };
+    if let Err(e) = std::fs::copy(src, &temp) {
+        return fail(format!("copying the joined M4B to {}: {e}", temp.display()));
+    }
+    let got = std::fs::metadata(&temp).map_or(0, |m| m.len());
+    if got != want {
+        return fail(format!(
+            "the copy of the joined M4B is {got} bytes, the buffer copy {want}"
+        ));
+    }
+    if let Err(e) = std::fs::rename(&temp, dest) {
+        return fail(format!("placing {}: {e}", dest.display()));
+    }
+    Ok(())
 }
 
 /// Move the joined parts into `dest`, a folder under the holding folder
@@ -1416,6 +1621,11 @@ impl Worker for AudiobookConvertWorker {
 
     fn run(self: Box<Self>, cancel: CancellationToken) -> BoxFuture<'static, ()> {
         Box::pin(async move {
+            // Joins a restart cut short leave files in the buffer's join
+            // folder; nothing else is in it (SKADI-T-0797).
+            if let Some(b) = self.job.buffer.clone() {
+                let _ = tokio::task::spawn_blocking(move || b.clear_leftovers()).await;
+            }
             let mut ticker = tokio::time::interval(self.interval);
             ticker.tick().await; // skip the immediate first tick
             loop {

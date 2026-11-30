@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 - A multi-file audiobook played only one part. An import of several audio parts now joins them into one M4B with a chapter per part, in part order: AAC parts are copied, MP3 parts encoded once. The parts move to a holding folder (`import.audiobook_parts_holding`, else the recycle bin) only once the M4B's length is within 1% of the parts'. A failed join changes nothing. `POST /audiobooks/join-parts` (admin; a dry run unless `apply=true`) joins the books already in the library, one at a time (SKADI-T-0796).
+- An audiobook join works in the download buffer when one is set: ffmpeg writes the M4B and its length is checked there, then it is copied to the book's folder (temporary name, size check, rename) before the book points at it and the parts move. A join counts only against the buffer's free-space floor; below it, the join waits and is tried again later. Compose mounts the buffer into the server too, still off unless `SKADI_BUFFER_SOURCE` is set. Without a buffer the join works beside the book as before (SKADI-T-0797).
 
 ### Added
 - A search for an item that still has a download in flight (queued, in a slot, paused, set aside or held for buffer room) grabs nothing new: the run re-attaches to that download and watches it to its end. A run that ended while its download waited (the monitor's 20-hour budget, a restart) no longer leads to a second download of the same item (SKADI-T-0795).

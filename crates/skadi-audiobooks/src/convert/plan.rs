@@ -380,15 +380,16 @@ pub fn target_kbps(source_kbps: Option<u32>) -> u32 {
     }
 }
 
-/// `true` when every source is an MP4-family file (`.m4a`/`.mp4`), whose AAC
-/// stream can be copied into the M4B without a re-encode.
+/// `true` when every source is an MP4-family file (`.m4a`/`.mp4`/`.m4b`),
+/// whose AAC stream can be copied into the M4B without a re-encode. M4B parts
+/// are joined this way (SKADI-T-0796).
 #[must_use]
 pub fn can_copy(paths: &[PathBuf]) -> bool {
     !paths.is_empty()
         && paths.iter().all(|p| {
             p.extension()
                 .and_then(|e| e.to_str())
-                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "m4a" | "mp4"))
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "m4a" | "mp4" | "m4b"))
         })
 }
 
@@ -588,6 +589,11 @@ mod tests {
         assert_eq!(target_kbps(Some(128)), 128);
         assert!(can_copy(&[PathBuf::from("a.m4a"), PathBuf::from("b.MP4")]));
         assert!(!can_copy(&[PathBuf::from("a.m4a"), PathBuf::from("b.mp3")]));
+        // M4B parts are copied too (SKADI-T-0796).
+        assert!(can_copy(&[
+            PathBuf::from("p1.m4b"),
+            PathBuf::from("p2.M4B")
+        ]));
         assert!(!can_copy(&[]));
     }
 

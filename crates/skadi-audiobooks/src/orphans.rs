@@ -358,4 +358,34 @@ mod tests {
             .collect();
         assert_eq!(matched, ["Elantris (unabridged)"]);
     }
+
+    /// A folder with one M4B beside other audio (SKADI-T-0796 leaves it for a
+    /// person): the M4B is the file recorded, whatever the names sort to.
+    #[tokio::test]
+    async fn one_m4b_beside_other_audio_is_recorded_as_the_book() {
+        let lib = Lib::new().await;
+        let (book, file) = lib.book("Warbreaker", "B002GYIA9K").await;
+        let extra = lib
+            .orphan("Robin_Writer/warbreaker_{asin-B002GYIA9K}/Bonus.mp3")
+            .await;
+        let m4b = lib
+            .orphan("Robin_Writer/warbreaker_{asin-B002GYIA9K}/Book.m4b")
+            .await;
+        // By name, Bonus.mp3 comes first.
+        let w = lib.worker();
+        let list = w.orphan_findings().await;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].path, m4b.to_string_lossy(), "the M4B first");
+        let done = w
+            .confirm_orphans(&[list[0].path.clone()], false, "test")
+            .await;
+        assert!(done[0].imported, "{done:?}");
+        let files = lib.db.store.list_book_files(book.id).await.unwrap();
+        let edition = files.iter().find(|f| f.id == file.id).unwrap();
+        assert_eq!(
+            edition.file.as_ref().map(|f| f.path.clone()),
+            Some(m4b.clone())
+        );
+        assert!(extra.is_file() && m4b.is_file(), "nothing moved");
+    }
 }

@@ -994,6 +994,18 @@ pub const ROUTES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "POST",
+        "/audiobooks/join-parts",
+        "audiobooks",
+        "List the multi-file audiobooks, or join each into one M4B with a chapter per part",
+    ),
+    (
+        "DELETE",
+        "/audiobooks/join-parts",
+        "audiobooks",
+        "Stop the running join of multi-file audiobooks between books",
+    ),
+    (
+        "POST",
         "/books/{id}/refresh",
         "audiobooks",
         "Refresh metadata for one book",

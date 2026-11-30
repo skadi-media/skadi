@@ -1117,3 +1117,18 @@ async fn new_imports_resolve_book_files_by_the_member_policy() {
         .unwrap();
     assert!(no_books.is_empty(), "a member without audiobooks sees none");
 }
+
+/// `POST /audiobooks/join-parts` (SKADI-T-0796): a bare POST is a dry run
+/// that changes nothing; `DELETE` with no run going is a 404.
+#[tokio::test]
+async fn join_parts_is_a_dry_run_by_default() {
+    let h = harness().await;
+    let routes = || h.http.routes();
+    let (s, body) = call(routes(), "POST", "/audiobooks/join-parts", None).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["dry_run"], true);
+    assert_eq!(body["candidates"], json!([]));
+    assert_eq!(body["joined"], 0);
+    let (s, _) = call(routes(), "DELETE", "/audiobooks/join-parts", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}

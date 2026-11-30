@@ -194,6 +194,45 @@ async fn prepare_acquire(seed: AcquireSeed) -> Result<Prepared> {
         }
     };
 
+    // An item whose download is still in flight (queued, in a slot, held or
+    // set aside) is not searched again: the new run re-attaches to that row
+    // and watches it (SKADI-T-0795). A run that ended while its download
+    // waited — the monitor's retry budget, a restart — otherwise grabbed a
+    // second release beside the first.
+    match crate::steps::reattach_live_download(&mut ctx).await {
+        Ok(Some(job)) => {
+            tracing::info!(acquirable = %acquirable_ref, download = %job.id, status = job.status.as_str(), "item has a live download; re-attaching instead of searching");
+            crate::tracker::tracker().set_chosen(
+                &acquirable_ref,
+                Some(job.acquirable_ref.clone()),
+                0,
+            );
+            crate::trace::emit(
+                kind,
+                &acquirable_ref,
+                "grabbing",
+                "reattached",
+                format!(
+                    "re-attached to the download of \"{}\" ({})",
+                    job.acquirable_ref,
+                    job.status.as_str()
+                ),
+                None,
+            )
+            .await;
+            crate::tracker::tracker().set_stage(&acquirable_ref, "grabbing");
+            return Ok(Prepared::Ready {
+                ctx,
+                acquirable_ref,
+            });
+        }
+        Ok(None) => {}
+        Err(e) => {
+            crate::tracker::tracker().finish(&acquirable_ref);
+            return Err(e);
+        }
+    }
+
     // SKADI-T-0042 grain (ADR SKADI-A-0002): run the cheap, idempotent
     // search/decide phase **in-process** and only launch a Cloacina workflow
     // (`acquire_release`) when a release is actually chosen. A no-suitable-release

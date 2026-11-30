@@ -75,6 +75,26 @@ pub struct ConfirmResult {
     pub reason: Option<String>,
 }
 
+/// The place of the one M4B among `files`, when there is exactly one and
+/// other files beside it.
+fn lone_m4b(files: &[LibraryOrphan]) -> Option<usize> {
+    let m4b: Vec<usize> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            Path::new(&f.path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("m4b"))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    match m4b.as_slice() {
+        [one] if files.len() > 1 => Some(*one),
+        _ => None,
+    }
+}
+
 /// The folders to skip, as absolute paths under `library_root`.
 #[must_use]
 pub fn skip_folders(value: &str, library_root: &Path) -> Vec<PathBuf> {
@@ -190,6 +210,14 @@ impl StorageSweepWorker {
             .into_values()
             .map(|mut files| {
                 files.sort_by(|a, b| a.path.cmp(&b.path));
+                // An audiobook folder with one M4B beside other audio is that
+                // M4B and its extras: record the M4B, so the book is the whole
+                // book. The join of SKADI-T-0796 leaves such a folder alone,
+                // and this keeps it so.
+                if let Some(at) = lone_m4b(&files) {
+                    let m4b = files.remove(at);
+                    files.insert(0, m4b);
+                }
                 Finding {
                     kind: kind_name(kind).to_string(),
                     path: files[0].path.clone(),

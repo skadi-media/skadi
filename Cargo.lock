@@ -4951,6 +4951,7 @@ dependencies = [
  "skadi-hunter",
  "skadi-importer",
  "skadi-indexers",
+ "skadi-library-scan",
  "skadi-metadata",
  "skadi-movies",
  "skadi-notify",

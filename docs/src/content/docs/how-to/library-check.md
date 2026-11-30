@@ -7,6 +7,20 @@ Files can leave the library without Skadi: a cleanup on the storage host, a
 folder deleted by hand. The library check finds the episodes, film editions and
 audiobook editions whose file is gone, and stops them claiming it.
 
+## On the page
+
+Settings → Library details has a **Library check** section, for the admin
+only:
+
+- when the check last ran for each kind, and what it did, or why it changed
+  nothing;
+- the items it set to Missing, with the file they had;
+- the files waiting for a confirm, each with the item it matches and where the
+  library's naming would put it, a **Confirm** button, and **Confirm all** for
+  every matched file;
+- **Check now**;
+- the unmonitor setting and the folders to skip.
+
 ## What it does
 
 An item whose file is not on disk is set to **Missing**. Its file path,

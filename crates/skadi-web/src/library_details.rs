@@ -9,11 +9,16 @@
 //! The page shows what the mount gives: size, space on disk, hard links.
 //! Piece counts and checksums read "not measured" until their collectors run.
 //!
+//! The library check (SKADI-T-0794, initiative COLLIERY-I-0693) has its own
+//! section: when it last ran and what it did, the rows it set to Missing, the
+//! files with no row waiting for a confirm, "Check now", and its settings.
+//!
 //! **The gate is a known-good role**, as on the System page: the panels and
 //! their fetches live in a child that only an admin mounts (SKADI-T-0639).
 
 use aurora_leptos::components::{
-    Alert, Button, DetailList, KeyValue, PageRange, Pagination, Select, Table, TextInput, Textarea,
+    Alert, Button, DetailList, KeyValue, PageRange, Pagination, Select, Switch, Table, TextInput,
+    Textarea,
 };
 use aurora_leptos::tokens::token;
 use leptos::prelude::*;
@@ -162,6 +167,107 @@ pub fn host_key_label(key: Option<&str>) -> String {
     }
 }
 
+/// The result of one run of the library check, in plain words.
+pub fn check_result_label(run: &api::CheckRun) -> String {
+    if run.outcome == "done" {
+        let set = match run.cleared {
+            0 => "Nothing to change".to_string(),
+            1 => "Set 1 item to Missing".to_string(),
+            n => format!("Set {} items to Missing", count_label(n)),
+        };
+        let unread = if run.unreadable > 0 {
+            format!(
+                ", {} could not be read and were left alone",
+                count_label(run.unreadable)
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "{set}. Read {} files, {} not found{unread}.",
+            count_label(run.checked),
+            count_label(run.gone)
+        )
+    } else {
+        format!(
+            "Changed nothing: {}",
+            run.reason.as_deref().unwrap_or("no reason given")
+        )
+    }
+}
+
+/// Who started a run.
+pub fn started_by_label(started_by: &str) -> &'static str {
+    match started_by {
+        "manual" => "Check now",
+        _ => "After a reading",
+    }
+}
+
+/// The answer of "Check now", in one line per kind.
+pub fn check_now_summary(reports: &[api::CheckReport]) -> String {
+    if reports.is_empty() {
+        return "No library is being read yet: the check runs once the daemon's readings have started.".into();
+    }
+    reports
+        .iter()
+        .map(|r| {
+            let what = if r.outcome == "done" {
+                match r.changes.len() {
+                    0 => "nothing to change".to_string(),
+                    1 => "set 1 item to Missing".to_string(),
+                    n => format!("set {n} items to Missing"),
+                }
+            } else {
+                format!(
+                    "changed nothing: {}",
+                    r.reason.as_deref().unwrap_or("no reason given")
+                )
+            };
+            format!("{}: {what}.", kind_label(&r.kind))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The answer of a confirm, in one line.
+pub fn confirm_summary(results: &[api::OrphanConfirmed]) -> String {
+    let imported = results.iter().filter(|r| r.imported).count();
+    let refused: Vec<String> = results
+        .iter()
+        .filter(|r| !r.imported)
+        .map(|r| {
+            format!(
+                "{}: {}",
+                r.path,
+                r.reason.as_deref().unwrap_or("not imported")
+            )
+        })
+        .collect();
+    let head = match imported {
+        0 => "Nothing imported.".to_string(),
+        1 => "Imported 1 file where it is.".to_string(),
+        n => format!("Imported {n} files where they are."),
+    };
+    if refused.is_empty() {
+        head
+    } else {
+        format!("{head} Not imported: {}", refused.join("; "))
+    }
+}
+
+/// How many findings "Confirm all" would import.
+pub fn matched_count(findings: &[api::OrphanFinding]) -> usize {
+    findings.iter().filter(|f| f.matched.is_some()).count()
+}
+
+/// A config value from the list, or its default.
+pub fn config_value(keys: &[api::ConfigKey], key: &str) -> Option<String> {
+    keys.iter()
+        .find(|k| k.key == key)
+        .map(|k| k.value.clone().unwrap_or_else(|| k.default.clone()))
+}
+
 fn pairs(options: &[(&str, &str)]) -> Vec<(String, String)> {
     options
         .iter()
@@ -294,6 +400,8 @@ fn LibraryDetailsPanels() -> impl IntoView {
         </section>
 
         <ProbePanel/>
+
+        <LibraryCheckPanel/>
 
         <section class="provider-section">
             <div class="section-head">
@@ -602,6 +710,341 @@ pub fn OrphanTable(orphans: Vec<api::StorageOrphan>) -> impl IntoView {
                     <th>"Size"</th>
                     <th>"Changed (UTC)"</th>
                     <th>"First seen (UTC)"</th>
+                </tr>
+            </thead>
+            <tbody>{rows}</tbody>
+        </Table>
+    }
+    .into_any()
+}
+
+/// The library check (SKADI-T-0794): its last runs, the rows it set to
+/// Missing, the files waiting for a confirm, "Check now" and its settings.
+#[component]
+fn LibraryCheckPanel() -> impl IntoView {
+    let overview = RwSignal::new(None::<api::CheckOverview>);
+    let overview_load = ListLoad::new();
+    let findings = RwSignal::new(Vec::<api::OrphanFinding>::new());
+    let findings_load = ListLoad::new();
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let note = RwSignal::new(None::<String>);
+    let unmonitor = RwSignal::new(true);
+    let skip = RwSignal::new(String::new());
+    let settings_loaded = RwSignal::new(false);
+
+    let load_overview = move || {
+        spawn_local(async move {
+            if let Some(o) = overview_load.settle(api::library_check().await.map_err(|e| e.0)) {
+                let _ = overview.try_set(Some(o));
+            }
+        });
+    };
+    let load_findings = move || {
+        spawn_local(async move {
+            if let Some(f) =
+                findings_load.settle(api::library_check_orphans().await.map_err(|e| e.0))
+            {
+                let _ = findings.try_set(f);
+            }
+        });
+    };
+    let load_settings = move || {
+        spawn_local(async move {
+            if let Ok(keys) = api::list_config().await {
+                if let Some(v) = config_value(&keys, api::CHECK_UNMONITOR_KEY) {
+                    let _ = unmonitor.try_set(v.trim() != "false");
+                }
+                if let Some(v) = config_value(&keys, api::CHECK_SKIP_KEY) {
+                    let _ = skip.try_set(v);
+                }
+                let _ = settings_loaded.try_set(true);
+            }
+        });
+    };
+    Effect::new(move |_| {
+        load_overview();
+        load_findings();
+        load_settings();
+    });
+
+    let fail = move |e: api::ApiError| {
+        let _ = error.try_set(Some(e.0));
+        let _ = busy.try_set(false);
+    };
+    let check_now = move |()| {
+        busy.set(true);
+        error.set(None);
+        note.set(None);
+        spawn_local(async move {
+            match api::library_check_run().await {
+                Ok(reports) => {
+                    let _ = note.try_set(Some(check_now_summary(&reports)));
+                    let _ = busy.try_set(false);
+                    load_overview();
+                    load_findings();
+                }
+                Err(e) => fail(e),
+            }
+        });
+    };
+    let confirm = move |paths: Vec<String>, all: bool| {
+        busy.set(true);
+        error.set(None);
+        note.set(None);
+        spawn_local(async move {
+            match api::library_check_confirm(&paths, all).await {
+                Ok(results) => {
+                    let _ = note.try_set(Some(confirm_summary(&results)));
+                    let _ = busy.try_set(false);
+                    load_findings();
+                }
+                Err(e) => fail(e),
+            }
+        });
+    };
+    let save = move |()| {
+        busy.set(true);
+        error.set(None);
+        note.set(None);
+        let (u, k) = (unmonitor.get_untracked(), skip.get_untracked());
+        spawn_local(async move {
+            let result = async {
+                api::set_config(api::CHECK_UNMONITOR_KEY, if u { "true" } else { "false" }).await?;
+                api::set_config(api::CHECK_SKIP_KEY, k.trim()).await
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    let _ = note.try_set(Some("Settings saved.".into()));
+                    let _ = busy.try_set(false);
+                    load_findings();
+                }
+                Err(e) => fail(e),
+            }
+        });
+    };
+
+    view! {
+        <section class="provider-section library-check">
+            <div class="section-head">
+                <div>
+                    <h3>"Library check"</h3>
+                    <p class="muted">
+                        "Keeps the items in step with the files on disk. An item whose file is gone "
+                        "is set to Missing. A file with no item is listed here, and imported where it "
+                        "is when you confirm it. The check runs after each reading of the library."
+                    </p>
+                </div>
+                <div class="page-head-actions">
+                    <Button variant="primary" loading=busy on_click=Callback::new(check_now)>
+                        "Check now"
+                    </Button>
+                </div>
+            </div>
+            {move || error.get().map(|e| view! {
+                <Alert color=token::BAD class:check-error=true>{e}</Alert>
+            })}
+            {move || note.get().map(|n| view! { <p class="check-note">{n}</p> })}
+
+            <h3 class="storage-subhead">"Last runs"</h3>
+            {overview_load.status_n(SkeletonKind::Rows, Some(2), Callback::new(move |()| load_overview()))}
+            {move || overview.get().map(|o| view! {
+                <CheckRunTable runs=o.runs.clone()/>
+                <h3 class="storage-subhead">"Set to Missing"</h3>
+                <CheckChangeTable changes=o.changes.clone() total=o.total_changes/>
+            })}
+
+            <h3 class="storage-subhead">"Files waiting for a confirm"</h3>
+            <p class="muted">
+                "Each file is imported at the path where it is: nothing is copied, moved or renamed, "
+                "even where the library's naming would put it elsewhere."
+            </p>
+            {findings_load.status(SkeletonKind::Rows, Callback::new(move |()| load_findings()))}
+            {move || findings_load.is_loaded().then(|| {
+                let list = findings.get();
+                let matched = matched_count(&list);
+                view! {
+                    {(matched > 0).then(|| view! {
+                        <div class="checks">
+                            <Button variant="default" loading=busy
+                                on_click=Callback::new(move |()| confirm(Vec::new(), true))>
+                                {format!("Confirm all {matched} matched")}
+                            </Button>
+                        </div>
+                    })}
+                    <FindingTable findings=list
+                        on_confirm=Callback::new(move |path: String| confirm(vec![path], false))
+                        busy=busy/>
+                }
+            })}
+
+            <h3 class="storage-subhead">"Settings"</h3>
+            {move || settings_loaded.get().then(|| view! {
+                <div class="check-settings">
+                    <Switch checked=unmonitor
+                        label="Unmonitor an item whose file is gone, so it is not searched again"/>
+                    <div class="field">
+                        <TextInput label="Folders to skip, under the library root, separated by commas"
+                            value=skip placeholder="audiobook/_review"/>
+                    </div>
+                    <div class="checks">
+                        <Button variant="default" loading=busy on_click=Callback::new(save)>
+                            "Save the settings"
+                        </Button>
+                    </div>
+                </div>
+            })}
+        </section>
+    }
+}
+
+/// The newest run of each kind.
+#[component]
+pub fn CheckRunTable(runs: Vec<api::CheckRun>) -> impl IntoView {
+    if runs.is_empty() {
+        return view! { <p class="muted">"The check has not run yet."</p> }.into_any();
+    }
+    let rows = runs
+        .into_iter()
+        .map(|r| {
+            let refused = r.outcome != "done";
+            let result = check_result_label(&r);
+            view! {
+                <tr class="check-run-row" class:bad=refused>
+                    <td data-label="Kind">{kind_label(&r.kind)}</td>
+                    <td class="nowrap mono muted" data-label="Ran (UTC)">{time_label(Some(&r.finished_at))}</td>
+                    <td class="nowrap" data-label="Started by">{started_by_label(&r.started_by)}</td>
+                    <td class="check-result" data-label="Result">{result}</td>
+                </tr>
+            }
+        })
+        .collect_view();
+    view! {
+        <Table class:system-table=true class:check-runs=true>
+            <thead>
+                <tr>
+                    <th>"Kind"</th>
+                    <th>"Ran (UTC)"</th>
+                    <th>"Started by"</th>
+                    <th>"Result"</th>
+                </tr>
+            </thead>
+            <tbody>{rows}</tbody>
+        </Table>
+    }
+    .into_any()
+}
+
+/// The newest items the check set to Missing.
+#[component]
+pub fn CheckChangeTable(changes: Vec<api::CheckChange>, total: i64) -> impl IntoView {
+    if changes.is_empty() {
+        return view! { <p class="muted">"The check has set nothing to Missing."</p> }.into_any();
+    }
+    let shown = changes.len() as i64;
+    let rows = changes
+        .into_iter()
+        .map(|c| {
+            let unmonitored = if c.unmonitored { "yes" } else { "no" };
+            view! {
+                <tr class="check-change-row">
+                    <td data-label="Item">{c.label.clone()}</td>
+                    <td class="storage-path mono" data-label="Old file">{c.old_path.clone()}</td>
+                    <td class="nowrap" data-label="Was">{c.old_status.clone()}</td>
+                    <td class="nowrap" data-label="Unmonitored">{unmonitored}</td>
+                    <td class="nowrap mono muted" data-label="When (UTC)">{time_label(c.at.as_deref())}</td>
+                </tr>
+            }
+        })
+        .collect_view();
+    view! {
+        <Table class:system-table=true class:check-changes=true>
+            <thead>
+                <tr>
+                    <th>"Item"</th>
+                    <th>"Old file"</th>
+                    <th>"Was"</th>
+                    <th>"Unmonitored"</th>
+                    <th>"When (UTC)"</th>
+                </tr>
+            </thead>
+            <tbody>{rows}</tbody>
+        </Table>
+        {(total > shown).then(|| view! {
+            <p class="muted">{format!("The newest {} of {}.", count_label(shown), count_label(total))}</p>
+        })}
+    }
+    .into_any()
+}
+
+/// The files with no row, each with its match and a confirm button.
+#[component]
+pub fn FindingTable(
+    findings: Vec<api::OrphanFinding>,
+    on_confirm: Callback<String>,
+    busy: RwSignal<bool>,
+) -> impl IntoView {
+    if findings.is_empty() {
+        return view! { <p class="muted">"No file is waiting."</p> }.into_any();
+    }
+    let rows = findings
+        .into_iter()
+        .map(|f| {
+            let files = if f.files.len() > 1 {
+                format!(" ({} files)", f.files.len())
+            } else {
+                String::new()
+            };
+            let path = f.path.clone();
+            let matched = f.matched.clone();
+            view! {
+                <tr class="check-finding-row">
+                    <td data-label="Kind">{kind_label(&f.kind)}</td>
+                    <td class="storage-path mono" data-label="File">{format!("{}{files}", f.path)}</td>
+                    {match matched {
+                        Some(m) => {
+                            let naming = if m.naming_differs {
+                                format!("The naming would put it at {}", m.naming_path)
+                            } else {
+                                "Where the naming puts it".to_string()
+                            };
+                            view! {
+                                <td data-label="Matches">
+                                    <span class="check-match">{m.label.clone()}</span>
+                                    {m.detail.clone().map(|d| view! { <span class="muted">{format!(" ({d})")}</span> })}
+                                    <div class="muted check-naming" class:differs=m.naming_differs>{naming}</div>
+                                </td>
+                                <td data-label="">
+                                    <Button variant="default" loading=busy
+                                        on_click=Callback::new(move |()| on_confirm.run(path.clone()))>
+                                        "Confirm"
+                                    </Button>
+                                </td>
+                            }
+                            .into_any()
+                        }
+                        None => view! {
+                            <td data-label="Matches">
+                                <span class="check-no-match">"No match"</span>
+                                {f.why.clone().map(|w| view! { <div class="muted">{w}</div> })}
+                            </td>
+                            <td data-label=""></td>
+                        }
+                        .into_any(),
+                    }}
+                </tr>
+            }
+        })
+        .collect_view();
+    view! {
+        <Table class:system-table=true class:check-findings=true>
+            <thead>
+                <tr>
+                    <th>"Kind"</th>
+                    <th>"File"</th>
+                    <th>"Matches"</th>
+                    <th></th>
                 </tr>
             </thead>
             <tbody>{rows}</tbody>

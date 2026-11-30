@@ -3644,3 +3644,104 @@ fn the_download_settings_parse_the_buffer_shares_and_where_they_are_set() {
     assert_eq!(s.buffer_share_tv_gb, 50.0);
     assert_eq!(s.buffer_share_set_in["tv"], "env");
 }
+
+// ---------------------------------------------------------------------------
+// Library check (SKADI-T-0794)
+// ---------------------------------------------------------------------------
+
+/// The last runs parse, and a run stopped by the safety guard says why in
+/// plain words.
+#[wasm_bindgen_test]
+fn a_check_run_says_what_it_did_or_why_it_changed_nothing() {
+    use skadi_web::library_details::{check_result_label, started_by_label};
+    let o: skadi_web::api::CheckOverview = serde_json::from_value(json!({
+        "runs": [
+            {"kind": "movie", "startedBy": "sweep", "startedAt": "2026-11-30T01:00:00+00:00",
+             "finishedAt": "2026-11-30T01:01:00+00:00", "outcome": "done", "reason": null,
+             "checked": 1818, "gone": 2, "unreadable": 0, "cleared": 2},
+            {"kind": "series", "startedBy": "manual", "startedAt": "2026-11-30T01:00:00+00:00",
+             "finishedAt": "2026-11-30T01:02:00+00:00", "outcome": "refused",
+             "reason": "the library did not answer: /library/television is empty",
+             "checked": 0, "gone": 0, "unreadable": 0, "cleared": 0}
+        ],
+        "totalChanges": 1, "limit": 50, "offset": 0,
+        "changes": [{"kind": "series", "acquirableRef": "ep-1", "label": "Show S01E01",
+                     "oldPath": "/library/television/show/a.mkv", "oldStatus": "Imported",
+                     "reason": "file not found on disk", "unmonitored": true,
+                     "at": "2026-11-30T01:01:00+00:00"}]
+    }))
+    .unwrap();
+    assert_eq!(
+        check_result_label(&o.runs[0]),
+        "Set 2 items to Missing. Read 1,818 files, 2 not found."
+    );
+    assert_eq!(
+        check_result_label(&o.runs[1]),
+        "Changed nothing: the library did not answer: /library/television is empty"
+    );
+    assert_eq!(started_by_label(&o.runs[0].started_by), "After a reading");
+    assert_eq!(started_by_label(&o.runs[1].started_by), "Check now");
+    assert_eq!(o.changes[0].old_path, "/library/television/show/a.mkv");
+    assert!(o.changes[0].unmonitored);
+}
+
+#[wasm_bindgen_test]
+fn check_now_and_confirm_answers_read_in_one_line() {
+    use skadi_web::library_details::{check_now_summary, confirm_summary, matched_count};
+    let reports: Vec<skadi_web::api::CheckReport> = serde_json::from_value(json!([
+        {"kind": "movie", "outcome": "done", "reason": null, "checked": 3, "gone": 0,
+         "unreadable": 0, "changes": []},
+        {"kind": "series", "outcome": "refused", "reason": "3 of the 10 files read were not found",
+         "checked": 10, "gone": 3, "unreadable": 0, "changes": []}
+    ]))
+    .unwrap();
+    assert_eq!(
+        check_now_summary(&reports),
+        "Movies: nothing to change. TV: changed nothing: 3 of the 10 files read were not found."
+    );
+    assert!(check_now_summary(&[]).starts_with("No library is being read yet"));
+
+    let results: Vec<skadi_web::api::OrphanConfirmed> = serde_json::from_value(json!([
+        {"path": "/l/a.mkv", "imported": true, "label": "Film", "reason": null},
+        {"path": "/l/b.mkv", "imported": false, "label": null, "reason": "no match: unknown"}
+    ]))
+    .unwrap();
+    assert_eq!(
+        confirm_summary(&results),
+        "Imported 1 file where it is. Not imported: /l/b.mkv: no match: unknown"
+    );
+
+    let findings: Vec<skadi_web::api::OrphanFinding> = serde_json::from_value(json!([
+        {"kind": "series", "path": "/l/tv/a.mkv", "files": ["/l/tv/a.mkv"], "sizeBytes": 1,
+         "firstSeen": "2026-11-30T01:00:00+00:00",
+         "matched": {"acquirableRefs": ["ep"], "label": "Pluto S01E04",
+                     "namingPath": "/l/tv/b.mkv", "namingDiffers": true, "detail": "standard series"},
+         "why": null},
+        {"kind": "movie", "path": "/l/m/x.mkv", "files": ["/l/m/x.mkv"], "sizeBytes": 1,
+         "firstSeen": "2026-11-30T01:00:00+00:00", "matched": null, "why": "no film"}
+    ]))
+    .unwrap();
+    assert_eq!(matched_count(&findings), 1);
+    assert!(findings[0].matched.as_ref().unwrap().naming_differs);
+}
+
+#[wasm_bindgen_test]
+fn the_check_settings_read_their_value_or_default() {
+    use skadi_web::library_details::config_value;
+    let keys: Vec<skadi_web::api::ConfigKey> = serde_json::from_value(json!([
+        {"key": "library.check.unmonitor_gone", "kind": "bool", "default": "true",
+         "tier": "tier1", "value": "false", "is_set": true, "redacted": false},
+        {"key": "library.check.skip_folders", "kind": "string", "default": "audiobook/_review",
+         "tier": "tier1", "value": null, "is_set": false, "redacted": false}
+    ]))
+    .unwrap();
+    assert_eq!(
+        config_value(&keys, skadi_web::api::CHECK_UNMONITOR_KEY).as_deref(),
+        Some("false")
+    );
+    assert_eq!(
+        config_value(&keys, skadi_web::api::CHECK_SKIP_KEY).as_deref(),
+        Some("audiobook/_review")
+    );
+    assert_eq!(config_value(&keys, "nope"), None);
+}

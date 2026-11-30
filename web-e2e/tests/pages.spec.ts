@@ -50,6 +50,97 @@ test("Library details opens for the admin and is not offered to a member", async
   }
 });
 
+test("Library details: the library check shows its runs, the files waiting, and its settings", async ({ page, request }) => {
+  const root = await request.put(`${steps.API}/config/library.root`, { data: { value: LIBRARY } });
+  expect(root.ok(), `set library.root: ${root.status()}`).toBeTruthy();
+  const stray = uniq("stray-film");
+  const [strayPath] = await steps.givenFilesWithNoItem(request, [`movie/${stray}/${stray}.mkv`]);
+
+  await steps.whenOpens(page, "/library-details");
+  const section = page.locator("section.library-check");
+  await expect(section.getByRole("heading", { name: "Library check" })).toBeVisible();
+  // A file no item holds is listed, with why it matches nothing, and no confirm.
+  const row = section.locator(".check-finding-row", { hasText: strayPath });
+  await expect(row).toBeVisible();
+  await expect(row.locator(".check-no-match")).toHaveText("No match");
+  await expect(row.getByRole("button", { name: "Confirm" })).toHaveCount(0);
+
+  // Check now: the answer is shown, and the last runs list the run.
+  await section.getByRole("button", { name: "Check now" }).click();
+  await expect(section.locator(".check-note")).toContainText("Movies:");
+  await expect(section.locator(".check-run-row", { hasText: "Movies" })).toBeVisible();
+  await expect(section.locator(".check-run-row", { hasText: "Movies" })).toContainText("Check now");
+
+  // A matched file offers Confirm and Confirm all; the answer is read out.
+  // The harness's one film may be imported by an earlier spec, so the list
+  // and the confirm are answered in the browser here.
+  await page.route(`**${steps.API}/library/check/orphans`, (route) =>
+    route.fulfill({
+      json: {
+        findings: [{
+          kind: "series", path: "/library/television/pluto_(2023)/Season_01/pluto_-_004_-_episode-4.mkv",
+          files: ["/library/television/pluto_(2023)/Season_01/pluto_-_004_-_episode-4.mkv"],
+          sizeBytes: 1, firstSeen: "2026-11-30T01:00:00+00:00",
+          matched: { acquirableRefs: ["ep4"], label: "Pluto S01E04",
+            namingPath: "/library/television/pluto_(2023)/Season_01/pluto_-_S01E04_-_episode-4.mkv",
+            namingDiffers: true, detail: "standard series" },
+          why: null,
+        }],
+      },
+    }),
+  );
+  let confirmed: unknown = null;
+  await page.route(`**${steps.API}/library/check/orphans/confirm`, async (route) => {
+    confirmed = route.request().postDataJSON();
+    await route.fulfill({
+      json: { results: [{ path: "/library/television/pluto_(2023)/Season_01/pluto_-_004_-_episode-4.mkv",
+        imported: true, label: "Pluto S01E04", reason: null }] },
+    });
+  });
+  await steps.whenOpens(page, "/library-details");
+  const matched = section.locator(".check-finding-row", { hasText: "Pluto S01E04" });
+  await expect(matched).toBeVisible();
+  await expect(matched.locator(".check-naming")).toContainText("pluto_-_S01E04_-_episode-4.mkv");
+  await expect(section.getByRole("button", { name: "Confirm all 1 matched" })).toBeVisible();
+  await matched.getByRole("button", { name: "Confirm" }).click();
+  await expect(section.locator(".check-note")).toHaveText("Imported 1 file where it is.");
+  expect(confirmed).toEqual({
+    paths: ["/library/television/pluto_(2023)/Season_01/pluto_-_004_-_episode-4.mkv"],
+    all: false,
+  });
+  await page.unroute(`**${steps.API}/library/check/orphans`);
+  await page.unroute(`**${steps.API}/library/check/orphans/confirm`);
+
+  // The settings: saved through the config API.
+  await steps.whenOpens(page, "/library-details");
+  const skip = section.getByLabel("Folders to skip, under the library root, separated by commas");
+  await expect(skip).toHaveValue("audiobook/_review");
+  try {
+    await skip.fill("audiobook/_review, movie/_tmp");
+    await section.getByRole("switch").click();
+    await section.getByRole("button", { name: "Save the settings" }).click();
+    await expect(section.locator(".check-note")).toHaveText("Settings saved.");
+    const keys = (await (await request.get(`${steps.API}/config`)).json()) as { key: string; value: string }[];
+    const value = (k: string) => keys.find((c) => c.key === k)?.value;
+    expect(value("library.check.skip_folders")).toBe("audiobook/_review, movie/_tmp");
+    expect(value("library.check.unmonitor_gone")).toBe("false");
+  } finally {
+    await request.delete(`${steps.API}/config/library.check.skip_folders`);
+    await request.delete(`${steps.API}/config/library.check.unmonitor_gone`);
+  }
+
+  // Not a member's.
+  const restore = await steps.givenSignedInAs(request, page, "member");
+  try {
+    await steps.whenOpens(page, "/library-details");
+    await expect(page.getByText("This page is for the household admin.")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Library check" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Check now" })).toHaveCount(0);
+  } finally {
+    await restore();
+  }
+});
+
 test("the overview shows a failing check as a warning", async ({ page, request }) => {
   // The harness runs no download worker, so the worker check fails.
   await steps.givenHealthChecksRun(request);

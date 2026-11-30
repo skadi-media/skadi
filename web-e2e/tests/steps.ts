@@ -50,6 +50,15 @@ export async function givenDownloads(request: APIRequestContext, rows: SeedRow[]
   return (await r.json()) as string[];
 }
 
+/** Given these files sit in the library with no item (SKADI-T-0794). Paths
+ * are under `library.root`; the harness writes each file and records it as
+ * the storage pass would. Answers the absolute paths. */
+export async function givenFilesWithNoItem(request: APIRequestContext, paths: string[]) {
+  const r = await request.post(`${API}/e2e/orphans`, { data: paths.map((path) => ({ path })) });
+  expect(r.ok(), `seed orphans: ${r.status()}`).toBeTruthy();
+  return (await r.json()) as string[];
+}
+
 /** One acquisition history row for `POST /e2e/history` (SKADI-T-0745). */
 export type HistorySeed = {
   kind: "movie" | "episode" | "audiobook";

@@ -1370,6 +1370,13 @@ p.genres.muted {
 .sweep-row.running .sweep-state { font-weight: 600; }
 .probe-credential { margin-top: 1rem; max-width: 40rem; }
 .probe-panel .probe-error { margin-bottom: 0.75rem; }
+/* Library check (SKADI-T-0794). */
+.library-check .check-error { margin-bottom: 0.75rem; }
+.library-check .check-note { margin: 0 0 0.75rem; }
+.check-run-row.bad .check-result { color: var(--bad); }
+.check-naming.differs { color: var(--gold); }
+.check-no-match { color: var(--fg-2); }
+.check-settings { max-width: 40rem; }
 .system-table .status-dot { margin-right: 0.4rem; vertical-align: middle; }
 .check-level { font-size: 0.72rem; color: var(--fg-2); }
 .check-id, .task-what { font-size: 0.72rem; }

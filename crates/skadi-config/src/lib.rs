@@ -522,6 +522,25 @@ pub const REGISTRY: &[ConfigKeySpec] = &[
         default: "24",
         tier: Tier::Tier1,
     },
+    // The library check (SKADI-T-0792): an item whose file is gone from disk
+    // is set to Missing. This says whether it is unmonitored too, so it is not
+    // searched again.
+    ConfigKeySpec {
+        key: "library.check.unmonitor_gone",
+        kind: ValueKind::Bool,
+        default: "true",
+        tier: Tier::Tier1,
+    },
+    // The safety guard of the library check: when more than this share (in
+    // percent) of the files read in one run are not found, it changes nothing
+    // and reports why. A library that went away looks like one where every
+    // file was deleted.
+    ConfigKeySpec {
+        key: "library.check.max_gone_percent",
+        kind: ValueKind::U16,
+        default: "10",
+        tier: Tier::Tier1,
+    },
     // The piece probe of the storage host over SSH (SKADI-T-0775). Off by
     // default; the credential is in the vault, not here.
     ConfigKeySpec {
@@ -905,6 +924,14 @@ pub const HELP: &[(&str, &str)] = &[
     (
         "storage.sweep.interval_hours",
         "How many hours pass between two readings of the size, the hard links and the identity of each library file. The same pass finds the files that are gone and the files with no record. 0 turns it off.",
+    ),
+    (
+        "library.check.unmonitor_gone",
+        "When on, an item whose file is gone from disk is unmonitored when the library check sets it to Missing, so it is not searched again. A film is unmonitored only when none of its editions has a file left.",
+    ),
+    (
+        "library.check.max_gone_percent",
+        "The library check changes nothing when more than this share of the files it reads in one run are not found, in percent. It reports why instead. This guards against a library that is not mounted.",
     ),
     (
         "storage.probe.pieces.enabled",

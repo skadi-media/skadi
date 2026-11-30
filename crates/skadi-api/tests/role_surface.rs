@@ -53,6 +53,8 @@ const CASES: &[(&str, &str)] = &[
     ("GET", "/library/storage/summary"),
     ("GET", "/library/storage/files"),
     ("GET", "/library/storage/orphans"),
+    ("GET", "/library/check"),
+    ("POST", "/library/check/run"),
     ("GET", "/storage/probe"),
     ("POST", "/storage/probe/clear"),
     ("PUT", "/storage/probe/credential"),

@@ -21,9 +21,10 @@
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use diesel::{Connection, PgConnection, RunQueryDsl};
 use skadi_store::{
-    ConfigRepo, ConfigSource, DomainState, DomainStateRepo, DownloadJobRepo, LibraryFileRepo,
-    LibraryFileStat, MediaQueue, NewDownloadJob, ProbeState, SetAsideOutcome, SetAsidePolicy,
-    StorageProbeRepo, Store,
+    ConfigRepo, ConfigSource, DomainState, DomainStateRepo, DownloadJobRepo, LibraryCheckChange,
+    LibraryCheckOutcome, LibraryCheckRepo, LibraryCheckRun, LibraryFileRepo, LibraryFileStat,
+    MediaQueue, NewDownloadJob, ProbeState, SetAsideOutcome, SetAsidePolicy, StorageProbeRepo,
+    Store,
 };
 
 fn unique_sqlite_url() -> String {
@@ -770,6 +771,71 @@ async fn assert_storage_probe_contract(store: &Store, label: &str) {
     );
 }
 
+/// The record of the library check on every backend (SKADI-T-0792).
+async fn assert_library_check_contract(store: &Store, label: &str) {
+    let run = |id: &str, kind: &str, at: i64, outcome| LibraryCheckRun {
+        id: id.into(),
+        kind: kind.into(),
+        started_by: "manual".into(),
+        started_at: t(at),
+        finished_at: t(at + 1),
+        outcome,
+        reason: (outcome == LibraryCheckOutcome::Refused)
+            .then(|| "the library did not answer".into()),
+        checked: 100,
+        gone: 3,
+        unreadable: 1,
+        cleared: 2,
+    };
+    assert!(
+        store.last_library_check_runs().await.unwrap().is_empty(),
+        "{label}"
+    );
+    for r in [
+        run("r1", "series", 1, LibraryCheckOutcome::Done),
+        run("r2", "series", 4, LibraryCheckOutcome::Refused),
+        run("r3", "movie", 2, LibraryCheckOutcome::Done),
+    ] {
+        store.record_library_check_run(&r).await.unwrap();
+    }
+    let last = store.last_library_check_runs().await.unwrap();
+    assert_eq!(
+        last,
+        vec![
+            run("r3", "movie", 2, LibraryCheckOutcome::Done),
+            run("r2", "series", 4, LibraryCheckOutcome::Refused),
+        ],
+        "{label}: the newest run of each kind"
+    );
+
+    for (id, at) in [("c1", 1), ("c2", 3)] {
+        store
+            .record_library_check_change(&LibraryCheckChange {
+                id: id.into(),
+                run_id: "r1".into(),
+                at: t(at),
+                kind: "series".into(),
+                acquirable_ref: format!("ep-{id}"),
+                label: "Show S01E02".into(),
+                old_path: "/library/tv/Show/S01E02.mkv".into(),
+                old_status: "Imported".into(),
+                reason: "file not found on disk".into(),
+                unmonitored: id == "c2",
+            })
+            .await
+            .unwrap();
+    }
+    let (rows, total) = store.list_library_check_changes(10, 0).await.unwrap();
+    assert_eq!(total, 2, "{label}");
+    assert_eq!(
+        rows.iter()
+            .map(|c| (c.id.as_str(), c.unmonitored))
+            .collect::<Vec<_>>(),
+        vec![("c2", true), ("c1", false)],
+        "{label}: newest first"
+    );
+}
+
 /// The download queue per media type (SKADI-T-0787): each queue is claimed on
 /// its own, in priority then age order, with a full queue, an empty queue and
 /// mixed rows, and a row with no type in the film queue.
@@ -956,6 +1022,7 @@ async fn backends_behave_identically() {
         assert_config_contract(&store, label).await;
         assert_library_files_contract(&store, label).await;
         assert_storage_probe_contract(&store, label).await;
+        assert_library_check_contract(&store, label).await;
         assert_download_queue_contract(&store, label).await;
         assert_set_aside_contract(&store, label).await;
     }

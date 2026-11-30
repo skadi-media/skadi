@@ -380,4 +380,96 @@ mod tests {
             AppError::Validation(_)
         ));
     }
+
+    /// The library check for audiobooks (SKADI-T-0792): an edition is gone
+    /// only when none of its files is found. Then it is Missing, with file,
+    /// quality, score and media info cleared, and unmonitored.
+    #[tokio::test]
+    async fn the_library_check_clears_a_book_only_when_all_its_files_are_gone() {
+        use skadi_library_scan::storage::StorageSweepWorker;
+        use skadi_store::{ConfigRepo as _, ConfigSource};
+
+        // SQLite, or Postgres when `SKADI_TEST_DATABASE_URL` is set.
+        let db =
+            skadi_testsupport::TestDb::new(crate::SQLITE_MIGRATIONS, crate::POSTGRES_MIGRATIONS)
+                .await;
+        let store = db.store.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("audiobook");
+        let s = Arc::new(store.clone());
+        let sink = AudiobookStatusSink::new(s.clone(), s.clone());
+        let mut books = Vec::new();
+        for title in ["Gone", "Half"] {
+            let book = Book::new(
+                ExternalIds::default(),
+                title,
+                ProfileId::new(),
+                RootFolder::new("/audiobooks"),
+            );
+            store.upsert_book(&book).await.unwrap();
+            let file = BookFile::missing(book.id);
+            store.upsert_book_file(&file).await.unwrap();
+            let folder = root.join(title);
+            std::fs::create_dir_all(&folder).unwrap();
+            for part in ["Part 1.mp3", "Part 2.mp3"] {
+                std::fs::write(folder.join(part), b"x").unwrap();
+            }
+            sink.set_status(
+                &file.acquirable_ref(),
+                AcquisitionStatus::Imported {
+                    file: FileRef {
+                        path: folder.join("Part 1.mp3"),
+                    },
+                    quality: QualityId::new(),
+                    score: 3,
+                    at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+            sink.set_media_info(&file.acquirable_ref(), skadi_core::MediaInfo::default())
+                .await
+                .unwrap();
+            books.push((book.id, file.id));
+        }
+        // "Gone": the whole folder. "Half": the recorded part only.
+        std::fs::remove_dir_all(root.join("Gone")).unwrap();
+        std::fs::remove_file(root.join("Half/Part 1.mp3")).unwrap();
+        // Two of three files read are gone: allow it, this test is not about
+        // the guard.
+        store
+            .set_config(
+                "library.check.max_gone_percent",
+                "100",
+                ConfigSource::Runtime,
+            )
+            .await
+            .unwrap();
+
+        let worker = StorageSweepWorker::new(
+            Arc::new(crate::storage::BookStorageSource::new(store.clone())),
+            store.clone(),
+        )
+        .with_root(&root)
+        .with_pauses(std::time::Duration::ZERO, std::time::Duration::ZERO);
+        let report = worker.check_now("manual").await;
+        assert_eq!(report.refused, None, "{report:?}");
+        assert_eq!(report.changes.len(), 1, "{report:?}");
+        assert!(report.changes[0].label.starts_with("Gone"));
+
+        let gone = store.list_book_files(books[0].0).await.unwrap();
+        let gone = gone.iter().find(|f| f.id == books[0].1).unwrap();
+        assert!(matches!(gone.status, AcquisitionStatus::Missing));
+        assert_eq!(gone.file, None);
+        assert_eq!(gone.quality, None);
+        assert_eq!(gone.format_score, 0);
+        assert_eq!(gone.media_info, None);
+        assert!(!gone.monitored);
+
+        let half = store.list_book_files(books[1].0).await.unwrap();
+        let half = half.iter().find(|f| f.id == books[1].1).unwrap();
+        assert!(matches!(half.status, AcquisitionStatus::Imported { .. }));
+        assert!(half.file.is_some());
+        assert!(half.monitored);
+    }
 }

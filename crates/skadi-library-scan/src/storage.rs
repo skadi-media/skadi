@@ -86,6 +86,34 @@ pub trait StorageSource: Send + Sync {
     /// Every file the domain's records hold, whether it is on disk or not. A
     /// book of many files gives one item per file.
     async fn files(&self) -> Result<Vec<StorageItem>>;
+
+    /// The library check found the item's file gone (SKADI-T-0792): set the
+    /// item to Missing and clear its file path, quality, score and media info,
+    /// and unmonitor it when `unmonitor` is set.
+    ///
+    /// Only while the row still names one of `paths`, the files the check
+    /// found gone: an import that placed a new file since is not undone.
+    /// `None` = nothing changed. A new store call, not a status write: a status
+    /// write keeps the file path on purpose, for the heal of the wanted sweep.
+    async fn clear_gone(
+        &self,
+        acquirable_ref: &str,
+        paths: &[PathBuf],
+        unmonitor: bool,
+    ) -> Result<Option<ClearedItem>>;
+}
+
+/// What [`StorageSource::clear_gone`] changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClearedItem {
+    /// The item's name, e.g. `Show S01E04`.
+    pub label: String,
+    /// The path the row named.
+    pub old_path: String,
+    /// The status the row had, e.g. `Imported`.
+    pub old_status: String,
+    /// The item was monitored and is not now.
+    pub unmonitored: bool,
 }
 
 /// The word `library_files.kind` holds for a media kind: the one the history
@@ -147,7 +175,7 @@ pub fn stat_file(path: &Path) -> std::io::Result<FileFacts> {
 
 /// How one file's `stat` ended.
 #[derive(Debug)]
-enum StatOutcome {
+pub(crate) enum StatOutcome {
     Facts(FileFacts),
     /// The file is not there.
     Missing,
@@ -156,7 +184,7 @@ enum StatOutcome {
     Unreadable(String),
 }
 
-async fn stat_bounded(path: PathBuf, limit: Duration) -> StatOutcome {
+pub(crate) async fn stat_bounded(path: PathBuf, limit: Duration) -> StatOutcome {
     let job = tokio::task::spawn_blocking(move || stat_file(&path));
     match tokio::time::timeout(limit, job).await {
         Ok(Ok(Ok(facts))) => StatOutcome::Facts(facts),
@@ -324,6 +352,8 @@ pub struct SweepReport {
     pub orphans: usize,
     /// Orphan rows removed because the file is gone from disk.
     pub pruned: usize,
+    /// What the library check did at the end of the pass (SKADI-T-0792).
+    pub check: Option<crate::check::CheckReport>,
 }
 
 /// Where one domain's sweep is: for the "Library details" page.
@@ -366,16 +396,17 @@ pub fn sweep_statuses() -> Vec<SweepStatus> {
 }
 
 /// Reads the storage facts of every file a domain holds, on a schedule.
+#[derive(Clone)]
 pub struct StorageSweepWorker {
-    source: Arc<dyn StorageSource>,
-    store: Store,
-    name: String,
+    pub(crate) source: Arc<dyn StorageSource>,
+    pub(crate) store: Store,
+    pub(crate) name: String,
     /// The domain's folder, when a test sets one; else it comes from
     /// `library.root`.
     root: Option<PathBuf>,
     start_delay: Duration,
-    pause: Duration,
-    stat_timeout: Duration,
+    pub(crate) pause: Duration,
+    pub(crate) stat_timeout: Duration,
 }
 
 impl StorageSweepWorker {
@@ -407,7 +438,7 @@ impl StorageSweepWorker {
         self
     }
 
-    async fn config(&self, key: &str) -> Option<String> {
+    pub(crate) async fn config(&self, key: &str) -> Option<String> {
         let stored = self.store.get_config(key).await.ok().flatten();
         stored
             .map(|e| e.value)
@@ -417,7 +448,7 @@ impl StorageSweepWorker {
 
     /// The domain's folder and, when the operator asked for one, the marker
     /// that proves the mount is up.
-    async fn folder(&self) -> (PathBuf, Option<PathBuf>) {
+    pub(crate) async fn folder(&self) -> (PathBuf, Option<PathBuf>) {
         if let Some(root) = &self.root {
             return (root.clone(), None);
         }
@@ -434,7 +465,11 @@ impl StorageSweepWorker {
         (library.join(self.source.kind().library_subfolder()), marker)
     }
 
-    async fn ready(&self, folder: &Path, marker: Option<&Path>) -> std::result::Result<(), String> {
+    pub(crate) async fn ready(
+        &self,
+        folder: &Path,
+        marker: Option<&Path>,
+    ) -> std::result::Result<(), String> {
         let (folder, marker) = (folder.to_path_buf(), marker.map(Path::to_path_buf));
         let job = tokio::task::spawn_blocking(move || folder_ready(&folder, marker.as_deref()));
         match tokio::time::timeout(self.stat_timeout, job).await {
@@ -454,8 +489,10 @@ impl StorageSweepWorker {
         (hours > 0).then(|| Duration::from_secs(hours * 3600))
     }
 
-    /// Make the sweep known to [`sweep_statuses`] before its first pass.
+    /// Make the sweep known to [`sweep_statuses`] before its first pass, and
+    /// its domain to the library check's "check now".
     fn announce(&self) {
+        crate::check::register(self);
         sweeps()
             .entry(self.name.clone())
             .or_insert_with(|| SweepStatus {
@@ -473,7 +510,23 @@ impl StorageSweepWorker {
             status.running = true;
             status.started_at = Some(Utc::now());
         }
-        let report = self.pass(cancel).await;
+        let started = Utc::now();
+        let (mut report, seen) = self.pass(cancel).await;
+        // The library check, at the end of each pass (SKADI-T-0792). A pass
+        // that did not finish proves nothing about the files: the check is
+        // refused, and says why.
+        let check = match &report.skipped {
+            None => self.check_seen(seen, "sweep", started).await,
+            Some(why) => {
+                self.check_refused(
+                    "sweep",
+                    started,
+                    format!("the storage pass did not finish: {why}"),
+                )
+                .await
+            }
+        };
+        report.check = Some(check);
         if let Some(status) = sweeps().get_mut(&self.name) {
             status.running = false;
             status.finished_at = Some(Utc::now());
@@ -482,12 +535,23 @@ impl StorageSweepWorker {
         report
     }
 
-    async fn pass(&self, cancel: &CancellationToken) -> SweepReport {
+    /// One pass, and what each `stat` of it said, for the library check.
+    async fn pass(&self, cancel: &CancellationToken) -> (SweepReport, Vec<crate::check::Seen>) {
+        let mut seen = Vec::new();
+        let report = self.pass_into(cancel, &mut seen).await;
+        (report, seen)
+    }
+
+    async fn pass_into(
+        &self,
+        cancel: &CancellationToken,
+        seen: &mut Vec<crate::check::Seen>,
+    ) -> SweepReport {
         let mut report = SweepReport::default();
         let kind = kind_name(self.source.kind());
         let (folder, marker) = self.folder().await;
         if let Err(why) = self.ready(&folder, marker.as_deref()).await {
-            report.skipped = Some(why);
+            report.skipped = Some(format!("the library did not answer: {why}"));
             return report;
         }
         let started = Utc::now();
@@ -509,7 +573,9 @@ impl StorageSweepWorker {
             if n > 0 && n % PAUSE_EVERY == 0 {
                 tokio::time::sleep(self.pause).await;
             }
-            match stat_bounded(item.path.clone(), self.stat_timeout).await {
+            let outcome = stat_bounded(item.path.clone(), self.stat_timeout).await;
+            seen.push(crate::check::Seen::of(item, &outcome));
+            match outcome {
                 StatOutcome::Facts(facts) => {
                     let stat = to_stat(kind, &item.acquirable_ref, &item.path, facts);
                     match self.store.record_library_file_stat(&stat, Utc::now()).await {
@@ -691,6 +757,28 @@ mod tests {
         }
         async fn files(&self) -> Result<Vec<StorageItem>> {
             Ok(self.items.lock().unwrap().clone())
+        }
+        async fn clear_gone(
+            &self,
+            acquirable_ref: &str,
+            paths: &[PathBuf],
+            unmonitor: bool,
+        ) -> Result<Option<ClearedItem>> {
+            let mut items = self.items.lock().unwrap();
+            let Some(first) = items
+                .iter()
+                .find(|i| i.acquirable_ref == acquirable_ref && paths.contains(&i.path))
+                .cloned()
+            else {
+                return Ok(None);
+            };
+            items.retain(|i| i.acquirable_ref != acquirable_ref);
+            Ok(Some(ClearedItem {
+                label: format!("item {acquirable_ref}"),
+                old_path: first.path.to_string_lossy().into_owned(),
+                old_status: "Imported".into(),
+                unmonitored: unmonitor,
+            }))
         }
     }
 

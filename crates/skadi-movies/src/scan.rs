@@ -6,11 +6,11 @@
 use async_trait::async_trait;
 use diesel::prelude::*;
 use skadi_core::{MediaInfo, Result};
-use skadi_library_scan::storage::{StorageItem, StorageSource};
+use skadi_library_scan::storage::{ClearedItem, StorageItem, StorageSource};
 use skadi_library_scan::{ScanItem, ScanProgress, ScanSource};
 use skadi_store::Store;
 
-use crate::schema::movie_editions;
+use crate::schema::{edition_kinds, movie_editions, movies};
 
 /// Reads and writes `movie_editions.media_info`.
 pub struct MovieScanSource {
@@ -139,4 +139,107 @@ impl StorageSource for MovieStorageSource {
             })
             .await
     }
+    async fn clear_gone(
+        &self,
+        acquirable_ref: &str,
+        paths: &[std::path::PathBuf],
+        unmonitor: bool,
+    ) -> Result<Option<ClearedItem>> {
+        let id = acquirable_ref.to_string();
+        let paths: Vec<String> = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        self.store
+            .with_conn(move |conn| {
+                conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                    clear_gone_edition(conn, &id, &paths, unmonitor)
+                })
+                .map_err(crate::repo::db_err)
+            })
+            .await
+    }
+}
+
+/// Status, file, film id, film monitored, title, year and edition name.
+type EditionFacts = (
+    String,
+    Option<String>,
+    String,
+    bool,
+    String,
+    Option<i32>,
+    String,
+);
+
+/// The library check's clear of one film edition (SKADI-T-0792): Missing, and
+/// no file, quality, score or media info. Only while the row names one of
+/// `paths`. A film is monitored as a whole: with `unmonitor`, the film is
+/// unmonitored only when no edition of it has a file left.
+fn clear_gone_edition(
+    conn: &mut skadi_store::DualConnection,
+    id: &str,
+    paths: &[String],
+    unmonitor: bool,
+) -> diesel::QueryResult<Option<ClearedItem>> {
+    use diesel_dualdb::types::{Json, Timestamp};
+    let row: Option<EditionFacts> = movie_editions::table
+        .inner_join(movies::table)
+        .inner_join(edition_kinds::table)
+        .filter(movie_editions::id.eq(id))
+        .select((
+            movie_editions::status_kind,
+            movie_editions::file_path,
+            movies::id,
+            movies::monitored,
+            movies::title,
+            movies::year,
+            edition_kinds::name,
+        ))
+        .first(conn)
+        .optional()?;
+    let Some((old_status, Some(old_path), movie_id, monitored, title, year, edition)) = row else {
+        return Ok(None);
+    };
+    if !paths.contains(&old_path) {
+        return Ok(None);
+    }
+    let changed = diesel::update(
+        movie_editions::table
+            .filter(movie_editions::id.eq(id))
+            .filter(movie_editions::file_path.eq(&old_path)),
+    )
+    .set((
+        movie_editions::status_json.eq(Json(skadi_core::AcquisitionStatus::Missing)),
+        movie_editions::status_kind.eq("Missing"),
+        movie_editions::file_path.eq(None::<String>),
+        movie_editions::quality_id.eq(None::<String>),
+        movie_editions::format_score.eq(0),
+        movie_editions::media_info.eq(None::<String>),
+        movie_editions::updated_at.eq(Timestamp(chrono::Utc::now())),
+    ))
+    .execute(conn)?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    // The film stays monitored while another of its editions still has a
+    // file; it is unmonitored only when none is left.
+    let others_with_file: i64 = movie_editions::table
+        .filter(movie_editions::movie_id.eq(&movie_id))
+        .filter(movie_editions::file_path.is_not_null())
+        .count()
+        .get_result(conn)?;
+    let unmonitored = unmonitor && monitored && others_with_file == 0;
+    if unmonitored {
+        diesel::update(movies::table.filter(movies::id.eq(&movie_id)))
+            .set(movies::monitored.eq(false))
+            .execute(conn)?;
+    }
+    let year = year.map(|y| format!(" ({y})")).unwrap_or_default();
+    Ok(Some(ClearedItem {
+        label: format!("{title}{year}, {edition}"),
+        old_path,
+        old_status,
+        unmonitored,
+    }))
 }

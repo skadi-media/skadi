@@ -129,6 +129,18 @@ pub const ROUTES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "GET",
+        "/library/check",
+        "system",
+        "The library check: the newest run of each kind and one page of the items it set to Missing; `limit`, `offset`. Admin only",
+    ),
+    (
+        "POST",
+        "/library/check/run",
+        "system",
+        "Run the library check now: items whose file is gone become Missing. Answers what each kind's run changed, or why it changed nothing. Admin only",
+    ),
+    (
+        "GET",
         "/storage/probe",
         "system",
         "The piece probe of the storage host: state, reason, what is not set, the kind of credential. No secret. Admin only",
@@ -1251,6 +1263,8 @@ const RESPONSE_SCHEMAS: &[(&str, &str, &str)] = &[
     ("GET", "/library/storage/files", "StorageFilesPage"),
     ("GET", "/library/storage/orphans", "StorageOrphansPage"),
     ("GET", "/storage/probe", "ProbeDto"),
+    ("GET", "/library/check", "LibraryCheckOverview"),
+    ("POST", "/library/check/run", "LibraryCheckRunAnswer"),
     // The list adds sort keys to each book (SKADI-T-0737).
     ("GET", "/books", "ListedBook"),
     ("GET", "/books/{id}", "Book"),
@@ -1270,6 +1284,8 @@ fn builtin_schemas() -> Schemas {
     out.extend(schema_for::<crate::library_storage::StorageFilesPage>());
     out.extend(schema_for::<crate::library_storage::StorageOrphansPage>());
     out.extend(schema_for::<crate::library_storage::ProbeDto>());
+    out.extend(schema_for::<crate::library_check::LibraryCheckOverview>());
+    out.extend(schema_for::<crate::library_check::LibraryCheckRunAnswer>());
     out
 }
 

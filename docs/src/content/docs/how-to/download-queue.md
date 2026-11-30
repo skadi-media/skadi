@@ -47,3 +47,12 @@ has does not count.
 Skadi's stall clock and its lifetime cap count only the time a download holds
 a slot. Time waiting in the queue, set aside, or held for buffer room does not
 count. A download held as `buffer_too_small` is never given up on.
+
+## One download per item
+
+A search for an item that still has a download in flight (queued, in a slot,
+paused, set aside or held for buffer room) grabs nothing new: the run
+re-attaches to that download and watches it to its end. So a run that ends
+while its download waits, at the monitor's 20-hour limit or at a restart,
+does not lead to a second download of the item. A finished, failed or
+given-up download does not count: the item is searched as before.

@@ -84,6 +84,38 @@ impl DownloadJobStatus {
         }
     }
 
+    /// Whether a row in this status is still in flight for its item
+    /// (SKADI-T-0795): waiting in the queue, in a slot, or held (paused, set
+    /// aside, too big for the buffer). A finished, failed, given-up or removed
+    /// row is not.
+    #[must_use]
+    pub fn is_live(self) -> bool {
+        matches!(
+            self,
+            DownloadJobStatus::Queued
+                | DownloadJobStatus::Downloading
+                | DownloadJobStatus::Stalled
+                | DownloadJobStatus::Paused
+                | DownloadJobStatus::BufferTooSmall
+                | DownloadJobStatus::SetAside
+        )
+    }
+
+    /// Every status, for tests that walk them.
+    pub const ALL: [DownloadJobStatus; 11] = [
+        DownloadJobStatus::Queued,
+        DownloadJobStatus::Downloading,
+        DownloadJobStatus::Paused,
+        DownloadJobStatus::Stalled,
+        DownloadJobStatus::BufferTooSmall,
+        DownloadJobStatus::SetAside,
+        DownloadJobStatus::Completed,
+        DownloadJobStatus::Seeded,
+        DownloadJobStatus::Error,
+        DownloadJobStatus::RemoveRequested,
+        DownloadJobStatus::Removed,
+    ];
+
     /// Parse a stored `status` value.
     pub fn parse(s: &str) -> Result<Self> {
         Ok(match s {
@@ -489,6 +521,11 @@ pub trait DownloadJobRepo: Send + Sync {
     /// Mark a seeding (`completed`) job `seeded` — a seed-ratio/seed-time limit was
     /// reached, so the worker stopped seeding it (SKADI-T-0210). Terminal.
     async fn mark_seeded(&self, id: &str) -> Result<()>;
+    /// The live download row an item was grabbed for (SKADI-T-0795): the
+    /// newest row with this `target_kind` and `target_ref` that is still in
+    /// flight ([`DownloadJobStatus::is_live`]). A new search re-attaches to it
+    /// instead of grabbing again. `None` when the item has none.
+    async fn live_download_for(&self, kind: &str, target_ref: &str) -> Result<Option<DownloadJob>>;
     /// Record what a transfer was grabbed for (SKADI-T-0689): the domain `kind`
     /// string and the acquirable ref. A missing row is not an error (no-op).
     async fn set_download_target(&self, id: &str, kind: &str, target_ref: &str) -> Result<()>;
@@ -1123,6 +1160,29 @@ impl DownloadJobRepo for Store {
             .execute(conn)
             .map_err(db_err)?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn live_download_for(&self, kind: &str, target_ref: &str) -> Result<Option<DownloadJob>> {
+        let kind = kind.to_string();
+        let target_ref = target_ref.to_string();
+        let live: Vec<&'static str> = DownloadJobStatus::ALL
+            .into_iter()
+            .filter(|s| s.is_live())
+            .map(DownloadJobStatus::as_str)
+            .collect();
+        self.with_conn(move |conn| {
+            let row: Option<Row> = downloads::table
+                .filter(downloads::target_kind.eq(&kind))
+                .filter(downloads::target_ref.eq(&target_ref))
+                .filter(downloads::status.eq_any(live))
+                .order((downloads::created_at.desc(), downloads::id.asc()))
+                .select(Row::as_select())
+                .first(conn)
+                .optional()
+                .map_err(db_err)?;
+            row.map(DownloadJob::try_from).transpose()
         })
         .await
     }
@@ -2797,5 +2857,107 @@ mod tests {
             .unwrap();
         let again = enqueue_cat(&store, "dup", Some("2000")).await;
         assert_eq!(again.id, job.id);
+    }
+
+    // --- re-attach (SKADI-T-0795) --------------------------------------------------
+
+    /// Only a row still in flight for its item counts as live; each status is
+    /// checked, and a row with another target or none is never found.
+    #[tokio::test]
+    async fn the_live_download_of_an_item_is_found_by_its_target_in_every_live_status() {
+        use DownloadJobStatus as S;
+        let live = [
+            S::Queued,
+            S::Downloading,
+            S::Stalled,
+            S::Paused,
+            S::BufferTooSmall,
+            S::SetAside,
+        ];
+        for status in S::ALL {
+            assert_eq!(status.is_live(), live.contains(&status), "{status:?}");
+        }
+        let store = temp_store().await;
+        assert!(
+            store
+                .live_download_for("tv", "ep-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let job = enqueue_cat(&store, "Show.S01E01", Some("5000")).await;
+        // Before the hunter writes the target, nothing is found.
+        assert!(
+            store
+                .live_download_for("tv", "ep-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store
+            .set_download_target(&job.id, "tv", "ep-1")
+            .await
+            .unwrap();
+        let found = |store: &Store| {
+            let store = store.clone();
+            async move {
+                store
+                    .live_download_for("tv", "ep-1")
+                    .await
+                    .unwrap()
+                    .map(|j| j.id)
+            }
+        };
+        assert_eq!(found(&store).await, Some(job.id.clone()), "queued");
+        assert!(
+            store
+                .live_download_for("movie", "ep-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .live_download_for("tv", "ep-2")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store.claim_next("w").await.unwrap().unwrap();
+        assert_eq!(found(&store).await, Some(job.id.clone()), "downloading");
+        store
+            .set_aside(&job.id, "No peers.", false, &SetAsidePolicy::default())
+            .await
+            .unwrap();
+        assert_eq!(found(&store).await, Some(job.id.clone()), "set aside");
+        // Given up: not live.
+        let policy = SetAsidePolicy {
+            max_tries: 1,
+            ..SetAsidePolicy::default()
+        };
+        store.resume(&job.id).await.unwrap();
+        store.claim_next("w").await.unwrap().unwrap();
+        store
+            .set_aside(&job.id, "No peers.", false, &policy)
+            .await
+            .unwrap();
+        assert_eq!(found(&store).await, None, "gave up");
+
+        // Completed and removed rows are not live either.
+        let done = enqueue_cat(&store, "Show.S01E01.v2", Some("5000")).await;
+        store
+            .set_download_target(&done.id, "tv", "ep-1")
+            .await
+            .unwrap();
+        store.claim_next("w").await.unwrap().unwrap();
+        store.mark_complete(&done.id, &[]).await.unwrap();
+        assert_eq!(found(&store).await, None, "completed");
+        let gone = enqueue_cat(&store, "Show.S01E01.v3", Some("5000")).await;
+        store
+            .set_download_target(&gone.id, "tv", "ep-1")
+            .await
+            .unwrap();
+        store.request_remove(&gone.id, false).await.unwrap();
+        assert_eq!(found(&store).await, None, "removal requested");
     }
 }

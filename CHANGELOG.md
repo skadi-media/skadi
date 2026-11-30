@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- A search for an item that still has a download in flight (queued, in a slot, paused, set aside or held for buffer room) grabs nothing new: the run re-attaches to that download and watches it to its end. A run that ended while its download waited (the monitor's 20-hour budget, a restart) no longer leads to a second download of the same item (SKADI-T-0795).
 - A download stopped for good after its last set-aside goes the way of a download the stall clock gives up on: the transfer and its data are dropped, the release is blocklisted and the item is searched again. Time in the queue or set aside does not count toward giving up; only the time in a slot does (SKADI-T-0790).
 - A download with no progress is set aside: no metadata or no peers for 30 minutes since the claim, or no byte fetched for 2 hours once some data was. Its slot goes to the next download of its type at once; it comes back at the end of its type's queue after 1 hour, then 2, 4 and 8. A try that fetched data starts the count again; the 5th set-aside in a row stops it for good with the reason. The fetched data stays. New status `set_aside`; the timings are settings (`worker.set_aside_*`). A docs page covers the queue (SKADI-T-0789).
 

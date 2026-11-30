@@ -540,6 +540,12 @@ services:
       SKADI_CARDIGANN_SYNC_ENABLED: ${SKADI_CARDIGANN_SYNC_ENABLED:-}
       SKADI_CARDIGANN_SYNC_INTERVAL_SECS: ${SKADI_CARDIGANN_SYNC_INTERVAL_SECS:-}
       SKADI_CARDIGANN_DEFINITIONS_REVISION: ${SKADI_CARDIGANN_DEFINITIONS_REVISION:-}
+      # The download buffer, for the audiobook join (SKADI-T-0797): the daemon
+      # joins a book's parts in /buffer and copies the checked M4B to the
+      # library. The same settings as the worker; off unless
+      # SKADI_BUFFER_SOURCE is set.
+      SKADI_WORKER_BUFFER_DIR: ${SKADI_BUFFER_SOURCE:+/buffer}
+      SKADI_WORKER_BUFFER_MIN_FREE_GB: ${SKADI_WORKER_BUFFER_MIN_FREE_GB:-}
     # Both binaries stop on SIGTERM since SKADI-T-0476, so a stop is a real
     # shutdown rather than a wait-then-SIGKILL. 30 s is ample for the daemon's
     # in-flight requests and background tasks to unwind.
@@ -580,6 +586,10 @@ services:
       # the layout under skadi's root is owned, not configured; your other folders
       # on the share are untouched.
       - storage:/mnt/storage
+      # The download buffer, shared with the worker (SKADI-T-0797); unset, an
+      # empty named volume sits here unused. The daemon writes only under
+      # /buffer/.skadi-join.
+      - ${SKADI_BUFFER_SOURCE:-download-buffer}:/buffer
     restart: unless-stopped
 
   # The built-in torrent client (SKADI-I-0013): a librqbit engine driven through
@@ -766,7 +776,8 @@ services:
       - storage:/mnt/storage
       # gluetun's forwarded-port status file (SKADI-T-0587), read at startup.
       - gluetun-run:/tmp/gluetun:ro
-      # The download buffer, the worker only (SKADI-T-0785). SKADI_BUFFER_SOURCE
+      # The download buffer (SKADI-T-0785), also mounted into the daemon for
+      # the audiobook join (SKADI-T-0797). SKADI_BUFFER_SOURCE
       # is a host folder (a local drive, or an NFS share mounted on the host);
       # unset, an empty named volume sits here unused and the buffer is off.
       - ${SKADI_BUFFER_SOURCE:-download-buffer}:/buffer

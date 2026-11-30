@@ -990,3 +990,272 @@ fn the_holding_folder_falls_back_to_the_recycle_bin() {
         Some(PathBuf::from("/hold"))
     );
 }
+
+// ---- Joins in the download buffer (SKADI-T-0797) ----
+
+fn buffer_at(root: &Path, floor_bytes: u64) -> JoinBuffer {
+    std::fs::create_dir_all(root).unwrap();
+    JoinBuffer {
+        root: root.to_path_buf(),
+        floor_bytes,
+    }
+}
+
+/// Every file under `dir`, recursively.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(files_under(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// A real joined M4B of two 3 s parts (6 s, two chapters), made by a join
+/// beside a throwaway book; `None` with no working ffmpeg.
+async fn joined_m4b(test: &str, tmp: &Path) -> Option<PathBuf> {
+    let bin = working_ffmpeg(test).await?;
+    let (_d, store) = fresh_store().await;
+    let root = tmp.join("prebuilt-lib");
+    let (_, file, _) = imported_book(&store, &root, &[("1.mp3", 3), ("2.mp3", 3)], false).await;
+    set_holding(&store, &tmp.join("prebuilt-holding")).await;
+    let report = ConvertJob::with_ffmpeg(store.clone(), bin)
+        .join_library(false, &CancellationToken::new())
+        .await;
+    assert_eq!(report.joined, 1, "{report:?}");
+    let path = store
+        .get_book_file(file.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .file
+        .unwrap()
+        .path;
+    let keep = tmp.join("prebuilt.m4b");
+    std::fs::copy(&path, &keep).unwrap();
+    Some(keep)
+}
+
+/// A stand-in ffmpeg that logs where it was told to write, then writes the
+/// prebuilt M4B there.
+fn logging_ffmpeg(dir: &Path, prebuilt: &Path, log: &Path) -> PathBuf {
+    fake_ffmpeg(
+        dir,
+        &format!(
+            "for a; do out=\"$a\"; done\necho \"$out\" >> '{}'\ncp '{}' \"$out\"",
+            log.display(),
+            prebuilt.display()
+        ),
+    )
+}
+
+/// With a buffer set, ffmpeg writes the M4B in the buffer's join folder, the
+/// length check runs there, and the checked M4B is copied to the book's
+/// folder; then the edition points at it and the parts are held. The buffer
+/// copy is gone after.
+#[tokio::test]
+async fn with_a_buffer_the_join_works_there_and_copies_the_checked_m4b() {
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(prebuilt) = joined_m4b("with_a_buffer_the_join_works_there", tmp.path()).await else {
+        return;
+    };
+    let (_d, store) = fresh_store().await;
+    let root = tmp.path().join("audiobooks");
+    let holding = tmp.path().join("holding");
+    let (_, file, dir) =
+        imported_book(&store, &root, &[("a 1.mp3", 3), ("a 2.mp3", 3)], false).await;
+    set_holding(&store, &holding).await;
+    let buffer = buffer_at(&tmp.path().join("buffer"), 0);
+    let log = tmp.path().join("out.txt");
+    let bin = logging_ffmpeg(tmp.path(), &prebuilt, &log);
+
+    queue_join(file.id);
+    let report = ConvertJob::with_ffmpeg(store.clone(), bin)
+        .with_buffer(Some(buffer.clone()))
+        .join_queued(&CancellationToken::new())
+        .await;
+    assert_eq!(report.joined, 1, "{report:?}");
+
+    let outs = std::fs::read_to_string(&log).unwrap();
+    let first = outs.lines().next().unwrap();
+    assert!(
+        Path::new(first).starts_with(buffer.join_dir()),
+        "ffmpeg wrote in the buffer: {first}"
+    );
+    let now = store.get_book_file(file.id).await.unwrap().unwrap();
+    let m4b = now.file.unwrap().path;
+    assert_eq!(m4b.parent(), Some(dir.as_path()));
+    assert_eq!(
+        std::fs::read(&m4b).unwrap(),
+        std::fs::read(&prebuilt).unwrap()
+    );
+    assert_eq!(
+        audio_names(&dir),
+        [m4b.file_name().unwrap().to_str().unwrap()]
+    );
+    assert!(hidden_files(&dir).is_empty(), "no temporary file left");
+    assert_eq!(
+        files_under(&holding).len(),
+        2,
+        "the parts are held in the library's holding folder"
+    );
+    assert!(
+        files_under(&buffer.root).is_empty(),
+        "the buffer copy is gone"
+    );
+}
+
+/// Below the buffer's free-space floor a join does not start: the edition and
+/// the parts stay, it says why, and the edition waits in the queue.
+#[tokio::test]
+async fn a_join_waits_when_the_buffer_is_at_its_floor() {
+    let (tmp, store) = fresh_store().await;
+    let root = tmp.path().join("audiobooks");
+    let (_, file, dir) = imported_book(&store, &root, &[("1.mp3", 2), ("2.mp3", 2)], false).await;
+    set_holding(&store, &tmp.path().join("holding")).await;
+    let buffer = buffer_at(&tmp.path().join("buffer"), u64::MAX / 4);
+    let bin = fake_ffmpeg(tmp.path(), "exit 1");
+    let job = ConvertJob::with_ffmpeg(store.clone(), bin).with_buffer(Some(buffer.clone()));
+
+    queue_join(file.id);
+    let report = job.join_queued(&CancellationToken::new()).await;
+    assert_eq!(report.waiting, 1, "{report:?}");
+    assert!(report.results[0].contains("free-space floor"), "{report:?}");
+    assert_eq!(store.get_book_file(file.id).await.unwrap().unwrap(), file);
+    assert_eq!(audio_names(&dir), ["1.mp3", "2.mp3"]);
+    assert!(files_under(&buffer.root).is_empty());
+    let traces = store.traces_for(&file.acquirable_ref().0).await.unwrap();
+    assert!(
+        traces.iter().any(|t| t.event == "join_waiting"),
+        "{traces:?}"
+    );
+    // Tried again at the next pass: still queued.
+    let again = job.join_queued(&CancellationToken::new()).await;
+    assert_eq!(again.waiting, 1, "{again:?}");
+}
+
+/// A copy to the library that fails leaves the library, the edition and the
+/// parts as they were, and the buffer copy is removed.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_copy_to_the_library_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let Some(prebuilt) =
+        joined_m4b("a_failed_copy_to_the_library_changes_nothing", tmp.path()).await
+    else {
+        return;
+    };
+    let (_d, store) = fresh_store().await;
+    let root = tmp.path().join("audiobooks");
+    let holding = tmp.path().join("holding");
+    let (_, file, dir) =
+        imported_book(&store, &root, &[("a 1.mp3", 3), ("a 2.mp3", 3)], false).await;
+    set_holding(&store, &holding).await;
+    let buffer = buffer_at(&tmp.path().join("buffer"), 0);
+    let bin = logging_ffmpeg(tmp.path(), &prebuilt, &tmp.path().join("out.txt"));
+    // The book's folder takes no new file.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let report = ConvertJob::with_ffmpeg(store.clone(), bin)
+        .with_buffer(Some(buffer.clone()))
+        .join_library(false, &CancellationToken::new())
+        .await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(report.failed, 1, "{report:?}");
+    assert!(
+        report.results[0].contains("copying the joined M4B"),
+        "{report:?}"
+    );
+    assert_eq!(store.get_book_file(file.id).await.unwrap().unwrap(), file);
+    assert_eq!(audio_names(&dir), ["a 1.mp3", "a 2.mp3"]);
+    assert!(hidden_files(&dir).is_empty());
+    assert!(!holding.exists());
+    assert!(
+        files_under(&buffer.root).is_empty(),
+        "the buffer copy is removed"
+    );
+}
+
+/// A failed ffmpeg run in the buffer removes its folder there.
+#[tokio::test]
+async fn a_failed_join_in_the_buffer_leaves_nothing_there() {
+    let (tmp, store) = fresh_store().await;
+    let root = tmp.path().join("audiobooks");
+    let (_, file, dir) = imported_book(&store, &root, &[("1.mp3", 2), ("2.mp3", 2)], false).await;
+    set_holding(&store, &tmp.path().join("holding")).await;
+    let buffer = buffer_at(&tmp.path().join("buffer"), 0);
+    let bin = fake_ffmpeg(
+        tmp.path(),
+        "for a; do out=\"$a\"; done\necho junk > \"$out\"\nexit 1",
+    );
+    let report = ConvertJob::with_ffmpeg(store.clone(), bin)
+        .with_buffer(Some(buffer.clone()))
+        .join_library(false, &CancellationToken::new())
+        .await;
+    assert_eq!(report.failed, 1, "{report:?}");
+    assert_eq!(store.get_book_file(file.id).await.unwrap().unwrap(), file);
+    assert_eq!(audio_names(&dir), ["1.mp3", "2.mp3"]);
+    assert!(
+        files_under(&buffer.root).is_empty(),
+        "{:?}",
+        files_under(&buffer.root)
+    );
+}
+
+#[test]
+fn the_buffer_comes_from_the_worker_settings_and_leftovers_are_cleared() {
+    assert_eq!(JoinBuffer::from_settings(None, None), None);
+    assert_eq!(JoinBuffer::from_settings(Some(" "), Some("5")), None);
+    let b = JoinBuffer::from_settings(Some("/buffer"), None).unwrap();
+    assert_eq!(b.root, PathBuf::from("/buffer"));
+    assert_eq!(b.floor_bytes, 20_000_000_000);
+    assert_eq!(
+        JoinBuffer::from_settings(Some("/buffer"), Some("0"))
+            .unwrap()
+            .floor_bytes,
+        0
+    );
+    assert_eq!(
+        JoinBuffer::from_settings(Some("/buffer"), Some("junk"))
+            .unwrap()
+            .floor_bytes,
+        20_000_000_000
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let b = buffer_at(tmp.path(), 0);
+    std::fs::create_dir_all(b.join_dir().join("x")).unwrap();
+    std::fs::write(b.join_dir().join("x/left.m4b"), b"x").unwrap();
+    std::fs::create_dir_all(tmp.path().join(".skadi-jobs")).unwrap();
+    std::fs::write(tmp.path().join("download.mkv"), b"d").unwrap();
+    b.clear_leftovers();
+    assert!(!b.join_dir().exists());
+    assert!(
+        tmp.path().join(".skadi-jobs").exists(),
+        "the worker's folders stay"
+    );
+    assert!(tmp.path().join("download.mkv").exists());
+}
+
+#[test]
+fn a_checked_copy_replaces_only_with_a_whole_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src.m4b");
+    std::fs::write(&src, vec![7u8; 4096]).unwrap();
+    let dest = tmp.path().join("lib").join(".book.partial.m4b");
+    std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    copy_checked(&src, &dest).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), vec![7u8; 4096]);
+    assert!(!dest.with_file_name(".book.partial.m4b.skadi-copy").exists());
+    let missing = copy_checked(&tmp.path().join("nope"), &tmp.path().join("lib/x.m4b"));
+    assert!(missing.is_err());
+    assert!(!tmp.path().join("lib/x.m4b").exists());
+}

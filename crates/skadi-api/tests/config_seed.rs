@@ -171,3 +171,32 @@ async fn secrets_come_from_files_and_both_set_is_refused() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// SKADI-T-0787: an install upgraded from the single download cap. Boot deletes
+/// the stored `worker.max_active`, and the slots per type read as their
+/// defaults (films 2, TV 4, audiobooks 2), a total of 8.
+#[tokio::test]
+#[serial_test::serial(skadi_env)]
+async fn boot_retires_the_single_download_cap() {
+    let store = Store::connect(&temp_store_url()).unwrap();
+    store.run_migrations().await.unwrap();
+    store
+        .set_config("worker.max_active", "8", ConfigSource::Runtime)
+        .await
+        .unwrap();
+
+    seed_config_from_env(&store).await.unwrap();
+
+    assert!(
+        store
+            .get_config("worker.max_active")
+            .await
+            .unwrap()
+            .is_none(),
+        "the retired key is deleted"
+    );
+    let view = load_config_view(&store).await.unwrap();
+    let slots = skadi_config::DownloadSlots::from_view(&view).unwrap();
+    assert_eq!((slots.movie, slots.tv, slots.audiobook), (2, 4, 2));
+    assert_eq!(slots.total(), 8);
+}

@@ -665,11 +665,27 @@ pub const REGISTRY: &[ConfigKeySpec] = &[
         default: "0",
         tier: Tier::Tier1,
     },
-    // Max concurrent active downloads (SKADI-T-0212); `0` = unlimited.
+    // Download slots per media type (SKADI-T-0787): the most downloads of that
+    // type the worker runs at once. A type's slots are kept for it even when it
+    // has nothing queued; the total is their sum. They replace the single
+    // `worker.max_active` cap (SKADI-T-0212); the defaults add up to the 8 the
+    // live stack ran with. `0` gives a type no slots.
     ConfigKeySpec {
-        key: "worker.max_active",
+        key: "worker.slots_movie",
         kind: ValueKind::U64,
-        default: "0",
+        default: "2",
+        tier: Tier::Tier1,
+    },
+    ConfigKeySpec {
+        key: "worker.slots_tv",
+        kind: ValueKind::U64,
+        default: "4",
+        tier: Tier::Tier1,
+    },
+    ConfigKeySpec {
+        key: "worker.slots_audiobook",
+        kind: ValueKind::U64,
+        default: "2",
         tier: Tier::Tier1,
     },
     // Global bandwidth caps in bytes/sec (SKADI-T-0211); `0` = unlimited.
@@ -898,8 +914,16 @@ pub const HELP: &[(&str, &str)] = &[
         "What to do at a seed limit: stop (keep the files, stop seeding) or remove.",
     ),
     (
-        "worker.max_active",
-        "The maximum number of downloads at the same time. 0 means no limit.",
+        "worker.slots_movie",
+        "How many films download at the same time. These slots are kept for films. 0 means no film downloads.",
+    ),
+    (
+        "worker.slots_tv",
+        "How many TV downloads run at the same time. These slots are kept for TV. 0 means no TV downloads.",
+    ),
+    (
+        "worker.slots_audiobook",
+        "How many audiobooks download at the same time. These slots are kept for audiobooks. 0 means no audiobook downloads.",
     ),
     (
         "worker.down_limit_bps",
@@ -922,6 +946,63 @@ pub const HELP: &[(&str, &str)] = &[
         "File extensions that a browser upload accepts, separated by commas. Empty means the built-in list.",
     ),
 ];
+
+/// Keys that were in the registry once and are gone (SKADI-T-0787). The boot
+/// seeder deletes a stored row of each, so an old value is not left in the
+/// table with nothing reading it. A key here is never in [`REGISTRY`] (a test
+/// checks it).
+pub const RETIRED_KEYS: &[&str] = &[
+    // The single download cap, replaced by the slots per media type.
+    "worker.max_active",
+];
+
+/// The download slots of each media type (SKADI-T-0787): the most downloads
+/// of that type the worker runs at once. The slots of a type are kept for it,
+/// even when it has nothing queued; the total is their sum, and there is no
+/// other overall cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadSlots {
+    pub movie: u64,
+    pub tv: u64,
+    pub audiobook: u64,
+}
+
+impl Default for DownloadSlots {
+    /// The registry defaults: films 2, TV 4, audiobooks 2.
+    fn default() -> Self {
+        Self {
+            movie: 2,
+            tv: 4,
+            audiobook: 2,
+        }
+    }
+}
+
+impl DownloadSlots {
+    /// The config key of each type's slots, in the order movie, tv, audiobook.
+    pub const KEYS: [&'static str; 3] = [
+        "worker.slots_movie",
+        "worker.slots_tv",
+        "worker.slots_audiobook",
+    ];
+
+    /// Read the slots from a resolved view (table value, else the default).
+    pub fn from_view(view: &ConfigView) -> Result<Self, ConfigError> {
+        Ok(Self {
+            movie: view.get_u64(Self::KEYS[0])?,
+            tv: view.get_u64(Self::KEYS[1])?,
+            audiobook: view.get_u64(Self::KEYS[2])?,
+        })
+    }
+
+    /// The sum of the slots of every type: the most downloads at once.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.movie
+            .saturating_add(self.tv)
+            .saturating_add(self.audiobook)
+    }
+}
 
 /// The help text for `key` ([`HELP`]), if it has one.
 #[must_use]
@@ -1249,6 +1330,45 @@ pub fn validate_cross_key(view: &ConfigView) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_keys_are_not_in_the_registry() {
+        for key in RETIRED_KEYS {
+            assert!(spec(key).is_none(), "{key} is retired but still registered");
+        }
+    }
+
+    /// SKADI-T-0787: the slots per type default to 2 / 4 / 2, a total of 8.
+    #[test]
+    fn download_slots_default_per_type_and_sum() {
+        let slots = DownloadSlots::from_view(&ConfigView::default()).unwrap();
+        assert_eq!(slots, DownloadSlots::default());
+        assert_eq!((slots.movie, slots.tv, slots.audiobook), (2, 4, 2));
+        assert_eq!(slots.total(), 8);
+        for key in DownloadSlots::KEYS {
+            assert!(spec(key).is_some(), "{key} is registered");
+            assert!(help(key).is_some(), "{key} has help");
+        }
+    }
+
+    /// SKADI-T-0787: an install that only ever set the single cap gets the
+    /// per-type defaults; the old value is not read.
+    #[test]
+    fn a_stored_single_cap_leaves_the_per_type_defaults() {
+        let view = ConfigView::from_pairs([("worker.max_active".into(), "3".into())]);
+        assert_eq!(
+            DownloadSlots::from_view(&view).unwrap(),
+            DownloadSlots::default()
+        );
+        let set = ConfigView::from_pairs([
+            ("worker.slots_movie".into(), "1".into()),
+            ("worker.slots_tv".into(), "0".into()),
+            ("worker.slots_audiobook".into(), "5".into()),
+        ]);
+        let slots = DownloadSlots::from_view(&set).unwrap();
+        assert_eq!((slots.movie, slots.tv, slots.audiobook), (1, 0, 5));
+        assert_eq!(slots.total(), 6);
+    }
 
     #[test]
     fn every_help_entry_names_a_registry_key_once() {

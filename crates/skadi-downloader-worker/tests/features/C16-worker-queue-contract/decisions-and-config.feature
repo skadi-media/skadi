@@ -37,12 +37,12 @@ Feature: The worker's pure decisions and its configuration plane
     And a transfer with 0 peers and 599 seconds without progress under a 600 second stall timeout is not stalled
     And a transfer with 0 peers and 99999 seconds without progress under a 0 second stall timeout is not stalled
 
-  @C16 @passing
-  Scenario: the per-tick claim budget is the cap minus the active count
-    Then with 3 active transfers and a cap of 5 the worker claims at most 2 more
-    And with 5 active transfers and a cap of 5 the worker claims at most 0 more
-    And with 7 active transfers and a cap of 5 the worker claims at most 0 more
-    And with 100 active transfers and no cap the worker claims without bound
+  @C16 @passing @SKADI-T-0787
+  Scenario: the per-tick claim budget of a media type is its slots minus its active count
+    Then with 3 active transfers of a type with 5 slots the worker claims at most 2 more
+    And with 5 active transfers of a type with 5 slots the worker claims at most 0 more
+    And with 7 active transfers of a type with 5 slots the worker claims at most 0 more
+    And with 0 active transfers of a type with 0 slots the worker claims at most 0 more
 
   @C16 @passing
   Scenario: a bandwidth cap of 0 means unlimited and large caps are clamped to the limiter's range
@@ -63,18 +63,22 @@ Feature: The worker's pure decisions and its configuration plane
     Given the shared config table holds:
       | worker.download_dir        | /mnt/dl    |
       | worker.watch_dir           | /mnt/watch |
-      | worker.max_active          | 6          |
+      | worker.slots_movie         | 1          |
+      | worker.slots_tv            | 3          |
+      | worker.max_active          | 50         |
       | worker.stall_timeout_secs  | 900        |
       | worker.lease_secs          | 120        |
       | worker.seed_ratio          | 1.5        |
       | worker.seed_time_mins      | 720        |
       | worker.seed_action         | remove     |
     Then the worker downloads into "/mnt/dl" and watches "/mnt/watch"
-    And the worker caps 6 active transfers, stalls after 900 seconds and leases for 120 seconds
+    # The retired single cap is not read; an unset type keeps its default (SKADI-T-0787).
+    And the worker has 1 film, 3 TV and 2 audiobook slots, stalls after 900 seconds and leases for 120 seconds
     And the worker seed policy is ratio 1.5, 720 minutes, action "remove"
 
   @C16 @passing
   Scenario: an empty config table yields the standalone defaults
     Given an empty shared config table
     Then the worker downloads into "/data/downloads/complete" and watches ""
+    And the worker has 2 film, 4 TV and 2 audiobook slots, stalls after 0 seconds and leases for 120 seconds
     And the worker defaults to polling every 3s, ticking every 1s, ports 16881-16891, unlimited download, upload capped at 500000 bytes per second and no metadata timeout

@@ -515,7 +515,16 @@ pub async fn sync_curated_indexers(store: &Store) -> Result<()> {
 /// with `source = env`. Idempotent across restarts (it's an upsert); env always
 /// overwrites whatever was there (including a prior `runtime` value). Returns
 /// the number of keys seeded. Tier-0 keys are excluded by `read_env`.
+///
+/// A stored row of a retired key ([`RETIRED_KEYS`](skadi_config::RETIRED_KEYS))
+/// is deleted first (SKADI-T-0787): nothing reads it, and its registry
+/// replacement takes its default until someone sets it.
 pub async fn seed_config_from_env(store: &Store) -> Result<usize> {
+    for key in skadi_config::RETIRED_KEYS {
+        if store.delete_config(key).await? {
+            tracing::info!(key, "deleted the stored value of a retired config key");
+        }
+    }
     let mut n = 0;
     let seeded = skadi_config::read_env().map_err(|e| AppError::Config(e.to_string()))?;
     for (key, value) in seeded {

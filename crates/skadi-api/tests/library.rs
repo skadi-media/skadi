@@ -1357,3 +1357,33 @@ async fn new_imports_page_with_a_cursor_and_count_the_week() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
     let _ = db;
 }
+
+/// `GET/PUT /downloads/settings` (SKADI-T-0787): the slots per media type with
+/// their defaults (films 2, TV 4, audiobooks 2), and the total as their sum in
+/// place of the single cap. A write sets each type; a slot field left out keeps
+/// its stored value, and the total is never written.
+#[tokio::test]
+async fn download_settings_carry_slots_per_media_type_and_their_sum() {
+    let (state, _db) = state(true).await;
+    let (s, body) = call(&state, "/api/v1/downloads/settings").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["slots_movie"], 2);
+    assert_eq!(body["slots_tv"], 4);
+    assert_eq!(body["slots_audiobook"], 2);
+    assert_eq!(body["slots_total"], 8);
+    assert!(body.get("max_active").is_none(), "the single cap is gone");
+
+    let mut write = body.clone();
+    write["slots_movie"] = 1.into();
+    write["slots_tv"] = 6.into();
+    write["slots_total"] = 99.into();
+    write.as_object_mut().unwrap().remove("slots_audiobook");
+    let (s, got) = call_json(&state, "PUT", "/api/v1/downloads/settings", write).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{got}");
+
+    let (_, body) = call(&state, "/api/v1/downloads/settings").await;
+    assert_eq!(body["slots_movie"], 1);
+    assert_eq!(body["slots_tv"], 6);
+    assert_eq!(body["slots_audiobook"], 2, "left out: kept");
+    assert_eq!(body["slots_total"], 9);
+}

@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Download slots per media type replace the single active-download cap: films 2, TV 4 and audiobooks 2 by default (`worker.slots_movie`, `worker.slots_tv`, `worker.slots_audiobook`). The worker claims each type on its own, priority then age, up to its slots; a type's free slots are not used by another type. The total is their sum. `worker.max_active` is gone, and its stored value is deleted at boot. A download with no media type waits in the film queue. Queue moves on the Downloads page stay within the row's type (SKADI-T-0787).
+
 ## [0.1.18] - 2026-11-28
 
 ### Added

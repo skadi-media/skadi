@@ -1934,12 +1934,14 @@ fn kbps_to_bps(s: &str) -> u64 {
     (s.trim().parse::<f64>().unwrap_or(0.0).max(0.0) * 1000.0).round() as u64
 }
 
-/// Live worker-settings form (SKADI-T-0291): bandwidth caps, max-active, seed
-/// policy. Writes to the config plane; the worker hot-applies within a tick — no
+/// Live worker-settings form (SKADI-T-0291): bandwidth caps, the download
+/// slots per media type (SKADI-T-0787), seed policy. Writes to the config plane; the worker hot-applies within a tick — no
 /// restart. Tucked in a disclosure so the control panel leads with the transfers.
 #[component]
 fn DownloadSettingsForm() -> impl IntoView {
-    let max_active = RwSignal::new(String::new());
+    let slots_movie = RwSignal::new(String::new());
+    let slots_tv = RwSignal::new(String::new());
+    let slots_audiobook = RwSignal::new(String::new());
     let down_kbps = RwSignal::new(String::new());
     let up_kbps = RwSignal::new(String::new());
     let seed_ratio = RwSignal::new(String::new());
@@ -1951,7 +1953,9 @@ fn DownloadSettingsForm() -> impl IntoView {
     Effect::new(move |_| {
         spawn_local(async move {
             if let Ok(s) = api::download_settings().await {
-                max_active.set(s.max_active.to_string());
+                slots_movie.set(s.slots_movie.to_string());
+                slots_tv.set(s.slots_tv.to_string());
+                slots_audiobook.set(s.slots_audiobook.to_string());
                 down_kbps.set(bps_to_kbps(s.down_limit_bps));
                 up_kbps.set(bps_to_kbps(s.up_limit_bps));
                 seed_ratio.set(format!("{}", s.seed_ratio));
@@ -1965,7 +1969,10 @@ fn DownloadSettingsForm() -> impl IntoView {
         saving.set(true);
         msg.set(String::new());
         let s = api::DownloadSettings {
-            max_active: max_active.get_untracked().trim().parse().unwrap_or(0),
+            slots_movie: slots_movie.get_untracked().trim().parse().unwrap_or(0),
+            slots_tv: slots_tv.get_untracked().trim().parse().unwrap_or(0),
+            slots_audiobook: slots_audiobook.get_untracked().trim().parse().unwrap_or(0),
+            slots_total: 0,
             down_limit_bps: kbps_to_bps(&down_kbps.get_untracked()),
             up_limit_bps: kbps_to_bps(&up_kbps.get_untracked()),
             seed_ratio: seed_ratio.get_untracked().trim().parse().unwrap_or(0.0),
@@ -1989,8 +1996,27 @@ fn DownloadSettingsForm() -> impl IntoView {
             // TextInput of type number, not Aurora's NumberInput.
             <div class="dl-settings-body">
                 <div class="dl-field">
-                    <TextInput label="Max active downloads" input_type="number" value=max_active/>
-                    <span class="muted dl-hint">"0 = unlimited"</span>
+                    <TextInput label="Film slots" input_type="number" value=slots_movie/>
+                    <span class="muted dl-hint">"films at once · 0 = none"</span>
+                </div>
+                <div class="dl-field">
+                    <TextInput label="TV slots" input_type="number" value=slots_tv/>
+                    <span class="muted dl-hint">"TV at once · 0 = none"</span>
+                </div>
+                <div class="dl-field">
+                    <TextInput label="Audiobook slots" input_type="number" value=slots_audiobook/>
+                    <span class="muted dl-hint">"audiobooks at once · 0 = none"</span>
+                </div>
+                <div class="dl-field">
+                    <span class="muted dl-hint" data-testid="dl-slots-total">
+                        {move || {
+                            let n = |s: RwSignal<String>| s.get().trim().parse::<u64>().unwrap_or(0);
+                            format!(
+                                "Total: {} at once",
+                                n(slots_movie) + n(slots_tv) + n(slots_audiobook),
+                            )
+                        }}
+                    </span>
                 </div>
                 <div class="dl-field">
                     <TextInput label="Download cap (KB/s)" input_type="number" value=down_kbps/>

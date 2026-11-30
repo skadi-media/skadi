@@ -23,9 +23,10 @@ use librqbit::{
     AddTorrent, AddTorrentOptions, DhtSessionConfig, ListenerOptions, Session, SessionOptions,
     SessionPersistenceConfig, TorrentStats, TorrentStatsState,
 };
+pub use skadi_config::DownloadSlots;
 use skadi_store::{
     ConfigRepo, ConfigSource, DownloadCategory, DownloadCategoryRepo, DownloadJob, DownloadJobRepo,
-    DownloadJobStatus, DownloadProgress, NewDownloadJob, Store, WorkerStatusRepo,
+    DownloadJobStatus, DownloadProgress, MediaQueue, NewDownloadJob, Store, WorkerStatusRepo,
 };
 
 /// This worker build's version, reported in its liveness heartbeat (SKADI-T-0288).
@@ -84,8 +85,10 @@ pub struct Config {
     pub down_limit_bps: Option<u32>,
     /// Global upload bandwidth cap (bytes/sec); `None` = unlimited.
     pub up_limit_bps: Option<u32>,
-    /// Max concurrent active downloads; `None` = unlimited (SKADI-T-0212).
-    pub max_active: Option<usize>,
+    /// Download slots per media type (SKADI-T-0787): the most active
+    /// downloads of each type, kept for it. Replaces the single cap of
+    /// SKADI-T-0212; the total is the sum.
+    pub slots: DownloadSlots,
     /// Seconds of no-progress-and-no-peers before a download is flagged `stalled`;
     /// `None` = disabled (SKADI-T-0213).
     pub stall_timeout_secs: Option<i64>,
@@ -131,13 +134,40 @@ pub fn is_stalled(no_progress_secs: i64, peers: i32, stall_timeout_secs: Option<
     matches!(stall_timeout_secs, Some(t) if t > 0 && peers <= 0 && no_progress_secs >= t)
 }
 
-/// How many new downloads to claim this tick: the cap minus the active count
-/// (`None` cap ⇒ unbounded). Pure (SKADI-T-0212).
+/// How many new downloads of one media type to claim this tick: that type's
+/// slots minus its active count, never below 0. Pure (SKADI-T-0212,
+/// SKADI-T-0787).
 #[must_use]
-pub fn claim_budget(active: usize, max_active: Option<usize>) -> usize {
-    match max_active {
-        Some(max) => max.saturating_sub(active),
-        None => usize::MAX,
+pub fn claim_budget(active: usize, slots: usize) -> usize {
+    slots.saturating_sub(active)
+}
+
+/// The slots of one media queue (SKADI-T-0787).
+#[must_use]
+pub fn slots_of(slots: &DownloadSlots, queue: MediaQueue) -> usize {
+    let n = match queue {
+        MediaQueue::Movie => slots.movie,
+        MediaQueue::Tv => slots.tv,
+        MediaQueue::Audiobook => slots.audiobook,
+    };
+    usize::try_from(n).unwrap_or(usize::MAX)
+}
+
+/// The slots from the worker's environment (`SKADI_WORKER_SLOTS_MOVIE`, `_TV`,
+/// `_AUDIOBOOK`), each falling back to its default when unset or not a number.
+fn slots_from_env() -> DownloadSlots {
+    let get = |key: &str, default: u64| {
+        std::env::var(skadi_config::env_name(key))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(default)
+    };
+    let d = DownloadSlots::default();
+    let [movie, tv, audiobook] = DownloadSlots::KEYS;
+    DownloadSlots {
+        movie: get(movie, d.movie),
+        tv: get(tv, d.tv),
+        audiobook: get(audiobook, d.audiobook),
     }
 }
 
@@ -222,8 +252,7 @@ impl Config {
             seed_policy: SeedPolicy::from_config(seed_ratio, seed_time_mins, seed_action),
             down_limit_bps: bps_limit(env_bps("SKADI_WORKER_DOWN_LIMIT_BPS")),
             up_limit_bps: bps_limit(env_bps("SKADI_WORKER_UP_LIMIT_BPS")),
-            max_active: (env_bps("SKADI_WORKER_MAX_ACTIVE") > 0)
-                .then(|| env_bps("SKADI_WORKER_MAX_ACTIVE") as usize),
+            slots: slots_from_env(),
             stall_timeout_secs: (env_bps("SKADI_WORKER_STALL_TIMEOUT_SECS") > 0)
                 .then(|| env_bps("SKADI_WORKER_STALL_TIMEOUT_SECS") as i64),
             metadata_timeout_secs: (env_bps("SKADI_WORKER_METADATA_TIMEOUT_SECS") > 0)
@@ -274,10 +303,7 @@ impl Config {
             ),
             down_limit_bps: bps_limit(view.get_u64("worker.down_limit_bps")?),
             up_limit_bps: bps_limit(view.get_u64("worker.up_limit_bps")?),
-            max_active: {
-                let v = view.get_u64("worker.max_active")?;
-                (v > 0).then_some(v as usize)
-            },
+            slots: DownloadSlots::from_view(view)?,
             stall_timeout_secs: {
                 let v = view.get_u64("worker.stall_timeout_secs")?;
                 (v > 0).then_some(v as i64)
@@ -636,7 +662,7 @@ pub async fn build_api(cfg: &Config) -> anyhow::Result<Arc<Api>> {
 /// fixed at startup, so it's deliberately not re-read here.
 #[derive(Clone, Copy, PartialEq)]
 struct LiveSettings {
-    max_active: Option<usize>,
+    slots: DownloadSlots,
     up_limit_bps: Option<u32>,
     down_limit_bps: Option<u32>,
     seed_policy: SeedPolicy,
@@ -648,7 +674,7 @@ impl LiveSettings {
     /// The startup values — the fallback when a re-read can't reach the table.
     fn from_cfg(cfg: &Config) -> Self {
         Self {
-            max_active: cfg.max_active,
+            slots: cfg.slots,
             up_limit_bps: cfg.up_limit_bps,
             down_limit_bps: cfg.down_limit_bps,
             seed_policy: cfg.seed_policy,
@@ -668,10 +694,7 @@ impl LiveSettings {
                 .map(|e| (e.key, e.value)),
         );
         Ok(Self {
-            max_active: {
-                let v = view.get_u64("worker.max_active")?;
-                (v > 0).then_some(v as usize)
-            },
+            slots: DownloadSlots::from_view(&view)?,
             up_limit_bps: bps_limit(view.get_u64("worker.up_limit_bps")?),
             down_limit_bps: bps_limit(view.get_u64("worker.down_limit_bps")?),
             seed_policy: SeedPolicy::from_config(
@@ -812,7 +835,9 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         });
         if last_live != Some(live) {
             tracing::info!(
-                max_active = ?live.max_active,
+                slots_movie = live.slots.movie,
+                slots_tv = live.slots.tv,
+                slots_audiobook = live.slots.audiobook,
                 up_limit_bps = ?live.up_limit_bps,
                 down_limit_bps = ?live.down_limit_bps,
                 seed_ratio = ?live.seed_policy.ratio_limit,
@@ -838,7 +863,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         // Before the claim budget is computed, so the cap is enforced over what is
         // actually live — including torrents the session restore started on its own
         // (SKADI-T-0489).
-        enforce_active_cap(&api, &store, live.max_active).await;
+        enforce_active_cap(&api, &store, &live.slots).await;
         scan_watch_dir(&store, &cfg).await;
 
         // Reclaim downloads whose claim lease lapsed — a worker that died mid-transfer
@@ -850,9 +875,9 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             Err(e) => tracing::warn!("reclaim_expired_downloads failed: {e}"),
         }
 
-        // Drain the queue, bounded by `max_active` (SKADI-T-0212), in the
+        // Drain each media queue, bounded by its slots (SKADI-T-0787), in the
         // store's claim order (priority, then age; SKADI-T-0692).
-        for job in claim_within_cap(&store, &cfg.worker_id, live.max_active).await {
+        for job in claim_within_cap(&store, &cfg.worker_id, &live.slots).await {
             tracing::info!(job = %job.id, source = %job.source, "claimed download");
             tokio::spawn(run_job(
                 api.clone(),
@@ -871,31 +896,43 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     }
 }
 
-/// Claim the queued rows this tick may start (SKADI-T-0212, SKADI-T-0692): at
-/// most `budget = max_active - active` of them, each through
-/// [`claim_next`](DownloadJobRepo::claim_next), so in the store's claim order —
-/// highest priority first, then the oldest. Each claim flips its row to
+/// Claim the queued rows this tick may start (SKADI-T-0212, SKADI-T-0692,
+/// SKADI-T-0787). Each media queue is claimed on its own: at most
+/// `budget = slots - active` of that type, each through
+/// [`claim_next_in`](DownloadJobRepo::claim_next_in), so in the store's claim
+/// order within the type — highest priority first, then the oldest. A type's
+/// free slots are never used by another type. Each claim flips its row to
 /// `downloading`, so decrementing the budget per claim keeps the bound exact
-/// within the tick; the next tick re-reads the active count. A claim error ends
-/// the tick's claims (logged), as does an empty queue.
+/// within the tick; the next tick re-reads the active counts. A claim error
+/// ends that queue's claims (logged), as does an empty queue.
 pub async fn claim_within_cap(
     store: &Store,
     worker_id: &str,
-    max_active: Option<usize>,
+    slots: &DownloadSlots,
 ) -> Vec<DownloadJob> {
-    let active = store.count_active_downloads().await.unwrap_or(0).max(0) as usize;
-    let mut budget = claim_budget(active, max_active);
     let mut claimed = Vec::new();
-    while budget > 0 {
-        match store.claim_next(worker_id).await {
-            Ok(Some(job)) => {
-                claimed.push(job);
-                budget -= 1;
-            }
-            Ok(None) => break,
+    for queue in MediaQueue::ALL {
+        let active = match store.count_active_in(queue).await {
+            Ok(n) => n.max(0) as usize,
             Err(e) => {
-                tracing::warn!("claim_next failed: {e}");
-                break;
+                // Unknown use: claim nothing for it this tick, rather than
+                // risk running more than its slots.
+                tracing::warn!(queue = queue.as_str(), "count_active_in failed: {e}");
+                continue;
+            }
+        };
+        let mut budget = claim_budget(active, slots_of(slots, queue));
+        while budget > 0 {
+            match store.claim_next_in(worker_id, queue).await {
+                Ok(Some(job)) => {
+                    claimed.push(job);
+                    budget -= 1;
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!(queue = queue.as_str(), "claim_next_in failed: {e}");
+                    break;
+                }
             }
         }
     }
@@ -1169,7 +1206,8 @@ async fn reconcile_session(api: &Arc<Api>, store: &Store) {
     }
 }
 
-/// Bring the number of live transfers back under `max_active` (SKADI-T-0489).
+/// Bring the live transfers of each media type back under its slots
+/// (SKADI-T-0489, SKADI-T-0787).
 ///
 /// librqbit restarts **every** persisted torrent when the session is restored,
 /// with no notion of our cap, so a worker whose queue had grown while the cap was
@@ -1182,23 +1220,34 @@ async fn reconcile_session(api: &Arc<Api>, store: &Store) {
 /// are returned to `queued`, so the ordinary claim loop picks them back up as
 /// slots free and `start_if_paused` un-pauses them. Oldest-claimed rows are kept,
 /// matching `claim_next`'s FIFO order, so the queue's discipline is unchanged.
-async fn enforce_active_cap(api: &Arc<Api>, store: &Store, max_active: Option<usize>) {
-    let Some(max) = max_active else { return };
-    let released = match store.release_active_beyond(max).await {
-        Ok(jobs) => jobs,
-        Err(e) => {
-            tracing::warn!("release_active_beyond failed: {e}");
-            return;
+async fn enforce_active_cap(api: &Arc<Api>, store: &Store, slots: &DownloadSlots) {
+    for queue in MediaQueue::ALL {
+        let keep = slots_of(slots, queue);
+        let released = match store.release_active_beyond_in(queue, keep).await {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                tracing::warn!(
+                    queue = queue.as_str(),
+                    "release_active_beyond_in failed: {e}"
+                );
+                continue;
+            }
+        };
+        if released.is_empty() {
+            continue;
         }
-    };
-    if released.is_empty() {
-        return;
+        tracing::warn!(
+            queue = queue.as_str(),
+            released = released.len(),
+            slots = keep,
+            "more transfers of this type were live than its slots allow; re-queueing the excess"
+        );
+        pause_released(api, released).await;
     }
-    tracing::warn!(
-        released = released.len(),
-        max_active = max,
-        "more transfers were live than worker.max_active allows; re-queueing the excess"
-    );
+}
+
+/// Pause in librqbit the transfers whose rows were just returned to the queue.
+async fn pause_released(api: &Arc<Api>, released: Vec<DownloadJob>) {
     for job in released {
         if let Some(hash) = &job.info_hash
             && let Ok(id) = TorrentIdOrHash::parse(hash)
@@ -1598,7 +1647,7 @@ async fn run_job(
     // timeout — wait as long as it takes rather than wrongly failing a slow grab
     // (SKADI-T-0307). The row stays `downloading` with a NULL lease throughout, so
     // `reclaim_expired_downloads` leaves it alone (no double-add) however long it
-    // waits. A genuinely dead magnet then holds a `max_active` slot until removed —
+    // waits. A genuinely dead magnet then holds a slot of its type until removed —
     // set a positive cap to bound that.
     let add_fut = api.api_add_torrent(add, opts);
     let added = match metadata_timeout_secs {
@@ -2752,7 +2801,7 @@ mod tests {
             seed_policy: SeedPolicy::unlimited(),
             down_limit_bps: None,
             up_limit_bps: None,
-            max_active: None,
+            slots: DownloadSlots::default(),
             stall_timeout_secs: None,
             metadata_timeout_secs: None,
             lease_secs: 120,
@@ -3236,32 +3285,37 @@ mod tests {
     }
 
     #[test]
-    fn claim_budget_respects_the_cap() {
-        // Unlimited cap → effectively unbounded.
-        assert_eq!(claim_budget(100, None), usize::MAX);
-        // Room left under the cap.
-        assert_eq!(claim_budget(1, Some(3)), 2);
-        // At/over the cap → claim nothing (saturates, no underflow).
-        assert_eq!(claim_budget(3, Some(3)), 0);
-        assert_eq!(claim_budget(5, Some(3)), 0);
+    fn claim_budget_respects_the_slots() {
+        // Room left in the slots.
+        assert_eq!(claim_budget(1, 3), 2);
+        // At/over the slots → claim nothing (saturates, no underflow).
+        assert_eq!(claim_budget(3, 3), 0);
+        assert_eq!(claim_budget(5, 3), 0);
+        // A type with no slots claims nothing.
+        assert_eq!(claim_budget(0, 0), 0);
     }
 
     #[test]
-    fn config_from_view_parses_max_active() {
-        let view = skadi_config::ConfigView::from_pairs([(
-            "worker.max_active".to_string(),
-            "2".to_string(),
-        )]);
+    fn config_from_view_parses_the_slots_per_type() {
+        let view = skadi_config::ConfigView::from_pairs([
+            ("worker.slots_movie".to_string(), "1".to_string()),
+            ("worker.slots_tv".to_string(), "3".to_string()),
+            // The retired single cap is not read (SKADI-T-0787).
+            ("worker.max_active".to_string(), "50".to_string()),
+        ]);
         let cfg = Config::from_view(&view, "sqlite://x".to_string(), false).unwrap();
-        assert_eq!(cfg.max_active, Some(2));
-        // Unset → unlimited.
+        assert_eq!(slots_of(&cfg.slots, MediaQueue::Movie), 1);
+        assert_eq!(slots_of(&cfg.slots, MediaQueue::Tv), 3);
+        assert_eq!(slots_of(&cfg.slots, MediaQueue::Audiobook), 2);
+        // Unset → the defaults, 2 / 4 / 2.
         let empty = Config::from_view(
             &skadi_config::ConfigView::default(),
             "sqlite://y".to_string(),
             false,
         )
         .unwrap();
-        assert_eq!(empty.max_active, None);
+        assert_eq!(empty.slots, DownloadSlots::default());
+        assert_eq!(empty.slots.total(), 8);
     }
 
     #[tokio::test]

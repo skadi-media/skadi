@@ -901,13 +901,25 @@ async fn worker_status(
 /// `GET /downloads/vpn` — gluetun tunnel state + exit IP/location (SKADI-T-0292).
 /// Read-only: the VPN is always-on, with gluetun's firewall as the structural
 /// kill-switch — there's deliberately no control to disable it.
-/// The hot-reloadable worker settings (SKADI-T-0291): bandwidth caps, the active-
-/// download cap, and seed policy. Persisted to the shared config plane; the worker
-/// re-reads + applies them within a tick — no restart. `0` ⇒ unlimited on an axis.
+/// The hot-reloadable worker settings (SKADI-T-0291): bandwidth caps, the
+/// download slots per media type, and seed policy. Persisted to the shared
+/// config plane; the worker re-reads + applies them within a tick — no restart.
+/// `0` ⇒ unlimited on a bandwidth or seed axis.
 #[derive(Serialize, Deserialize)]
 struct DownloadSettingsDto {
-    /// Max simultaneous active downloads (`0` ⇒ unlimited).
-    max_active: u64,
+    /// Download slots per media type (SKADI-T-0787): the most downloads of
+    /// that type at once, kept for it. `0` gives the type no slots. On a write,
+    /// a slot field left out keeps its stored value.
+    #[serde(default)]
+    slots_movie: Option<u64>,
+    #[serde(default)]
+    slots_tv: Option<u64>,
+    #[serde(default)]
+    slots_audiobook: Option<u64>,
+    /// The sum of the slots: the most downloads at once. Read-only: it
+    /// replaces the single `max_active` cap, and a write ignores it.
+    #[serde(default)]
+    slots_total: u64,
     /// Global download cap, bytes/sec (`0` ⇒ unlimited).
     down_limit_bps: u64,
     /// Global upload cap, bytes/sec (`0` ⇒ unlimited).
@@ -929,8 +941,12 @@ async fn download_settings(
         .as_ref()
         .ok_or_else(|| ApiError(skadi_core::AppError::Internal("no store configured".into())))?;
     let view = crate::load_config_view(store).await?;
+    let slots = skadi_config::DownloadSlots::from_view(&view).unwrap_or_default();
     let dto = DownloadSettingsDto {
-        max_active: view.get_u64("worker.max_active").unwrap_or(0),
+        slots_movie: Some(slots.movie),
+        slots_tv: Some(slots.tv),
+        slots_audiobook: Some(slots.audiobook),
+        slots_total: slots.total(),
         down_limit_bps: view.get_u64("worker.down_limit_bps").unwrap_or(0),
         up_limit_bps: view.get_u64("worker.up_limit_bps").unwrap_or(0),
         seed_ratio: view
@@ -963,8 +979,19 @@ async fn set_download_settings(
     } else {
         "stop"
     };
-    let pairs: [(&str, String); 6] = [
-        ("worker.max_active", dto.max_active.to_string()),
+    let [movie_key, tv_key, audiobook_key] = skadi_config::DownloadSlots::KEYS;
+    for (key, value) in [
+        (movie_key, dto.slots_movie),
+        (tv_key, dto.slots_tv),
+        (audiobook_key, dto.slots_audiobook),
+    ] {
+        if let Some(v) = value {
+            store
+                .set_config(key, &v.to_string(), ConfigSource::Runtime)
+                .await?;
+        }
+    }
+    let pairs: [(&str, String); 5] = [
         ("worker.down_limit_bps", dto.down_limit_bps.to_string()),
         ("worker.up_limit_bps", dto.up_limit_bps.to_string()),
         ("worker.seed_ratio", format!("{}", dto.seed_ratio)),
@@ -1656,7 +1683,7 @@ struct PriorityRequest {
 /// order (SKADI-T-0692). `{"priority": n}` sets the value (any status: a paused
 /// row keeps it for its resume); `{"move": "up" | "down" | "top"}` moves a
 /// `queued` row one place, or to the front, so it is the next claimed when a
-/// `worker.max_active` slot frees. `200 {id, status, priority}`; `400` for a
+/// slot of its media queue frees (SKADI-T-0787). `200 {id, status, priority}`; `400` for a
 /// body with neither or both, or an unknown move; `404` no such row; `409
 /// {error: "not_queued"}` for a move of a row that is not waiting in the queue.
 /// Admin only, like the rest of `/downloads` (`household::path_allowed`).

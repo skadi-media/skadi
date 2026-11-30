@@ -151,7 +151,7 @@ Feature: The worker's side of the downloads-queue contract — claim, lease, pro
     Then "job" records the client state "initializing"
 
   @C16 @passing @SKADI-T-0489
-  Scenario: a session restore that outruns max_active re-queues the excess
+  Scenario: a session restore that outruns the slots re-queues the excess
     # librqbit restarts every persisted torrent regardless of our cap, which is
     # how a 4 GB NAS came up running 38 transfers (SKADI-T-0392).
     Given the daemon enqueued "a" from "magnet:?xt=urn:btih:0000000000000000000000000000000000000001"
@@ -161,7 +161,7 @@ Feature: The worker's side of the downloads-queue contract — claim, lease, pro
     And worker "w1" claims the next job
     And worker "w1" claims the next job
     Then 3 transfers count as active
-    When the worker enforces a max_active of 2
+    When the worker enforces 2 film, 4 TV and 2 audiobook slots
     Then 2 transfers count as active
     And "c" is queued again
 
@@ -171,7 +171,7 @@ Feature: The worker's side of the downloads-queue contract — claim, lease, pro
     And the daemon enqueued "b" from "magnet:?xt=urn:btih:0000000000000000000000000000000000000002"
     When worker "w1" claims the next job
     And worker "w1" claims the next job
-    And the worker enforces a max_active of 1
+    And the worker enforces 1 film, 4 TV and 2 audiobook slots
     Then "a" is downloading
     And "b" is queued again
 
@@ -181,13 +181,13 @@ Feature: The worker's side of the downloads-queue contract — claim, lease, pro
     And the daemon enqueued "b" from "magnet:?xt=urn:btih:0000000000000000000000000000000000000002"
     And the daemon enqueued "c" from "magnet:?xt=urn:btih:0000000000000000000000000000000000000003"
     And the daemon enqueued "d" from "magnet:?xt=urn:btih:0000000000000000000000000000000000000004"
-    When worker "w1" runs a claim tick with a max_active of 1
+    When worker "w1" runs a claim tick with 1 film, 0 TV and 0 audiobook slots
     Then the tick claims "a"
     When the operator moves "d" to the top in the queue
-    And worker "w1" runs a claim tick with a max_active of 1
+    And worker "w1" runs a claim tick with 1 film, 0 TV and 0 audiobook slots
     Then the tick claims nothing
     When the worker marks "a" complete with files "/data/complete/a/a.mkv"
-    And worker "w1" runs a claim tick with a max_active of 1
+    And worker "w1" runs a claim tick with 1 film, 0 TV and 0 audiobook slots
     Then the tick claims "d"
 
   @C16 @passing @SKADI-T-0692
@@ -197,5 +197,66 @@ Feature: The worker's side of the downloads-queue contract — claim, lease, pro
     And the daemon enqueued "c" from "magnet:?xt=urn:btih:0000000000000000000000000000000000000003"
     When the operator moves "c" up in the queue
     And the operator moves "a" down in the queue
-    And worker "w1" runs a claim tick with a max_active of 3
+    And worker "w1" runs a claim tick with 3 film, 0 TV and 0 audiobook slots
     Then the tick claims "c", "a", "b"
+
+  @C16 @passing @SKADI-T-0787
+  Scenario: each media type is claimed up to its own slots, and a full type does not block another
+    Given the daemon enqueued the TV show "t1"
+    And the daemon enqueued the TV show "t2"
+    And the daemon enqueued the TV show "t3"
+    And the daemon enqueued the film "f1"
+    And the daemon enqueued the film "f2"
+    And the daemon enqueued the audiobook "a1"
+    When worker "w1" runs a claim tick with 1 film, 2 TV and 1 audiobook slots
+    Then the tick claims "f1", "t1", "t2", "a1"
+    And 1 film transfer counts as active
+    And 2 TV transfers count as active
+    And 1 audiobook transfer counts as active
+    When worker "w1" runs a claim tick with 1 film, 2 TV and 1 audiobook slots
+    Then the tick claims nothing
+    When the worker marks "t1" complete with files "/data/complete/t1/t1.mkv"
+    And worker "w1" runs a claim tick with 1 film, 2 TV and 1 audiobook slots
+    Then the tick claims "t3"
+
+  @C16 @passing @SKADI-T-0787
+  Scenario: an idle type keeps its slots empty; another type does not use them
+    Given the daemon enqueued the film "f1"
+    And the daemon enqueued the film "f2"
+    And the daemon enqueued the film "f3"
+    When worker "w1" runs a claim tick with 1 film, 4 TV and 2 audiobook slots
+    Then the tick claims "f1"
+    And 0 TV transfers count as active
+    When worker "w1" runs a claim tick with 1 film, 4 TV and 2 audiobook slots
+    Then the tick claims nothing
+
+  @C16 @passing @SKADI-T-0787
+  Scenario: within a type the claim order is priority, then age
+    Given the daemon enqueued the TV show "t1"
+    And the daemon enqueued the film "f1"
+    And the daemon enqueued the TV show "t2"
+    And the daemon enqueued the TV show "t3"
+    When the operator moves "t3" to the top in the queue
+    And worker "w1" runs a claim tick with 0 film, 2 TV and 0 audiobook slots
+    Then the tick claims "t3", "t1"
+
+  @C16 @passing @SKADI-T-0787
+  Scenario: a download with no media type waits in the film queue
+    Given the daemon enqueued the download with no media type "x"
+    When worker "w1" runs a claim tick with 0 film, 4 TV and 2 audiobook slots
+    Then the tick claims nothing
+    When worker "w1" runs a claim tick with 1 film, 4 TV and 2 audiobook slots
+    Then the tick claims "x"
+
+  @C16 @passing @SKADI-T-0787
+  Scenario: enforcing the slots re-queues the excess of each type on its own
+    Given the daemon enqueued the TV show "t1"
+    And the daemon enqueued the TV show "t2"
+    And the daemon enqueued the film "f1"
+    When worker "w1" claims the next job
+    And worker "w1" claims the next job
+    And worker "w1" claims the next job
+    And the worker enforces 1 film, 1 TV and 0 audiobook slots
+    Then "t1" is downloading
+    And "t2" is queued again
+    And "f1" is downloading

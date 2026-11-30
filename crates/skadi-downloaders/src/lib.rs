@@ -56,6 +56,13 @@ pub enum DownloadStatus {
     Failed {
         reason: String,
     },
+    /// The client gave up on the transfer after tries with no progress
+    /// (SKADI-T-0789, SKADI-T-0790): the worker set it aside its last time.
+    /// The release is at fault, as when the hunter's stall clock gives up: the
+    /// hunter drops the transfer, blocklists the release and searches again.
+    GaveUp {
+        reason: String,
+    },
     /// The transfer was taken down on request (the operator removed it from
     /// the Downloads page or an Activity row) rather than failing on its own
     /// (SKADI-T-0691). Terminal like [`Failed`](Self::Failed), but the release

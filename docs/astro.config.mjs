@@ -63,6 +63,7 @@ export default defineConfig({
 						page('how-to/audiobooks', 'Audiobooks'),
 						page('how-to/download-buffer', 'Download buffer'),
 						page('how-to/library-check', 'Library check'),
+						page('how-to/download-queue', 'Download queue'),
 						page('how-to/operations', 'Operations runbook'),
 					],
 				},

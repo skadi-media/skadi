@@ -23,7 +23,6 @@ In `deploy/.env`:
 # A host folder for the buffer; the worker sees it at /buffer.
 SKADI_BUFFER_SOURCE=/srv/skadi-buffer
 # Optional limits, in GB (decimal). Empty uses the default.
-SKADI_WORKER_BUFFER_MAX_GB=      # size cap, default 100; 0 = no cap
 SKADI_WORKER_BUFFER_MIN_FREE_GB= # free space to keep, default 20; 0 = no floor
 ```
 
@@ -40,23 +39,36 @@ the worker container. Only the worker mounts the buffer; the server does not.
 
 ## Limits
 
-The buffer has a **size cap** (what its downloads hold) and a **free-space
-floor** (what must stay free on its disk, counting what downloads still have to
-fetch). The first one reached applies.
+Each media type has a **share** of the buffer: what its downloads may hold,
+downloading and seeding. The defaults are films 30 GB, TV 50 GB and audiobooks
+20 GB. Set them in **Downloads → Settings**, or with
+`SKADI_WORKER_BUFFER_SHARE_MOVIE_GB`, `_TV_GB` and `_AUDIOBOOK_GB` in the
+worker's environment, which win at each worker start. `0` is no cap for that
+type. The worker applies a change within a few seconds.
+
+The buffer also has one **free-space floor** for all types (what must stay free
+on its disk, counting what downloads still have to fetch). The first limit
+reached applies.
 
 - A new download that does not fit waits, still queued, until there is room.
-- To make room, the worker evicts the oldest seeding copies first. An evicted
-  torrent stops seeding; the library copy stays. Nothing that is still
-  downloading or being copied is evicted.
+- To make room, the worker evicts the oldest seeding copies of the same type
+  first. An evicted torrent stops seeding; the library copy stays. Nothing that
+  is still downloading or being copied is evicted, and nothing of another type.
 - At the seed limit, the buffer copy is deleted; the library copy stays.
-- A download that can **never** fit (bigger than the cap, or than the buffer
-  with everything in it gone) does not start. Its job shows as
-  `buffer_too_small` on the Downloads page, with the sizes and the limits. Raise
-  the cap, free space or move the buffer, then press **Resume** to try it again.
-  Its release is not blocklisted.
+- A download that can **never** fit (bigger than its type's share, or than the
+  buffer with everything in it gone) does not start. Its job shows as
+  `buffer_too_small` on the Downloads page, with the sizes and the share. Raise
+  the share, free space or move the buffer, then press **Resume** to try it
+  again. Its release is not blocklisted.
 
-The worker logs the buffer's use and limits at start, when it admits a download,
-and every 10 minutes.
+Shares that add up to more than the disk are allowed: the floor still keeps the
+disk from filling.
+
+The worker logs the buffer's use per type and its limits at start, when it
+admits a download, when the shares change, and every 10 minutes.
+
+`SKADI_WORKER_BUFFER_MAX_GB`, the single size cap before the shares, is no
+longer read; the worker logs a warning when it is still set.
 
 ## Where to put the buffer
 
@@ -111,8 +123,8 @@ containers:
     env:
       - name: SKADI_WORKER_BUFFER_DIR
         value: /buffer
-      - name: SKADI_WORKER_BUFFER_MAX_GB
-        value: "100"
+      - name: SKADI_WORKER_BUFFER_SHARE_TV_GB
+        value: "50"
     volumeMounts:
       - name: download-buffer
         mountPath: /buffer

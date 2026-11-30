@@ -33,7 +33,9 @@ export async function givenTorznabIndexer(request: APIRequestContext, name: stri
 /** One download row the harness seeds (SKADI-T-0713). */
 export type SeedRow = {
   name: string;
-  state: "queued" | "downloading" | "stalled" | "error" | "seeding";
+  state: "queued" | "downloading" | "stalled" | "error" | "seeding" | "set_aside" | "gave_up";
+  /** The Newznab category, which names the media queue (2000, 5000, 3030). */
+  category?: string;
   target?: [string, string];
   import_failed?: string;
   run?: boolean;

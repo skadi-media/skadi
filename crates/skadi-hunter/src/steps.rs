@@ -1885,6 +1885,74 @@ mod tests {
         }
     }
 
+    /// SKADI-T-0790: the clocks count only the time a download holds a slot.
+    /// It waits in the queue, holds a slot, is set aside (read as waiting, a
+    /// hold), comes back and holds a slot again: the held hours are credited
+    /// back, and the lifetime cap ends it only after the slot time reaches it.
+    #[test]
+    fn only_the_time_in_a_slot_counts_toward_giving_up() {
+        let t0 = chrono::Utc::now();
+        let h = chrono::Duration::hours;
+        let mut watch = TransferWatch {
+            since: t0,
+            best_progress: 0.0,
+            progress_at: t0,
+            live_since: None,
+            paused_at: Some(t0),
+            paused_secs: 0,
+        };
+        // 10 h in the queue, then a slot for 1 h.
+        assert!(watch.end_hold(t0 + h(10)));
+        // Set aside for 8 h, then a slot again.
+        watch.paused_at = Some(t0 + h(11));
+        assert_eq!(
+            stall_verdict(&watch, t0 + h(19), StallPolicy::default()),
+            None,
+            "set aside: held"
+        );
+        assert!(watch.end_hold(t0 + h(19)));
+        // 1 h of slot time so far; 18 h is the cap.
+        assert_eq!(
+            stall_verdict(&watch, t0 + h(19) + h(16), StallPolicy::default()),
+            None,
+            "17 h of slot time"
+        );
+        assert!(
+            stall_verdict(
+                &watch,
+                t0 + h(19) + h(17) + chrono::Duration::minutes(1),
+                StallPolicy::default()
+            )
+            .is_some(),
+            "past 18 h of slot time: given up as today"
+        );
+    }
+
+    /// SKADI-T-0790: the stall clock of a live transfer restarts when it comes
+    /// back from a set-aside, so the hours set aside never make it "stalled".
+    #[test]
+    fn a_transfer_back_from_a_set_aside_is_not_stalled_by_the_time_away() {
+        let t0 = chrono::Utc::now();
+        let h = chrono::Duration::hours;
+        let mut watch = TransferWatch {
+            since: t0,
+            best_progress: 0.3,
+            progress_at: t0,
+            live_since: Some(t0),
+            paused_at: Some(t0 + h(1)),
+            paused_secs: 0,
+        };
+        assert!(watch.end_hold(t0 + h(9)));
+        assert_eq!(
+            stall_verdict(&watch, t0 + h(9) + h(2), StallPolicy::default()),
+            None
+        );
+        assert!(
+            stall_verdict(&watch, t0 + h(9) + h(3), StallPolicy::default()).is_some(),
+            "3 h flat in a slot stalls, as today"
+        );
+    }
+
     /// SKADI-T-0761: the wait is credited back when a worker takes the
     /// transfer, so the lifetime cap counts from there — and still ends one
     /// that then never gets past its metadata.

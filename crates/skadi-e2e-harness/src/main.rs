@@ -351,8 +351,14 @@ mod seed {
     #[derive(serde::Deserialize)]
     struct Row {
         name: String,
-        /// `queued`, `downloading`, `stalled`, `error` or `seeding`.
+        /// `queued`, `downloading`, `stalled`, `error`, `seeding`, `set_aside`
+        /// (set aside once, SKADI-T-0791) or `gave_up` (stopped after its
+        /// last set-aside).
         state: String,
+        /// The Newznab category it was grabbed with, which names its media
+        /// queue (`2000` films, `5000` TV, `3030` audiobooks).
+        #[serde(default)]
+        category: Option<String>,
         /// The item it was grabbed for: `(kind, acquirable_ref)`.
         #[serde(default)]
         target: Option<(String, String)>,
@@ -459,14 +465,19 @@ mod seed {
                 .enqueue(&NewDownloadJob {
                     acquirable_ref: r.name.clone(),
                     source: format!("magnet:?xt=urn:btih:{:0>40}", ids.len()),
-                    category: None,
+                    category: r.category.clone(),
                     incomplete_dir: Some("/dl/incomplete".into()),
                     complete_dir: Some("/dl/complete".into()),
                 })
                 .await
                 .expect("enqueue");
+            // Claimed within its own media queue, so a row an earlier test
+            // left queued in another type is not the one taken.
             if r.state != "queued" {
-                store.claim_next("e2e").await.expect("claim");
+                store
+                    .claim_next_in("e2e", job.queue())
+                    .await
+                    .expect("claim");
             }
             match r.state.as_str() {
                 "stalled" => store
@@ -481,6 +492,35 @@ mod seed {
                     .mark_complete(&job.id, &[format!("/dl/complete/{}.mkv", r.name)])
                     .await
                     .expect("complete"),
+                "set_aside" => {
+                    store
+                        .set_aside(
+                            &job.id,
+                            "No metadata or no peers for 30 minutes since the claim.",
+                            false,
+                            &skadi_store::SetAsidePolicy::default(),
+                        )
+                        .await
+                        .expect("set aside");
+                }
+                "gave_up" => {
+                    let policy = skadi_store::SetAsidePolicy::default();
+                    for _ in 1..policy.max_tries {
+                        store
+                            .set_aside(&job.id, "No peers.", false, &policy)
+                            .await
+                            .expect("set aside");
+                        store.resume(&job.id).await.expect("resume");
+                        store
+                            .claim_next_in("e2e", job.queue())
+                            .await
+                            .expect("claim");
+                    }
+                    store
+                        .set_aside(&job.id, "No peers.", false, &policy)
+                        .await
+                        .expect("stop");
+                }
                 _ => {}
             }
             if let Some((kind, target)) = r.target {

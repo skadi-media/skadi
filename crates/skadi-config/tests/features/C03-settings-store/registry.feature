@@ -46,6 +46,16 @@ Feature: Settings store — the config key registry and env seeding (C03)
       | cardigann_sync_enabled         | true                    | bool   |
       | worker.up_limit_bps            | 500000                  | u64    |
       | worker.lease_secs              | 120                     | u64    |
+      | worker.slots_movie             | 2                       | u64    |
+      | worker.slots_tv                | 4                       | u64    |
+      | worker.slots_audiobook         | 2                       | u64    |
+      | worker.set_aside_unstarted_mins | 30                     | u64    |
+      | worker.set_aside_stalled_mins  | 120                     | u64    |
+      | worker.set_aside_wait_mins     | 60                      | u64    |
+      | worker.set_aside_tries         | 5                       | u64    |
+      | worker.buffer_share_movie_gb   | 30                      | string |
+      | worker.buffer_share_tv_gb      | 50                      | string |
+      | worker.buffer_share_audiobook_gb | 20                    | string |
 
   @C03 @passing
   Scenario: an unregistered key has no default

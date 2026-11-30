@@ -689,6 +689,7 @@ async fn activity(
                 DownloadJobStatus::Downloading,
                 DownloadJobStatus::Paused,
                 DownloadJobStatus::BufferTooSmall,
+                DownloadJobStatus::SetAside,
                 DownloadJobStatus::Stalled,
             ])
             .await
@@ -740,6 +741,7 @@ async fn activity_retry(
                 DownloadJobStatus::Downloading,
                 DownloadJobStatus::Paused,
                 DownloadJobStatus::BufferTooSmall,
+                DownloadJobStatus::SetAside,
                 DownloadJobStatus::Stalled,
             ])
             .await?;
@@ -901,13 +903,42 @@ async fn worker_status(
 /// `GET /downloads/vpn` — gluetun tunnel state + exit IP/location (SKADI-T-0292).
 /// Read-only: the VPN is always-on, with gluetun's firewall as the structural
 /// kill-switch — there's deliberately no control to disable it.
-/// The hot-reloadable worker settings (SKADI-T-0291): bandwidth caps, the active-
-/// download cap, and seed policy. Persisted to the shared config plane; the worker
-/// re-reads + applies them within a tick — no restart. `0` ⇒ unlimited on an axis.
+/// The hot-reloadable worker settings (SKADI-T-0291): bandwidth caps, the
+/// download slots per media type, and seed policy. Persisted to the shared
+/// config plane; the worker re-reads + applies them within a tick — no restart.
+/// `0` ⇒ unlimited on a bandwidth or seed axis.
 #[derive(Serialize, Deserialize)]
 struct DownloadSettingsDto {
-    /// Max simultaneous active downloads (`0` ⇒ unlimited).
-    max_active: u64,
+    /// Download slots per media type (SKADI-T-0787): the most downloads of
+    /// that type at once, kept for it. `0` gives the type no slots. On a write,
+    /// a slot field left out keeps its stored value.
+    #[serde(default)]
+    slots_movie: Option<u64>,
+    #[serde(default)]
+    slots_tv: Option<u64>,
+    #[serde(default)]
+    slots_audiobook: Option<u64>,
+    /// The sum of the slots: the most downloads at once. Read-only: it
+    /// replaces the single `max_active` cap, and a write ignores it.
+    #[serde(default)]
+    slots_total: u64,
+    /// The share of the download buffer of each media type, in GB
+    /// (SKADI-T-0788). `0` is no cap for the type. On a write, a share left out
+    /// keeps its stored value; a negative one is a `400`.
+    #[serde(default)]
+    buffer_share_movie_gb: Option<f64>,
+    #[serde(default)]
+    buffer_share_tv_gb: Option<f64>,
+    #[serde(default)]
+    buffer_share_audiobook_gb: Option<f64>,
+    /// The sum of the shares, in GB. Read-only: a write ignores it.
+    #[serde(default)]
+    buffer_share_total_gb: f64,
+    /// Where each share is set (SKADI-T-0791), by type (`movie`, `tv`,
+    /// `audiobook`): `env` (the worker's environment, which wins at each
+    /// worker start), `runtime` (these settings) or `default`. Read-only.
+    #[serde(default)]
+    buffer_share_set_in: std::collections::BTreeMap<String, String>,
     /// Global download cap, bytes/sec (`0` ⇒ unlimited).
     down_limit_bps: u64,
     /// Global upload cap, bytes/sec (`0` ⇒ unlimited).
@@ -929,8 +960,30 @@ async fn download_settings(
         .as_ref()
         .ok_or_else(|| ApiError(skadi_core::AppError::Internal("no store configured".into())))?;
     let view = crate::load_config_view(store).await?;
+    let slots = skadi_config::DownloadSlots::from_view(&view).unwrap_or_default();
+    let shares = skadi_config::BufferShares::from_view(&view).unwrap_or_default();
+    let mut set_in = std::collections::BTreeMap::new();
+    for (queue, key) in ["movie", "tv", "audiobook"]
+        .into_iter()
+        .zip(skadi_config::BufferShares::KEYS)
+    {
+        use skadi_store::ConfigRepo;
+        let source = match store.get_config(key).await? {
+            Some(e) => e.source.as_str(),
+            None => "default",
+        };
+        set_in.insert(queue.to_string(), source.to_string());
+    }
     let dto = DownloadSettingsDto {
-        max_active: view.get_u64("worker.max_active").unwrap_or(0),
+        buffer_share_set_in: set_in,
+        buffer_share_movie_gb: Some(shares.movie_gb),
+        buffer_share_tv_gb: Some(shares.tv_gb),
+        buffer_share_audiobook_gb: Some(shares.audiobook_gb),
+        buffer_share_total_gb: shares.total_gb(),
+        slots_movie: Some(slots.movie),
+        slots_tv: Some(slots.tv),
+        slots_audiobook: Some(slots.audiobook),
+        slots_total: slots.total(),
         down_limit_bps: view.get_u64("worker.down_limit_bps").unwrap_or(0),
         up_limit_bps: view.get_u64("worker.up_limit_bps").unwrap_or(0),
         seed_ratio: view
@@ -963,8 +1016,39 @@ async fn set_download_settings(
     } else {
         "stop"
     };
-    let pairs: [(&str, String); 6] = [
-        ("worker.max_active", dto.max_active.to_string()),
+    let [movie_share, tv_share, audiobook_share] = skadi_config::BufferShares::KEYS;
+    let shares = [
+        (movie_share, dto.buffer_share_movie_gb),
+        (tv_share, dto.buffer_share_tv_gb),
+        (audiobook_share, dto.buffer_share_audiobook_gb),
+    ];
+    // Check every share before writing anything, so a bad one changes nothing.
+    for (key, value) in shares {
+        if let Some(v) = value {
+            skadi_config::validate_write(key, &v.to_string())
+                .map_err(|e| ApiError(skadi_core::AppError::Validation(e.to_string())))?;
+        }
+    }
+    for (key, value) in shares {
+        if let Some(v) = value {
+            store
+                .set_config(key, &v.to_string(), ConfigSource::Runtime)
+                .await?;
+        }
+    }
+    let [movie_key, tv_key, audiobook_key] = skadi_config::DownloadSlots::KEYS;
+    for (key, value) in [
+        (movie_key, dto.slots_movie),
+        (tv_key, dto.slots_tv),
+        (audiobook_key, dto.slots_audiobook),
+    ] {
+        if let Some(v) = value {
+            store
+                .set_config(key, &v.to_string(), ConfigSource::Runtime)
+                .await?;
+        }
+    }
+    let pairs: [(&str, String); 5] = [
         ("worker.down_limit_bps", dto.down_limit_bps.to_string()),
         ("worker.up_limit_bps", dto.up_limit_bps.to_string()),
         ("worker.seed_ratio", format!("{}", dto.seed_ratio)),
@@ -1300,9 +1384,19 @@ struct DownloadDto {
     /// Claim priority (SKADI-T-0692): queued rows are claimed highest first,
     /// then oldest first. 0 unless the operator moved or set it.
     priority: i32,
-    /// 1-based place in the claim order, on `queued` rows only: 1 is the next
-    /// row the worker claims when a slot frees.
+    /// 1-based place in the claim order of its media queue, on `queued` rows
+    /// only: 1 is the next row of that type the worker claims when one of the
+    /// type's slots frees (SKADI-T-0692, per type since SKADI-T-0791).
     queue_position: Option<usize>,
+    /// The media queue of the row (SKADI-T-0787): `movie`, `tv` or
+    /// `audiobook`.
+    queue: &'static str,
+    /// Set-asides in a row without progress (SKADI-T-0789); 0 when never set
+    /// aside.
+    set_aside_count: i32,
+    /// When a `set_aside` row goes back in the queue (RFC 3339); `None`
+    /// otherwise.
+    retry_after: Option<String>,
     /// The manual import this row offers (SKADI-T-0689): set only on a finished
     /// (`seeding`) transfer whose grab target is known and whose files make one
     /// path to scan. Its fields are what `POST /downloads/import[/preview]` takes.
@@ -1444,6 +1538,7 @@ async fn downloads(
             DownloadJobStatus::Downloading,
             DownloadJobStatus::Paused,
             DownloadJobStatus::BufferTooSmall,
+            DownloadJobStatus::SetAside,
             DownloadJobStatus::Stalled,
             DownloadJobStatus::Completed,
         ])
@@ -1497,7 +1592,9 @@ async fn downloads(
     let rank = |s: DownloadJobStatus| match s {
         DownloadJobStatus::Downloading => 0u8,
         DownloadJobStatus::Stalled => 1,
-        DownloadJobStatus::Paused | DownloadJobStatus::BufferTooSmall => 2,
+        DownloadJobStatus::Paused
+        | DownloadJobStatus::BufferTooSmall
+        | DownloadJobStatus::SetAside => 2,
         DownloadJobStatus::Queued => 3,
         DownloadJobStatus::Error => 4,
         _ => 5,
@@ -1509,8 +1606,11 @@ async fn downloads(
             .cmp(&rank(b.status))
             .then_with(|| {
                 if a.status == DownloadJobStatus::Queued && b.status == DownloadJobStatus::Queued {
+                    // The claim order: `queued_at` after the priority
+                    // (SKADI-T-0789), then the age.
                     b.priority
                         .cmp(&a.priority)
+                        .then(a.queued_at.cmp(&b.queued_at))
                         .then(a.created_at.cmp(&b.created_at))
                 } else {
                     std::cmp::Ordering::Equal
@@ -1523,14 +1623,18 @@ async fn downloads(
                     .cmp(b.info_hash.as_deref().unwrap_or(&b.id))
             })
     });
-    // Positions over the whole queue, before paging.
+    // Positions in each media queue, before paging (SKADI-T-0791): each type
+    // is claimed on its own, so a row's place counts only rows of its type.
     let mut positions: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (i, j) in jobs
+    let mut next_in: std::collections::HashMap<skadi_store::MediaQueue, usize> =
+        std::collections::HashMap::new();
+    for j in jobs
         .iter()
         .filter(|j| j.status == DownloadJobStatus::Queued)
-        .enumerate()
     {
-        positions.insert(j.id.clone(), i + 1);
+        let n = next_in.entry(j.queue()).or_insert(0);
+        *n += 1;
+        positions.insert(j.id.clone(), *n);
     }
     let total = jobs.len();
     let jobs: Vec<skadi_store::DownloadJob> = jobs
@@ -1561,6 +1665,11 @@ async fn downloads(
                 import,
                 priority: j.priority,
                 queue_position: positions.get(&j.id).copied(),
+                queue: j.queue().as_str(),
+                set_aside_count: j.set_aside_count,
+                retry_after: j
+                    .retry_after
+                    .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
                 id: j.id,
                 acquirable_ref: j.acquirable_ref,
                 info_hash: j.info_hash,
@@ -1656,7 +1765,7 @@ struct PriorityRequest {
 /// order (SKADI-T-0692). `{"priority": n}` sets the value (any status: a paused
 /// row keeps it for its resume); `{"move": "up" | "down" | "top"}` moves a
 /// `queued` row one place, or to the front, so it is the next claimed when a
-/// `worker.max_active` slot frees. `200 {id, status, priority}`; `400` for a
+/// slot of its media queue frees (SKADI-T-0787). `200 {id, status, priority}`; `400` for a
 /// body with neither or both, or an unknown move; `404` no such row; `409
 /// {error: "not_queued"}` for a move of a row that is not waiting in the queue.
 /// Admin only, like the rest of `/downloads` (`household::path_allowed`).

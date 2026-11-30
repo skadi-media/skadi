@@ -21,9 +21,10 @@
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use diesel::{Connection, PgConnection, RunQueryDsl};
 use skadi_store::{
-    ConfigRepo, ConfigSource, DomainState, DomainStateRepo, LibraryCheckChange,
+    ConfigRepo, ConfigSource, DomainState, DomainStateRepo, DownloadJobRepo, LibraryCheckChange,
     LibraryCheckOutcome, LibraryCheckRepo, LibraryCheckRun, LibraryFileRepo, LibraryFileStat,
-    ProbeState, StorageProbeRepo, Store,
+    MediaQueue, NewDownloadJob, ProbeState, SetAsideOutcome, SetAsidePolicy, StorageProbeRepo,
+    Store,
 };
 
 fn unique_sqlite_url() -> String {
@@ -835,6 +836,181 @@ async fn assert_library_check_contract(store: &Store, label: &str) {
     );
 }
 
+/// The download queue per media type (SKADI-T-0787): each queue is claimed on
+/// its own, in priority then age order, with a full queue, an empty queue and
+/// mixed rows, and a row with no type in the film queue.
+async fn assert_download_queue_contract(store: &Store, label: &str) {
+    let mut ids = std::collections::HashMap::new();
+    for (name, category, priority) in [
+        ("tv-a", Some("5000"), 0),
+        ("film-a", Some("2000"), 0),
+        ("tv-b", Some("5040"), 2),
+        ("untyped", None, 0),
+        ("tv-c", Some("5000"), 0),
+    ] {
+        let job = store
+            .enqueue(&NewDownloadJob {
+                acquirable_ref: name.into(),
+                source: format!("magnet:?{name}"),
+                category: category.map(str::to_string),
+                incomplete_dir: None,
+                complete_dir: None,
+            })
+            .await
+            .unwrap();
+        if priority != 0 {
+            store
+                .set_download_priority(&job.id, priority)
+                .await
+                .unwrap();
+        }
+        ids.insert(name, job.id);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let next = |q| async move {
+        store
+            .claim_next_in("w", q)
+            .await
+            .unwrap()
+            .map(|j| j.acquirable_ref)
+    };
+    assert_eq!(
+        next(MediaQueue::Audiobook).await,
+        None,
+        "{label}: empty queue"
+    );
+    assert_eq!(
+        next(MediaQueue::Tv).await.as_deref(),
+        Some("tv-b"),
+        "{label}"
+    );
+    assert_eq!(
+        next(MediaQueue::Tv).await.as_deref(),
+        Some("tv-a"),
+        "{label}"
+    );
+    assert_eq!(
+        next(MediaQueue::Movie).await.as_deref(),
+        Some("film-a"),
+        "{label}"
+    );
+    assert_eq!(
+        next(MediaQueue::Movie).await.as_deref(),
+        Some("untyped"),
+        "{label}"
+    );
+    assert_eq!(
+        next(MediaQueue::Movie).await,
+        None,
+        "{label}: films drained"
+    );
+    assert_eq!(
+        store.count_active_in(MediaQueue::Tv).await.unwrap(),
+        2,
+        "{label}"
+    );
+    assert_eq!(
+        store.count_active_in(MediaQueue::Movie).await.unwrap(),
+        2,
+        "{label}"
+    );
+    let released = store
+        .release_active_beyond_in(MediaQueue::Tv, 1)
+        .await
+        .unwrap();
+    assert_eq!(released.len(), 1, "{label}");
+    assert_eq!(
+        released[0].acquirable_ref, "tv-a",
+        "{label}: last in order goes"
+    );
+    assert_eq!(
+        store.count_active_in(MediaQueue::Movie).await.unwrap(),
+        2,
+        "{label}"
+    );
+    assert_eq!(
+        next(MediaQueue::Tv).await.as_deref(),
+        Some("tv-a"),
+        "{label}"
+    );
+    assert_eq!(
+        next(MediaQueue::Tv).await.as_deref(),
+        Some("tv-c"),
+        "{label}"
+    );
+}
+
+/// The set-aside (SKADI-T-0789) on both backends: a set-aside row is not
+/// claimed until it is due, and comes back behind the rows already queued.
+async fn assert_set_aside_contract(store: &Store, label: &str) {
+    let mut ids = Vec::new();
+    for name in ["book-dead", "book-b", "book-c"] {
+        let job = store
+            .enqueue(&NewDownloadJob {
+                acquirable_ref: name.into(),
+                source: format!("magnet:?{name}"),
+                category: Some("3030".into()),
+                incomplete_dir: None,
+                complete_dir: None,
+            })
+            .await
+            .unwrap();
+        ids.push(job.id);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let first = store
+        .claim_next_in("w", MediaQueue::Audiobook)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.acquirable_ref, "book-dead", "{label}");
+    // A long wait: not due.
+    let out = store
+        .set_aside(&ids[0], "No peers.", false, &SetAsidePolicy::default())
+        .await
+        .unwrap();
+    assert!(
+        matches!(out, SetAsideOutcome::SetAside { count: 1, .. }),
+        "{label}: {out:?}"
+    );
+    assert!(
+        store.return_due_set_asides().await.unwrap().is_empty(),
+        "{label}"
+    );
+    assert_eq!(
+        store.count_active_in(MediaQueue::Audiobook).await.unwrap(),
+        0,
+        "{label}"
+    );
+    // Due at once: back behind b and c.
+    store.resume(&ids[0]).await.unwrap();
+    store
+        .claim_next_in("w", MediaQueue::Audiobook)
+        .await
+        .unwrap()
+        .unwrap();
+    let due = SetAsidePolicy {
+        wait_secs: 0,
+        ..SetAsidePolicy::default()
+    };
+    store
+        .set_aside(&ids[0], "No peers.", false, &due)
+        .await
+        .unwrap();
+    let back = store.return_due_set_asides().await.unwrap();
+    assert_eq!(back.len(), 1, "{label}");
+    assert_eq!(back[0].set_aside_count, 2, "{label}");
+    let mut order = Vec::new();
+    while let Some(j) = store
+        .claim_next_in("w", MediaQueue::Audiobook)
+        .await
+        .unwrap()
+    {
+        order.push(j.acquirable_ref);
+    }
+    assert_eq!(order, ["book-b", "book-c", "book-dead"], "{label}");
+}
+
 #[tokio::test]
 async fn backends_behave_identically() {
     let backends = backends();
@@ -847,5 +1023,7 @@ async fn backends_behave_identically() {
         assert_library_files_contract(&store, label).await;
         assert_storage_probe_contract(&store, label).await;
         assert_library_check_contract(&store, label).await;
+        assert_download_queue_contract(&store, label).await;
+        assert_set_aside_contract(&store, label).await;
     }
 }

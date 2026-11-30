@@ -92,7 +92,8 @@ hmac = "0.12"
 # (SKADI-I-0015): write-once schema/queries over a `DualConnection`, run behind
 # `spawn_blocking` to keep the repos' async surface. It pins diesel 2.3 +
 # `returning_clauses_for_sqlite_3_35`; diesel-async/bb8 are gone.
-diesel = { version = "2.3", features = ["sqlite", "postgres", "chrono", "uuid", "serde_json", "returning_clauses_for_sqlite_3_35"] }
+# `64-column-tables`: `downloads` has more than 32 columns since SKADI-T-0789.
+diesel = { version = "2.3", features = ["sqlite", "postgres", "chrono", "uuid", "serde_json", "returning_clauses_for_sqlite_3_35", "64-column-tables"] }
 diesel_migrations = "2.3"
 # Published crate (collapses the dual-backend boilerplate; SKADI-I-0015). For
 # local co-development against the sibling checkout, override with a patch:

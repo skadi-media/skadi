@@ -5,6 +5,10 @@
 //!   items the check set to Missing, newest first.
 //! - `POST /library/check/run`: run the check now for every domain, and answer
 //!   what it changed.
+//! - `GET /library/check/orphans`: the files in the library that no row holds,
+//!   each with the item it matches or "no match" (SKADI-T-0793).
+//! - `POST /library/check/orphans/confirm`: import the named files, or every
+//!   matched one, at the paths where they are.
 //!
 //! Admin only. `household::path_allowed` refuses every path it does not name
 //! to a non-admin, and it names neither of these.
@@ -29,6 +33,8 @@ pub fn library_check_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/library/check", get(overview))
         .route("/library/check/run", post(run_now))
+        .route("/library/check/orphans", get(orphans))
+        .route("/library/check/orphans/confirm", post(confirm))
 }
 
 fn store(state: &AppState) -> Result<&Store, ApiError> {
@@ -221,4 +227,127 @@ async fn run_now(
             .map(CheckReportDto::from_report)
             .collect(),
     }))
+}
+
+/// `GET /library/check/orphans`.
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanFindingsDto {
+    /// One per file, or per audiobook folder, in kind then path order.
+    pub findings: Vec<OrphanFindingDto>,
+}
+
+/// A file in the library that no row holds.
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanFindingDto {
+    /// `movie`, `series` or `audiobook`.
+    pub kind: String,
+    /// The file to confirm. For an audiobook of many files, the first.
+    pub path: String,
+    /// Every file of the finding, `path` first.
+    pub files: Vec<String>,
+    pub size_bytes: i64,
+    /// When the storage pass first met it (RFC 3339).
+    pub first_seen: String,
+    /// The item it matches. `null` = no match; `why` says why.
+    pub matched: Option<OrphanMatchDto>,
+    pub why: Option<String>,
+}
+
+/// The item a file matches.
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanMatchDto {
+    /// The episodes or edition it would be the file of.
+    pub acquirable_refs: Vec<String>,
+    pub label: String,
+    /// Where the library's naming would put it. An import keeps the file
+    /// where it is.
+    pub naming_path: String,
+    /// The naming path is not where the file is.
+    pub naming_differs: bool,
+    /// E.g. `anime series`.
+    pub detail: Option<String>,
+}
+
+async fn orphans(State(state): State<Arc<AppState>>) -> Result<Json<OrphanFindingsDto>, ApiError> {
+    store(&state)?;
+    let findings = skadi_library_scan::orphans::findings()
+        .await
+        .into_iter()
+        .map(|f| {
+            let differs = f.naming_differs();
+            OrphanFindingDto {
+                kind: f.kind,
+                path: f.path,
+                files: f.files,
+                size_bytes: f.size_bytes,
+                first_seen: f.first_seen.to_rfc3339(),
+                matched: f.item.map(|i| OrphanMatchDto {
+                    acquirable_refs: i.acquirable_refs,
+                    label: i.label,
+                    naming_path: i.naming_path.to_string_lossy().into_owned(),
+                    naming_differs: differs,
+                    detail: i.detail,
+                }),
+                why: f.why,
+            }
+        })
+        .collect();
+    Ok(Json(OrphanFindingsDto { findings }))
+}
+
+/// Body of `POST /library/check/orphans/confirm`: the paths to import, or
+/// `all` for every matched file.
+#[derive(Deserialize, Default)]
+struct ConfirmBody {
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+/// `POST /library/check/orphans/confirm`.
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanConfirmAnswer {
+    pub results: Vec<OrphanConfirmDto>,
+}
+
+/// What a confirm did with one path.
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanConfirmDto {
+    pub path: String,
+    /// Imported at this path now.
+    pub imported: bool,
+    pub label: Option<String>,
+    /// Why it was not imported.
+    pub reason: Option<String>,
+}
+
+async fn confirm(
+    State(state): State<Arc<AppState>>,
+    member: Option<axum::Extension<crate::household::Member>>,
+    Json(body): Json<ConfirmBody>,
+) -> Result<Json<OrphanConfirmAnswer>, ApiError> {
+    store(&state)?;
+    if body.paths.is_empty() && !body.all {
+        return Err(ApiError(AppError::Validation(
+            "name the paths to import, or send all: true".into(),
+        )));
+    }
+    let by = crate::household::member_or_admin(member).name;
+    let results = skadi_library_scan::orphans::confirm(&body.paths, body.all, &by)
+        .await
+        .into_iter()
+        .map(|r| OrphanConfirmDto {
+            path: r.path,
+            imported: r.imported,
+            label: r.label,
+            reason: r.reason,
+        })
+        .collect();
+    Ok(Json(OrphanConfirmAnswer { results }))
 }

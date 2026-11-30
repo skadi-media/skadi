@@ -85,6 +85,22 @@ impl StorageSource for BookStorageSource {
             })
             .await
     }
+
+    async fn match_orphans(
+        &self,
+        folder: &std::path::Path,
+        paths: &[std::path::PathBuf],
+    ) -> Result<Vec<skadi_library_scan::storage::OrphanMatch>> {
+        crate::orphans::match_orphans(&self.store, folder, paths).await
+    }
+
+    async fn import_orphan(
+        &self,
+        folder: &std::path::Path,
+        path: &std::path::Path,
+    ) -> Result<skadi_library_scan::storage::ImportedOrphan> {
+        crate::orphans::import_orphan(&self.store, folder, path).await
+    }
 }
 
 /// The library check's clear of one audiobook edition (SKADI-T-0792): Missing,

@@ -18,6 +18,7 @@
 //! share.
 
 pub mod check;
+pub mod orphans;
 pub mod probe;
 pub mod storage;
 

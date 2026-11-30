@@ -633,6 +633,77 @@ fn prune_empty_ancestors(start: &Path) {
     }
 }
 
+/// Import a file **in place** as the file of an edition that has none
+/// (SKADI-T-0793): `Imported` at the path where it is, no copy, move or
+/// rename, even when the naming path differs. The library check's mode of the
+/// in-place import: the placement is [`Placement::InPlace`] and touches nothing.
+///
+/// Refuses a file that is not a video or is under the size floor, and an
+/// edition that has a file, is imported, or has a download in flight.
+pub async fn adopt_edition_in_place(
+    repo: &dyn MoviesRepo,
+    edition_id: skadi_core::MovieEditionId,
+    path: &Path,
+) -> Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if !is_video(path) || is_sample(name) {
+        return Err(AppError::Validation(format!(
+            "{}: not a film video file",
+            path.display()
+        )));
+    }
+    let len = std::fs::metadata(path)
+        .map_err(|e| AppError::Validation(format!("{}: {e}", path.display())))?
+        .len();
+    if len < MIN_VIDEO_BYTES {
+        return Err(AppError::Validation(format!(
+            "{}: below the {} MiB size floor",
+            path.display(),
+            MIN_VIDEO_BYTES / (1024 * 1024)
+        )));
+    }
+    let edition = repo
+        .get_edition(edition_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("edition {edition_id}")))?;
+    if edition.file.is_some() {
+        return Err(AppError::Validation(
+            "the edition has a file already".into(),
+        ));
+    }
+    match edition.status {
+        AcquisitionStatus::Imported { .. } | AcquisitionStatus::Cutoff => {
+            return Err(AppError::Validation(
+                "the edition is imported already".into(),
+            ));
+        }
+        AcquisitionStatus::Snatched { .. } | AcquisitionStatus::Downloading { .. } => {
+            return Err(AppError::Validation(
+                "the edition has a download in flight".into(),
+            ));
+        }
+        _ => {}
+    }
+    let quality = quality_of(name, &default_definitions())
+        .0
+        .unwrap_or(skadi_quality::UNKNOWN_QUALITY_ID);
+    repo.set_edition_status(
+        edition_id,
+        AcquisitionStatus::Imported {
+            file: FileRef {
+                path: path.to_path_buf(),
+            },
+            quality,
+            score: 0,
+            at: Utc::now(),
+        },
+    )
+    .await
+}
+
 /// Import one confirmed item: sync metadata for `tmdb`, restructure the file at
 /// `path` into the canonical layout under `root_folder` (see
 /// [`restructure_into`]), and create the movie + a Theatrical edition in

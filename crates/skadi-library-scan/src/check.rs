@@ -195,6 +195,11 @@ pub async fn check_all(started_by: &str) -> Vec<CheckReport> {
     run_each(list, started_by).await
 }
 
+/// The registered domains, in name order.
+pub(crate) fn registered() -> Vec<Arc<StorageSweepWorker>> {
+    targets().values().cloned().collect()
+}
+
 /// Run the check now for the one registered domain of this worker name, e.g.
 /// `movies-storage-sweep`. `None` = no such domain.
 pub async fn check_named(name: &str, started_by: &str) -> Option<CheckReport> {

@@ -232,6 +232,25 @@ pub struct DownloadJob {
     pub queued_at: Option<DateTime<Utc>>,
 }
 
+/// How the reason of a download stopped for good after its last set-aside
+/// begins (SKADI-T-0789): "Stopped after 5 tries with no progress. …".
+pub const NO_PROGRESS_STOP: &str = "Stopped after ";
+
+impl DownloadJob {
+    /// Whether the worker stopped this download for good after its last
+    /// set-aside (SKADI-T-0790): `error`, set aside before, and the stop's
+    /// reason. Any other `error` is a plain failure.
+    #[must_use]
+    pub fn stopped_for_no_progress(&self) -> bool {
+        self.status == DownloadJobStatus::Error
+            && self.set_aside_count > 0
+            && self
+                .error
+                .as_deref()
+                .is_some_and(|e| e.starts_with(NO_PROGRESS_STOP))
+    }
+}
+
 /// What [`set_aside`](DownloadJobRepo::set_aside) did to a row (SKADI-T-0789).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetAsideOutcome {
@@ -1324,7 +1343,7 @@ impl DownloadJobRepo for Store {
             let (status, error, retry_after) = if stop {
                 (
                     DownloadJobStatus::Error,
-                    format!("Stopped after {count} tries with no progress. Last try: {reason}"),
+                    format!("{NO_PROGRESS_STOP}{count} tries with no progress. Last try: {reason}"),
                     None,
                 )
             } else {

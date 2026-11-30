@@ -209,6 +209,11 @@ impl Downloader for DbDownloader {
             DownloadJobStatus::Completed | DownloadJobStatus::Seeded => DownloadStatus::Completed {
                 files: job.files.into_iter().map(PathBuf::from).collect(),
             },
+            // Stopped for good after its last set-aside (SKADI-T-0790): the
+            // hunter's give-up path, as when its own stall clock gives up.
+            DownloadJobStatus::Error if job.stopped_for_no_progress() => DownloadStatus::GaveUp {
+                reason: job.error.unwrap_or_default(),
+            },
             DownloadJobStatus::Error => DownloadStatus::Failed {
                 reason: job.error.unwrap_or_else(|| "download error".into()),
             },
@@ -404,6 +409,89 @@ mod tests {
         assert!(matches!(
             dl.status(&handle).await.unwrap(),
             DownloadStatus::Downloading { .. }
+        ));
+    }
+
+    /// SKADI-T-0790: the hunter reads a download in the queue or set aside as
+    /// waiting (its clocks hold), one held for buffer room as paused, one in a
+    /// slot as started, and one stopped after its last set-aside as given up,
+    /// apart from a plain failure.
+    #[tokio::test]
+    async fn only_slot_time_is_live_and_the_last_set_aside_is_a_give_up() {
+        use skadi_store::SetAsidePolicy;
+        let store = temp_store().await;
+        let dl = DbDownloader::new(
+            DownloaderId::new(),
+            Arc::new(store.clone()),
+            "/i".into(),
+            "/c".into(),
+        );
+        let handle = dl
+            .add(&magnet_release("No Seeds"), &Category(3030))
+            .await
+            .unwrap();
+        let id = handle.native_id.clone();
+        assert_eq!(dl.status(&handle).await.unwrap(), DownloadStatus::Waiting);
+        let policy = SetAsidePolicy::default();
+        for _ in 0..4 {
+            store.claim_next("w").await.unwrap().unwrap();
+            assert_eq!(
+                dl.status(&handle).await.unwrap(),
+                DownloadStatus::Queued,
+                "claimed: in a slot, preparing"
+            );
+            store
+                .set_aside(&id, "No peers.", false, &policy)
+                .await
+                .unwrap();
+            assert_eq!(
+                dl.status(&handle).await.unwrap(),
+                DownloadStatus::Waiting,
+                "set aside: held"
+            );
+            store.resume(&id).await.unwrap();
+            assert_eq!(dl.status(&handle).await.unwrap(), DownloadStatus::Waiting);
+        }
+        store.claim_next("w").await.unwrap().unwrap();
+        store
+            .set_aside(&id, "No peers.", false, &policy)
+            .await
+            .unwrap();
+        match dl.status(&handle).await.unwrap() {
+            DownloadStatus::GaveUp { reason } => {
+                assert!(reason.starts_with("Stopped after 5 tries"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // A plain failure is not a give-up.
+        let other = dl
+            .add(&magnet_release("Bad Torrent"), &Category(2000))
+            .await
+            .unwrap();
+        store.claim_next("w").await.unwrap().unwrap();
+        store
+            .mark_error(&other.native_id, "add failed: bad torrent")
+            .await
+            .unwrap();
+        assert!(matches!(
+            dl.status(&other).await.unwrap(),
+            DownloadStatus::Failed { .. }
+        ));
+
+        // Held for buffer room: paused, never a give-up.
+        let big = dl
+            .add(&magnet_release("Too Big"), &Category(5000))
+            .await
+            .unwrap();
+        store.claim_next("w").await.unwrap().unwrap();
+        store
+            .mark_buffer_too_small(&big.native_id, "Too big.")
+            .await
+            .unwrap();
+        assert!(matches!(
+            dl.status(&big).await.unwrap(),
+            DownloadStatus::Paused { .. }
         ));
     }
 

@@ -33,9 +33,17 @@ download of its type at once, and it comes back later.
   again without progress: 1, 2, 4, 8 hours.
 - A try that fetched data starts the count again.
 - The 5th set-aside in a row stops it for good, with the reason on the row
-  (`worker.set_aside_tries`).
+  (`worker.set_aside_tries`). Skadi then gives up on the release as when its
+  stall clock does: the transfer and its data go, the release is blocklisted
+  and the item is searched again.
 - The data already fetched stays on disk for the next try.
 
 Progress is any byte fetched, not a speed: a slow download that keeps
 fetching is never set aside. The time the client spends checking the files it
 has does not count.
+
+## Giving up on a release
+
+Skadi's stall clock and its lifetime cap count only the time a download holds
+a slot. Time waiting in the queue, set aside, or held for buffer room does not
+count. A download held as `buffer_too_small` is never given up on.

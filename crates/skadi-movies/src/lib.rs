@@ -19,6 +19,7 @@ pub mod module;
 pub mod movie;
 pub mod naming;
 pub mod nfo;
+pub mod orphans;
 pub mod refresh;
 pub mod repo;
 pub mod schema;

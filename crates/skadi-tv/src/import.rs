@@ -400,7 +400,7 @@ pub struct CommitOutcome {
 
 /// A minimal completed-download stand-in for the matcher (it ignores everything
 /// but the source path on a library-import call).
-fn import_completed() -> CompletedDownload {
+pub(crate) fn import_completed() -> CompletedDownload {
     CompletedDownload {
         handle: DownloadHandle {
             native_id: "library-import".into(),
@@ -678,6 +678,58 @@ async fn place_and_mark(
         (Some(p), _) => MarkOutcome::Placed(p),
         (None, _) => MarkOutcome::AdoptedDest,
     })
+}
+
+/// Import a file **in place** (SKADI-T-0793): record `path` as the file of
+/// `ep_id` at the path where it is, with no copy, move or rename, even when the
+/// naming path differs. The library check's mode of the in-place path above:
+/// [`place_and_mark`] with the destination set to the source, so the placement
+/// is [`Placement::InPlace`] and touches nothing on disk.
+///
+/// The same refusals as a library import: not a video, under the size floor,
+/// an episode already imported, or one with a download in flight.
+pub async fn adopt_in_place(
+    repo: &dyn TvRepo,
+    path: &Path,
+    ep_id: EpisodeId,
+    quality: Option<QualityId>,
+) -> Result<()> {
+    if !is_video(path) {
+        return Err(AppError::Validation(format!(
+            "{}: not a recognized video file",
+            path.display()
+        )));
+    }
+    let len = std::fs::metadata(path)
+        .map_err(|e| AppError::Validation(format!("{}: {e}", path.display())))?
+        .len();
+    if len < MIN_VIDEO_BYTES {
+        return Err(AppError::Validation(format!(
+            "{}: below the {} MiB size floor",
+            path.display(),
+            MIN_VIDEO_BYTES / (1024 * 1024)
+        )));
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let quality = quality
+        .or_else(|| quality_of(name, &default_definitions()).0)
+        .unwrap_or(skadi_quality::UNKNOWN_QUALITY_ID);
+    match place_and_mark(repo, path, path.to_path_buf(), ep_id, quality).await? {
+        MarkOutcome::Placed(Placement::InPlace) => Ok(()),
+        MarkOutcome::AlreadyImported => Err(AppError::Validation(
+            "the episode is imported already".into(),
+        )),
+        MarkOutcome::ActiveAcquisition => Err(AppError::Validation(
+            "the episode has a download in flight".into(),
+        )),
+        // The destination is the source: neither can happen.
+        MarkOutcome::Placed(Placement::Linked) | MarkOutcome::AdoptedDest => Err(
+            AppError::Internal("an in-place import placed a file elsewhere".into()),
+        ),
+    }
 }
 
 /// Import one file. With a manual `(season, episode)` override it places the file

@@ -28,6 +28,7 @@ pub mod matcher;
 pub mod metadata;
 pub mod module;
 pub mod naming;
+pub mod orphans;
 pub mod parts;
 pub mod prefer_m4b;
 pub mod refresh;

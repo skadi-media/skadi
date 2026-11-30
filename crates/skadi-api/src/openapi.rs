@@ -141,6 +141,18 @@ pub const ROUTES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "GET",
+        "/library/check/orphans",
+        "system",
+        "The files in the library that no item holds, each with the item it matches by the library's naming (and where that naming would put it) or why it matches nothing. Admin only",
+    ),
+    (
+        "POST",
+        "/library/check/orphans/confirm",
+        "system",
+        "Import the named files (`paths`), or every matched one (`all: true`), at the paths where they are: no copy, move or rename. Each is matched again first. Admin only",
+    ),
+    (
+        "GET",
         "/storage/probe",
         "system",
         "The piece probe of the storage host: state, reason, what is not set, the kind of credential. No secret. Admin only",
@@ -1253,6 +1265,12 @@ const RESPONSE_SCHEMAS: &[(&str, &str, &str)] = &[
     ("GET", "/storage/probe", "ProbeDto"),
     ("GET", "/library/check", "LibraryCheckOverview"),
     ("POST", "/library/check/run", "LibraryCheckRunAnswer"),
+    ("GET", "/library/check/orphans", "OrphanFindingsDto"),
+    (
+        "POST",
+        "/library/check/orphans/confirm",
+        "OrphanConfirmAnswer",
+    ),
     // The list adds sort keys to each book (SKADI-T-0737).
     ("GET", "/books", "ListedBook"),
     ("GET", "/books/{id}", "Book"),
@@ -1274,6 +1292,8 @@ fn builtin_schemas() -> Schemas {
     out.extend(schema_for::<crate::library_storage::ProbeDto>());
     out.extend(schema_for::<crate::library_check::LibraryCheckOverview>());
     out.extend(schema_for::<crate::library_check::LibraryCheckRunAnswer>());
+    out.extend(schema_for::<crate::library_check::OrphanFindingsDto>());
+    out.extend(schema_for::<crate::library_check::OrphanConfirmAnswer>());
     out
 }
 

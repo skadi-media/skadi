@@ -29,6 +29,37 @@ The check never deletes or moves a file.
 `GET /api/v1/library/check` gives the newest run of each kind and the items
 the check has set to Missing, newest first. Both calls are admin only.
 
+## Files with no item
+
+The storage pass also lists the media files in the library folders that no
+item holds. The check matches each one to its episode, film edition or
+audiobook edition by the library's own naming:
+
+- the series, film or book by its folder: a `{tmdb-…}`, `{tvdb-…}` or ASIN
+  tag, else its title and year;
+- the episode by the file name, else by the season folder and the number in
+  the name (an absolute number such as `004` in `Season_01` is S01E04, or the
+  episode with that absolute number);
+- the film edition by the folder below the film (`theatrical`, `extended`);
+- an audiobook by its folder: a book of many files is one entry.
+
+Only an item already in the library, with no file, is matched. The check
+creates no series, films or books.
+
+Each file is listed with the item it matches, or "no match" and why, and with
+the path the library's naming would give it. **Nothing is imported until an
+admin confirms it**, one file or all matched files. A confirmed file is
+imported at the path where it is: no copy, no move, no rename, even when the
+naming path differs. It gets its quality, its media info and its storage row,
+and leaves the list.
+
+- `GET /api/v1/library/check/orphans` lists them.
+- `POST /api/v1/library/check/orphans/confirm` with `{"paths": [...]}` or
+  `{"all": true}` imports them. Each file is matched again first.
+
+Files in the folders of `library.check.skip_folders` (default
+`audiobook/_review`) are neither listed nor imported.
+
 ## Safety
 
 A library that is not mounted looks like one where every file was deleted. So
@@ -52,6 +83,7 @@ run the check, and set it back.
 |---|---|---|
 | `library.check.unmonitor_gone` | `true` | Unmonitor an item whose file is gone. |
 | `library.check.max_gone_percent` | `10` | The most files, in percent, that may be gone in one run before the check refuses. |
+| `library.check.skip_folders` | `audiobook/_review` | Folders under the library root that the check skips, separated by commas. |
 
 Each change is logged (`library check: set to Missing`) with the item, the old
 path and the reason, and kept with its run.

@@ -101,6 +101,80 @@ pub trait StorageSource: Send + Sync {
         paths: &[PathBuf],
         unmonitor: bool,
     ) -> Result<Option<ClearedItem>>;
+
+    /// The library check, part 2 (SKADI-T-0793): match files under `folder`,
+    /// the domain's library folder, that no row holds, to the item each one
+    /// belongs to, by the library's own folder and file naming. One answer per
+    /// path, in order. Reads only; changes nothing.
+    ///
+    /// The default matches nothing: a domain that cannot match says so.
+    async fn match_orphans(&self, folder: &Path, paths: &[PathBuf]) -> Result<Vec<OrphanMatch>> {
+        let _ = folder;
+        Ok(paths
+            .iter()
+            .map(|_| OrphanMatch::none("this kind cannot be matched"))
+            .collect())
+    }
+
+    /// Import one matched file at the path where it is: no copy, no move, no
+    /// rename, even when the naming path differs. A person confirmed it. The
+    /// match is made again here; the row must still want a file. Answers the
+    /// files now held, for their storage rows.
+    async fn import_orphan(&self, folder: &Path, path: &Path) -> Result<ImportedOrphan> {
+        let _ = (folder, path);
+        Err(skadi_core::AppError::Validation(
+            "this kind cannot import a file in place".into(),
+        ))
+    }
+}
+
+/// What [`StorageSource::match_orphans`] found for one file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrphanMatch {
+    /// The item the file belongs to. `None` = no match, and `why` says why.
+    pub item: Option<MatchedItem>,
+    pub why: Option<String>,
+}
+
+impl OrphanMatch {
+    #[must_use]
+    pub fn none(why: impl Into<String>) -> Self {
+        Self {
+            item: None,
+            why: Some(why.into()),
+        }
+    }
+
+    #[must_use]
+    pub fn found(item: MatchedItem) -> Self {
+        Self {
+            item: Some(item),
+            why: None,
+        }
+    }
+}
+
+/// The item an orphan file matches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchedItem {
+    /// The episodes or edition the file would be the file of. Several for a
+    /// file of several episodes.
+    pub acquirable_refs: Vec<String>,
+    /// E.g. `Pluto S01E04`.
+    pub label: String,
+    /// Where the library's naming would put the file. Import keeps the file
+    /// where it is; this is shown so a difference can be seen.
+    pub naming_path: PathBuf,
+    /// More to know before confirming, e.g. `anime series`.
+    pub detail: Option<String>,
+}
+
+/// What [`StorageSource::import_orphan`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedOrphan {
+    pub label: String,
+    /// The files the item holds now, at the paths where they are.
+    pub files: Vec<PathBuf>,
 }
 
 /// What [`StorageSource::clear_gone`] changed.

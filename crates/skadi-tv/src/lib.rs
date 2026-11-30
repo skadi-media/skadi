@@ -20,6 +20,7 @@ pub mod metadata;
 pub mod module;
 pub mod monitor;
 pub mod naming;
+pub mod orphans;
 pub mod refresh;
 pub mod repo;
 pub mod scan;

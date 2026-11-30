@@ -356,6 +356,61 @@ fn restructure_book(
         .ok_or_else(|| AppError::Validation("audiobook has no audio files to place".into()))
 }
 
+/// Import a book's file **in place** as the file of an edition that has none
+/// (SKADI-T-0793): `Imported` at the path where it is, with no copy, move or
+/// rename, even when the naming path differs. For a folder of parts, `primary`
+/// is the first part; the others are found beside it, as for any book. The
+/// library check's mode of the in-place import: nothing on disk is touched.
+///
+/// Refuses a file that is not audio, and an edition that has a file, is
+/// imported, or has a download in flight.
+pub async fn adopt_book_in_place(
+    repo: &dyn AudiobooksRepo,
+    file_id: skadi_core::BookFileId,
+    primary: &Path,
+) -> Result<()> {
+    if !is_audio(primary) || !primary.is_file() {
+        return Err(AppError::Validation(format!(
+            "{}: not an audio file",
+            primary.display()
+        )));
+    }
+    let file = repo
+        .get_book_file(file_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("book edition {file_id}")))?;
+    if file.file.is_some() {
+        return Err(AppError::Validation(
+            "the edition has a file already".into(),
+        ));
+    }
+    match file.status {
+        AcquisitionStatus::Imported { .. } | AcquisitionStatus::Cutoff => {
+            return Err(AppError::Validation(
+                "the edition is imported already".into(),
+            ));
+        }
+        AcquisitionStatus::Snatched { .. } | AcquisitionStatus::Downloading { .. } => {
+            return Err(AppError::Validation(
+                "the edition has a download in flight".into(),
+            ));
+        }
+        _ => {}
+    }
+    repo.set_book_file_status(
+        file_id,
+        AcquisitionStatus::Imported {
+            file: FileRef {
+                path: primary.to_path_buf(),
+            },
+            quality: skadi_quality::audiobook::unknown_audiobook_id(),
+            score: 0,
+            at: chrono::Utc::now(),
+        },
+    )
+    .await
+}
+
 /// Import one confirmed item: build the [`Book`] from Audnexus for `asin`,
 /// restructure its audio file(s) into the canonical layout under `root_folder`
 /// (hardlink; in-place no-op when already canonical), and persist the book with

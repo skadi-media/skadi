@@ -532,6 +532,14 @@ pub const REGISTRY: &[ConfigKeySpec] = &[
         default: "10",
         tier: Tier::Tier1,
     },
+    // Folders the library check skips (SKADI-T-0793), relative to the library
+    // root, separated by commas: their files are neither listed nor imported.
+    ConfigKeySpec {
+        key: "library.check.skip_folders",
+        kind: ValueKind::String,
+        default: "audiobook/_review",
+        tier: Tier::Tier1,
+    },
     // The piece probe of the storage host over SSH (SKADI-T-0775). Off by
     // default; the credential is in the vault, not here.
     ConfigKeySpec {
@@ -919,6 +927,10 @@ pub const HELP: &[(&str, &str)] = &[
     (
         "library.check.unmonitor_gone",
         "When on, an item whose file is gone from disk is unmonitored when the library check sets it to Missing, so it is not searched again. A film is unmonitored only when none of its editions has a file left.",
+    ),
+    (
+        "library.check.skip_folders",
+        "Folders the library check skips, relative to the library root, separated by commas. Their files are neither listed for import nor imported.",
     ),
     (
         "library.check.max_gone_percent",

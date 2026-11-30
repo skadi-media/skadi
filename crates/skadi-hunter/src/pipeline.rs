@@ -2062,6 +2062,14 @@ pub async fn monitor(
                 // `FailureReason::DownloadFailed`.
                 return Err(AppError::Internal(format!("download failed: {reason}")));
             }
+            DownloadStatus::GaveUp { reason } => {
+                // The worker stopped it for good after tries with no progress
+                // (SKADI-T-0790). The same end as the stall clock's: drop the
+                // transfer and its data, then the caller blocklists the release
+                // and the item is searched again.
+                cancel_transfer(state, downloaders).await;
+                return Err(AppError::Internal(format!("download gave up: {reason}")));
+            }
             DownloadStatus::Removed => {
                 // Terminal like `Failed`, but the operator took it down: the
                 // caller must not blame the release (SKADI-T-0691).

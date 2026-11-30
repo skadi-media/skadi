@@ -2244,6 +2244,168 @@ async fn terminal_download_failure_blocklists_the_release() {
     runner.shutdown().await.unwrap();
 }
 
+/// SKADI-T-0790: a downloader whose transfer the worker stopped for good after
+/// its last set-aside (`GaveUp`). Records the removals the hunter asks for.
+struct GaveUpDownloader {
+    id: DownloaderId,
+    removed: std::sync::Mutex<Vec<(String, bool)>>,
+}
+#[async_trait]
+impl Downloader for GaveUpDownloader {
+    fn id(&self) -> DownloaderId {
+        self.id
+    }
+    fn protocol(&self) -> Protocol {
+        Protocol::Torrent
+    }
+    async fn test(&self) -> SkadiResult<()> {
+        Ok(())
+    }
+    async fn add(&self, _r: &Release, c: &Category) -> SkadiResult<DownloadHandle> {
+        Ok(DownloadHandle {
+            native_id: "h".into(),
+            category: format!("{}", c.0),
+        })
+    }
+    async fn status(&self, _h: &DownloadHandle) -> SkadiResult<DownloadStatus> {
+        Ok(DownloadStatus::GaveUp {
+            reason: "Stopped after 5 tries with no progress. Last try: No peers.".into(),
+        })
+    }
+    async fn remove(&self, h: &DownloadHandle, delete_data: bool) -> SkadiResult<()> {
+        self.removed
+            .lock()
+            .unwrap()
+            .push((h.native_id.clone(), delete_data));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(hunter_registry)]
+async fn a_download_given_up_after_its_set_asides_is_dropped_and_blocklisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let skadi_url = format!("sqlite://{}", dir.path().join("skadi.db").display());
+    let store = skadi_store::Store::connect(&skadi_url).unwrap();
+    store.run_migrations().await.unwrap();
+
+    let defs = default_definitions();
+    let find = |name: &str| defs.iter().find(|q| q.name == name).expect(name).id;
+    let hi = find("Bluray-1080p");
+    let profile = QualityProfile {
+        id: ProfileId::new(),
+        name: "gave-up".into(),
+        allowed: vec![hi],
+        cutoff: hi,
+        upgrade_allowed: false,
+        formats: vec![],
+        min_format_score: 0,
+    };
+    let title = "Movie.2020.1080p.BluRay.x264-GRP";
+    let release = Release {
+        indexer: IndexerId::new(),
+        title: title.into(),
+        fetch: ReleaseFetch::Magnet("magnet:?xt=urn:btih:dead".into()),
+        size: 8_000_000_000,
+        published: Utc::now(),
+        seeders: Some(42),
+        categories: Vec::new(),
+        parsed: parse(title),
+    };
+    let expected_key = skadi_indexers::release_key(&release);
+
+    let status = Arc::new(InMemoryStatusSink::new());
+    let gave_up = Arc::new(GaveUpDownloader {
+        id: DownloaderId::new(),
+        removed: std::sync::Mutex::new(Vec::new()),
+    });
+    let services = Arc::new(HunterServices {
+        kind: skadi_core::MediaKind::Movie,
+        store: store.clone(),
+        status: status.clone(),
+        indexers: vec![Arc::new(OneShotIndexer {
+            id: IndexerId::new(),
+            release,
+            searches: std::sync::atomic::AtomicUsize::new(0),
+        })],
+        downloaders: vec![gave_up.clone()],
+        importer: Arc::new(DefaultImporter::new(PlaceInDir::new(
+            dir.path().to_path_buf(),
+        ))) as Arc<dyn Importer>,
+        importer_factory: None,
+        notifiers: vec![],
+        scoring: ScoringConfig {
+            definitions: defs,
+            profile: profile.clone(),
+            formats: vec![],
+            min_seeders: 0,
+            audiobook: None,
+        },
+    });
+    reset_services();
+    set_services(services);
+
+    let target = cloacina_target_for(&skadi_url).unwrap();
+    let runner = build_runner_for(&target).await.unwrap();
+
+    let acquirable = AcquirableRef("ed-gave-up".into());
+    let seed = AcquireSeed {
+        acquirable: acquirable.clone(),
+        request: SearchSpec {
+            original_language: None,
+            trigger: Default::default(),
+            kind: MediaKind::Movie,
+            titles: vec!["Movie".into()],
+            year: Some(2020),
+            external_ids: ExternalIds::default(),
+            categories: vec![Category(2000)],
+            tv: None,
+            series: None,
+            tags: None,
+        },
+        profile: profile.id,
+        current_quality: None,
+        current_format_score: None,
+        current_unplayable: false,
+    };
+    // A release is chosen and a workflow runs; monitor's terminal-failure branch
+    // returns Ok (to stop Cloacina's retry storm), so the run "Completes".
+    let outcome = start_acquire_2(&runner, seed).await.unwrap();
+    assert!(
+        matches!(outcome, Outcome2::Started(_)),
+        "a release was chosen → Started, got {outcome:?}"
+    );
+
+    let blocked = store.blocked_keys().await.unwrap();
+    assert!(
+        blocked.contains(&expected_key),
+        "a give-up after the last set-aside must auto-blocklist the release; got {blocked:?}"
+    );
+
+    // The acquirable is Failed with a retry-after backoff (re-swept later — it just
+    // won't re-pick the now-blocked release).
+    let last = status.get_status(&acquirable).await.unwrap();
+    assert!(
+        matches!(
+            last,
+            Some(AcquisitionStatus::Failed {
+                retry_at: Some(_),
+                ..
+            })
+        ),
+        "expected Failed with a retry_at backoff, got {last:?}"
+    );
+
+    // As when the stall clock gives up: the transfer is dropped with its data.
+    assert_eq!(
+        *gave_up.removed.lock().unwrap(),
+        vec![("h".to_string(), true)],
+        "the transfer is removed, data included"
+    );
+
+    runner.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 #[serial_test::serial(hunter_registry)]
 async fn import_failure_blocklists_the_release() {

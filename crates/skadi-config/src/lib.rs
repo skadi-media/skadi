@@ -849,7 +849,7 @@ pub const HELP: &[(&str, &str)] = &[
     ),
     (
         "library.check.unmonitor_gone",
-        "When on, an item whose file is gone from disk is unmonitored when the library check sets it to Missing, so it is not searched again. For a film, the film is unmonitored.",
+        "When on, an item whose file is gone from disk is unmonitored when the library check sets it to Missing, so it is not searched again. A film is unmonitored only when none of its editions has a file left.",
     ),
     (
         "library.check.max_gone_percent",

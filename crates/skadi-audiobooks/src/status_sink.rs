@@ -388,7 +388,12 @@ mod tests {
         use skadi_library_scan::storage::StorageSweepWorker;
         use skadi_store::{ConfigRepo as _, ConfigSource};
 
-        let (dir, store) = fresh_store().await;
+        // SQLite, or Postgres when `SKADI_TEST_DATABASE_URL` is set.
+        let db =
+            skadi_testsupport::TestDb::new(crate::SQLITE_MIGRATIONS, crate::POSTGRES_MIGRATIONS)
+                .await;
+        let store = db.store.clone();
+        let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("audiobook");
         let s = Arc::new(store.clone());
         let sink = AudiobookStatusSink::new(s.clone(), s.clone());

@@ -174,7 +174,8 @@ type EditionFacts = (
 
 /// The library check's clear of one film edition (SKADI-T-0792): Missing, and
 /// no file, quality, score or media info. Only while the row names one of
-/// `paths`. A film is monitored as a whole, so `unmonitor` unmonitors the film.
+/// `paths`. A film is monitored as a whole: with `unmonitor`, the film is
+/// unmonitored only when no edition of it has a file left.
 fn clear_gone_edition(
     conn: &mut skadi_store::DualConnection,
     id: &str,
@@ -221,7 +222,14 @@ fn clear_gone_edition(
     if changed == 0 {
         return Ok(None);
     }
-    let unmonitored = unmonitor && monitored;
+    // The film stays monitored while another of its editions still has a
+    // file; it is unmonitored only when none is left.
+    let others_with_file: i64 = movie_editions::table
+        .filter(movie_editions::movie_id.eq(&movie_id))
+        .filter(movie_editions::file_path.is_not_null())
+        .count()
+        .get_result(conn)?;
+    let unmonitored = unmonitor && monitored && others_with_file == 0;
     if unmonitored {
         diesel::update(movies::table.filter(movies::id.eq(&movie_id)))
             .set(movies::monitored.eq(false))

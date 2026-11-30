@@ -11,8 +11,9 @@ audiobook editions whose file is gone, and stops them claiming it.
 
 An item whose file is not on disk is set to **Missing**. Its file path,
 quality, score and media info are cleared. By default it is also unmonitored,
-so Skadi does not search for it again. A film is monitored as a whole, so the
-film is unmonitored.
+so Skadi does not search for it again. A film is monitored as a whole: it
+stays monitored while another of its editions still has a file, and is
+unmonitored when none has.
 
 An audiobook of many files is gone only when none of its files is found.
 

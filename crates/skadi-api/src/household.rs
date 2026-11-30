@@ -1704,6 +1704,26 @@ mod tests {
         }
     }
 
+    /// The one-off join of multi-file audiobooks (SKADI-T-0796) is the
+    /// admin's alone: its dry run, its run and its stop.
+    #[test]
+    fn only_the_admin_joins_audiobook_parts() {
+        use axum::http::Method;
+        for role in [Role::Member, Role::Contributor, Role::Kid] {
+            assert!(!path_allowed(role, &Method::POST, "/audiobooks/join-parts"));
+            assert!(!path_allowed(
+                role,
+                &Method::DELETE,
+                "/audiobooks/join-parts"
+            ));
+        }
+        assert!(path_allowed(
+            Role::Admin,
+            &Method::POST,
+            "/audiobooks/join-parts"
+        ));
+    }
+
     /// Reached by a button in the audiobooks library header, not by the nav —
     /// which is why the per-role sweep missed it until it followed in-page
     /// links (SKADI-T-0639).

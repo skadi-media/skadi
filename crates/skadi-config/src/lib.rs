@@ -464,6 +464,15 @@ pub const REGISTRY: &[ConfigKeySpec] = &[
         default: "",
         tier: Tier::Tier1,
     },
+    // Where the parts of a multi-file audiobook go once they are joined into
+    // one M4B (SKADI-T-0796): a folder outside the library. Empty means the
+    // recycle bin; with neither set, parts are not joined.
+    ConfigKeySpec {
+        key: "import.audiobook_parts_holding",
+        kind: ValueKind::Path,
+        default: "",
+        tier: Tier::Tier1,
+    },
     // How long a recycled file is kept (SKADI-T-0418). `0` (the default) never
     // expires anything: an unbounded bin is a disk-space problem, but deleting an
     // operator's only copy of a superseded file on a default they never chose
@@ -956,6 +965,10 @@ pub const HELP: &[(&str, &str)] = &[
     (
         "import.recycle_bin",
         "A folder for the files that an upgrade replaces. Empty means that the old file is deleted.",
+    ),
+    (
+        "import.audiobook_parts_holding",
+        "A folder outside the library for the parts of an audiobook that was joined into one M4B with a chapter per part. Empty means the recycle bin. With neither set, the parts of a multi-file audiobook are not joined.",
     ),
     (
         "import.min_free_mb",

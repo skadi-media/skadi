@@ -76,6 +76,7 @@ pub const RETRY_AFTER: chrono::Duration = chrono::Duration::hours(24);
 pub const MAX_ATTEMPTS: usize = 3;
 
 const STAGE: &str = "converting";
+const JOIN_STAGE: &str = "joining";
 
 static NUDGE: LazyLock<Notify> = LazyLock::new(Notify::new);
 
@@ -83,6 +84,82 @@ static NUDGE: LazyLock<Notify> = LazyLock::new(Notify::new);
 /// effect when the conversion is off.
 pub fn nudge() {
     NUDGE.notify_one();
+}
+
+/// The editions an import just placed, waiting for the worker to join their
+/// parts (SKADI-T-0796). In memory: an edition queued before a restart is left
+/// for the one-off run ([`ConvertJob::join_library`]).
+static JOIN_QUEUE: LazyLock<std::sync::Mutex<Vec<skadi_core::BookFileId>>> =
+    LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+/// An audiobook import placed this edition: join its parts into one M4B if it
+/// has several (SKADI-T-0796). Wakes the worker.
+pub fn queue_join(file: skadi_core::BookFileId) {
+    if let Ok(mut q) = JOIN_QUEUE.lock()
+        && !q.contains(&file)
+    {
+        q.push(file);
+    }
+    nudge();
+}
+
+fn take_join_queue() -> Vec<skadi_core::BookFileId> {
+    JOIN_QUEUE
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default()
+}
+
+/// How one edition is turned into one M4B.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// The optional MP3-to-M4B conversion (SKADI-T-0139): originals go, and
+    /// seeding stops.
+    Convert,
+    /// The join of a multi-file book (SKADI-T-0796): only a book of several
+    /// parts, AAC parts copied, the length checked within 1%, and the parts
+    /// moved to `holding`; seeding is left alone.
+    Join { holding: PathBuf },
+}
+
+/// How close the length of a joined M4B must be to the sum of its parts.
+pub const JOIN_TOLERANCE: f64 = 0.01;
+
+/// The holding folder for joined parts: `import.audiobook_parts_holding`,
+/// else the recycle bin; `None` when neither is set.
+#[must_use]
+pub fn holding_folder(view: &skadi_config::ConfigView) -> Option<PathBuf> {
+    view.get_path("import.audiobook_parts_holding")
+        .ok()
+        .flatten()
+        .or_else(|| view.get_path("import.recycle_bin").ok().flatten())
+}
+
+/// One book the join would take (SKADI-T-0796), for a dry run.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct JoinCandidate {
+    pub book: String,
+    pub title: String,
+    pub edition: String,
+    pub folder: PathBuf,
+    pub parts: usize,
+    /// `copy` (AAC parts) or `encode` (MP3 or other parts).
+    pub audio: &'static str,
+}
+
+/// What a join run did, or in a dry run would do.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct JoinReport {
+    pub dry_run: bool,
+    pub holding: Option<PathBuf>,
+    pub candidates: Vec<JoinCandidate>,
+    pub joined: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    /// Stopped before every candidate was tried.
+    pub stopped: bool,
+    /// One line per book tried: `title: what happened`.
+    pub results: Vec<String>,
 }
 
 /// What one conversion did.
@@ -101,6 +178,16 @@ pub enum Outcome {
         path: PathBuf,
         removed: usize,
         kept: usize,
+    },
+    /// The parts of a multi-file book were joined into one M4B (SKADI-T-0796)
+    /// and moved to the holding folder.
+    Joined {
+        path: PathBuf,
+        chapters: usize,
+        parts: usize,
+        held: usize,
+        kept: usize,
+        holding: PathBuf,
     },
     /// The conversion does not apply to this book; not tried again.
     Skipped(String),
@@ -187,17 +274,161 @@ impl ConvertJob {
                 if cancel.is_cancelled() {
                     return None;
                 }
-                self.convert_tracked(&book, &file, view, cancel).await
+                self.convert_tracked(&book, &file, view, cancel, &Mode::Convert)
+                    .await
             })
             .buffer_unordered(width);
         while let Some(outcome) = outcomes.next().await {
             match outcome {
-                Some(Outcome::Converted { .. }) => report.converted += 1,
+                Some(Outcome::Converted { .. } | Outcome::Joined { .. }) => report.converted += 1,
                 Some(Outcome::Adopted { .. }) => report.adopted += 1,
                 Some(Outcome::Failed(_)) => report.failed += 1,
                 Some(Outcome::Skipped(_)) => report.skipped += 1,
                 None => {}
             }
+        }
+        report
+    }
+
+    /// The one-off join (SKADI-T-0796): every imported edition of the
+    /// library whose folder holds several audio parts. A dry run lists them
+    /// and changes nothing; a run joins them one book at a time and stops
+    /// between books when `cancel` fires.
+    pub async fn join_library(&self, dry_run: bool, cancel: &CancellationToken) -> JoinReport {
+        let books = match self
+            .store
+            .list_books(BookFilter {
+                monitored: None,
+                limit: None,
+                offset: None,
+            })
+            .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                return JoinReport {
+                    dry_run,
+                    results: vec![format!("listing the books failed: {e}")],
+                    ..JoinReport::default()
+                };
+            }
+        };
+        let editions = books
+            .iter()
+            .flat_map(|b| b.files.iter().map(move |f| (b.clone(), f.clone())))
+            .collect();
+        self.join_these(editions, dry_run, cancel).await
+    }
+
+    /// The import-time join (SKADI-T-0796): the editions imports queued with
+    /// [`queue_join`]. A single-file edition is passed over quietly.
+    pub async fn join_queued(&self, cancel: &CancellationToken) -> JoinReport {
+        let mut editions = Vec::new();
+        for id in take_join_queue() {
+            let Ok(Some(file)) = self.store.get_book_file(id).await else {
+                continue;
+            };
+            let Ok(Some(book)) = self.store.get_book(file.book_id).await else {
+                continue;
+            };
+            editions.push((book, file));
+        }
+        self.join_these(editions, false, cancel).await
+    }
+
+    async fn join_these(
+        &self,
+        editions: Vec<(Book, BookFile)>,
+        dry_run: bool,
+        cancel: &CancellationToken,
+    ) -> JoinReport {
+        let view = self.config().await;
+        let holding = holding_folder(&view);
+        let mut report = JoinReport {
+            dry_run,
+            holding: holding.clone(),
+            ..JoinReport::default()
+        };
+        let mut todo = Vec::new();
+        for (book, file) in editions {
+            let Some((primary, _)) = imported_path(&file) else {
+                continue;
+            };
+            let parts = tokio::task::spawn_blocking(move || crate::parts::book_parts(&primary))
+                .await
+                .unwrap_or_default();
+            let m4bs = parts.iter().filter(|p| is_m4b(p)).count();
+            // Only a book of several parts; one M4B beside other audio is a
+            // whole book with extras, left for a person.
+            if parts.len() < 2 || (m4bs > 0 && m4bs < parts.len()) {
+                continue;
+            }
+            report.candidates.push(JoinCandidate {
+                book: book.id.to_string(),
+                title: book.title.clone(),
+                edition: file.id.to_string(),
+                folder: parts[0].parent().map(Path::to_path_buf).unwrap_or_default(),
+                parts: parts.len(),
+                audio: if plan::can_copy(&parts) {
+                    "copy"
+                } else {
+                    "encode"
+                },
+            });
+            todo.push((book, file));
+        }
+        if dry_run || todo.is_empty() {
+            return report;
+        }
+        let Some(holding) = holding else {
+            report.results.push(
+                "no holding folder is set (import.audiobook_parts_holding or import.recycle_bin): nothing was joined"
+                    .into(),
+            );
+            report.skipped = todo.len();
+            return report;
+        };
+        if !ffmpeg::available(&self.ffmpeg).await {
+            report.results.push(format!(
+                "ffmpeg cannot be run ({}): nothing was joined",
+                self.ffmpeg.display()
+            ));
+            report.skipped = todo.len();
+            return report;
+        }
+        let mode = Mode::Join { holding };
+        for (book, file) in todo {
+            if cancel.is_cancelled() {
+                report.stopped = true;
+                break;
+            }
+            let Some(outcome) = self
+                .convert_tracked(&book, &file, &view, cancel, &mode)
+                .await
+            else {
+                report.skipped += 1;
+                report.results.push(format!(
+                    "{}: an acquire run holds it; not joined",
+                    book.title
+                ));
+                continue;
+            };
+            let line = match &outcome {
+                Outcome::Joined { parts, held, .. } => {
+                    report.joined += 1;
+                    format!("{}: joined {parts} parts, {held} moved", book.title)
+                }
+                Outcome::Failed(why) => {
+                    report.failed += 1;
+                    format!("{}: failed, unchanged: {why}", book.title)
+                }
+                Outcome::Skipped(why) => {
+                    report.skipped += 1;
+                    format!("{}: skipped: {why}", book.title)
+                }
+                other => format!("{}: {other:?}", book.title),
+            };
+            report.results.push(line);
         }
         report
     }
@@ -273,7 +504,9 @@ impl ConvertJob {
         file: &BookFile,
         view: &skadi_config::ConfigView,
         cancel: &CancellationToken,
+        mode: &Mode,
     ) -> Option<Outcome> {
+        let join = matches!(mode, Mode::Join { .. });
         let aref = file.acquirable_ref().0;
         let run_id = uuid::Uuid::new_v4().to_string();
         let tracker = skadi_hunter::tracker();
@@ -281,20 +514,46 @@ impl ConvertJob {
         if !tracker.try_start(run_id.clone(), MediaKind::Audiobook, aref.clone()) {
             return None;
         }
-        tracker.set_stage(&aref, STAGE);
+        tracker.set_stage(&aref, if join { JOIN_STAGE } else { STAGE });
         tracker.set_title(&aref, Some(book.title.clone()));
         let _done = FinishOnDrop(aref.clone());
 
-        self.trace(
-            &aref,
-            &run_id,
-            "convert_started",
-            format!("converting \"{}\" to M4B", book.title),
-            None,
-        )
-        .await;
-        let outcome = self.convert_one(book, file, view, cancel).await;
+        let (started, message) = if join {
+            (
+                "join_started",
+                format!("joining the parts of \"{}\" into one M4B", book.title),
+            )
+        } else {
+            (
+                "convert_started",
+                format!("converting \"{}\" to M4B", book.title),
+            )
+        };
+        self.trace(&aref, &run_id, started, message, None).await;
+        let outcome = self.convert_one_as(book, file, view, cancel, mode).await;
         let (event, message, detail) = match &outcome {
+            Outcome::Joined {
+                path,
+                chapters,
+                parts,
+                held,
+                kept,
+                holding,
+            } => (
+                "joined",
+                format!(
+                    "joined {parts} parts into {} with {chapters} chapters; {held} parts moved to {}, {kept} kept",
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("m4b"),
+                    holding.display()
+                ),
+                None,
+            ),
+            Outcome::Skipped(why) if join => ("join_skipped", format!("not joined: {why}"), None),
+            Outcome::Failed(why) if join => (
+                "join_failed",
+                "the join failed; the parts and the edition are unchanged".to_string(),
+                Some(why.clone()),
+            ),
             Outcome::Converted {
                 path,
                 chapters,
@@ -375,6 +634,19 @@ impl ConvertJob {
         view: &skadi_config::ConfigView,
         cancel: &CancellationToken,
     ) -> Outcome {
+        self.convert_one_as(book, file, view, cancel, &Mode::Convert)
+            .await
+    }
+
+    /// [`convert_one`](Self::convert_one) in `mode`.
+    pub async fn convert_one_as(
+        &self,
+        book: &Book,
+        file: &BookFile,
+        view: &skadi_config::ConfigView,
+        cancel: &CancellationToken,
+        mode: &Mode,
+    ) -> Outcome {
         let Some((primary, _)) = imported_path(file) else {
             return Outcome::Skipped("the edition is not imported".into());
         };
@@ -384,8 +656,9 @@ impl ConvertJob {
         let job = {
             let (book, file, primary) = (book.clone(), file.clone(), primary.clone());
             let reserve = guards.min_free_bytes;
+            let join = matches!(mode, Mode::Join { .. });
             match tokio::task::spawn_blocking(move || {
-                prepare(&book, &file, &primary, &naming, reserve)
+                prepare(&book, &file, &primary, &naming, reserve, join)
             })
             .await
             {
@@ -467,10 +740,35 @@ impl ConvertJob {
             return Outcome::Failed(format!("recording the M4B: {e}"));
         }
 
+        let sources: Vec<PathBuf> = prep.sources.iter().map(|s| s.path.clone()).collect();
+        if let Mode::Join { holding } = mode {
+            // The parts go to the holding folder, under the book's folder
+            // path, now that the edition points at the checked M4B. A part
+            // that is a hard link of a seeding download keeps seeding there.
+            let held_in = holding.join(
+                prep.final_path
+                    .parent()
+                    .and_then(|d| d.strip_prefix(&book.root_folder.path).ok())
+                    .unwrap_or_else(|| Path::new("book")),
+            );
+            let dest = held_in.clone();
+            let n = sources.len();
+            let (held, kept) = tokio::task::spawn_blocking(move || hold_parts(&sources, &dest))
+                .await
+                .unwrap_or((0, n));
+            return Outcome::Joined {
+                path: prep.final_path,
+                chapters,
+                parts: n,
+                held,
+                kept,
+                holding: held_in,
+            };
+        }
+
         // Stop seeding the MP3 release: its torrent and its data go.
         self.stop_seeding(&file.acquirable_ref().0).await;
 
-        let sources: Vec<PathBuf> = prep.sources.iter().map(|s| s.path.clone()).collect();
         let bin = guards.recycle_bin.clone();
         let (removed, kept) =
             tokio::task::spawn_blocking(move || retire_originals(&sources, bin.as_deref()))
@@ -633,7 +931,9 @@ impl ConvertJob {
         // Check the output, and give it one chapter if it has none.
         let partial = prep.partial.clone();
         let total = prep.total;
-        let checked = tokio::task::spawn_blocking(move || check_output(&partial, total)).await;
+        let strict = prep.strict;
+        let checked =
+            tokio::task::spawn_blocking(move || check_output(&partial, total, strict)).await;
         let (out_dur, mut chapters, out_kbps) = match checked {
             Ok(r) => r?,
             Err(e) => return Err(format!("check task panicked: {e}")),
@@ -806,6 +1106,8 @@ struct Adopt {
 
 /// Everything the conversion of one edition reads, decided before ffmpeg runs.
 struct Prepared {
+    /// Check the output within [`JOIN_TOLERANCE`] of the sources (a join).
+    strict: bool,
     aref: String,
     sources: Vec<plan::Source>,
     source_kbps: Option<u32>,
@@ -825,6 +1127,7 @@ fn prepare(
     primary: &Path,
     naming: &crate::naming::AudiobookNaming,
     reserve: u64,
+    join: bool,
 ) -> Result<Job, Outcome> {
     let skip = |s: &str| Err(Outcome::Skipped(s.to_string()));
     let Some(dir) = primary.parent().map(Path::to_path_buf) else {
@@ -861,7 +1164,17 @@ fn prepare(
         }
     }
     let m4bs: Vec<PathBuf> = audio.iter().filter(|p| is_m4b(p)).cloned().collect();
-    if !m4bs.is_empty() {
+    if join {
+        // Only a book of several parts is joined (SKADI-T-0796). A folder of
+        // M4B parts is joined like any other; one M4B beside other audio is
+        // a whole book with extras, left for a person.
+        if audio.len() < 2 {
+            return skip("a single-file book");
+        }
+        if !m4bs.is_empty() && m4bs.len() < audio.len() {
+            return skip("the folder holds an M4B beside other audio");
+        }
+    } else if !m4bs.is_empty() {
         // One M4B of the same length as the rest is this book already
         // converted, often shipped in the same release: use it.
         let [m4b] = m4bs.as_slice() else {
@@ -963,7 +1276,15 @@ fn prepare(
         )));
     }
 
+    if join && total.is_none() {
+        // The join is checked against the parts' length; unknown, it cannot be.
+        return Err(Outcome::Failed(
+            "the length of a part cannot be read, so the join cannot be checked".into(),
+        ));
+    }
+
     Ok(Job::Convert(Prepared {
+        strict: join,
         aref: file.acquirable_ref().0,
         sources,
         source_kbps,
@@ -980,11 +1301,25 @@ fn prepare(
 fn check_output(
     partial: &Path,
     total: Option<Duration>,
+    strict: bool,
 ) -> Result<(Duration, usize, Option<u32>), String> {
     let facts = skadi_media_probe::audio_facts(partial)
         .ok_or_else(|| "the output does not read as audio".to_string())?;
     if facts.duration.is_zero() {
         return Err("the output has no audio".into());
+    }
+    // A join is checked within 1% of the parts, both ways (SKADI-T-0796).
+    if strict {
+        let Some(total) = total else {
+            return Err("the length of the parts is unknown".into());
+        };
+        if !within(facts.duration, total, JOIN_TOLERANCE) {
+            return Err(format!(
+                "the joined M4B is {:.1}s long, the parts {:.1}s: more than 1% apart",
+                facts.duration.as_secs_f64(),
+                total.as_secs_f64()
+            ));
+        }
     }
     // Probed lengths of VBR MP3s are estimates, so allow some slack; a
     // truncated encode is far shorter than this.
@@ -999,6 +1334,30 @@ fn check_output(
     }
     let chapters = skadi_media_probe::chapters::chapters(partial).map_or(0, |c| c.len());
     Ok((facts.duration, chapters, facts.bitrate_kbps))
+}
+
+/// Whether `a` is within `tolerance` (a fraction) of `b`.
+#[must_use]
+pub fn within(a: Duration, b: Duration, tolerance: f64) -> bool {
+    let (a, b) = (a.as_secs_f64(), b.as_secs_f64());
+    b > 0.0 && ((a - b).abs() / b) <= tolerance
+}
+
+/// Move the joined parts into `dest`, a folder under the holding folder
+/// (SKADI-T-0796). Returns `(held, kept)`; a part is kept in place only when
+/// it cannot be moved. Never deletes. Blocking, best-effort.
+fn hold_parts(parts: &[PathBuf], dest: &Path) -> (usize, usize) {
+    let mut held = 0;
+    let mut kept = 0;
+    for p in parts {
+        if skadi_importer::recycle(p, dest).is_some() {
+            held += 1;
+        } else {
+            tracing::warn!(part = %p.display(), holding = %dest.display(), "join: a part could not be moved to the holding folder");
+            kept += 1;
+        }
+    }
+    (held, kept)
 }
 
 /// Retire the originals after the edition points at the M4B. Returns
@@ -1074,6 +1433,11 @@ impl Worker for AudiobookConvertWorker {
                 let report = self.job.run_pass(&cancel).await;
                 if report.candidates > 0 {
                     tracing::info!(?report, "m4b conversion pass");
+                }
+                // The parts of what imports just placed (SKADI-T-0796).
+                let joined = self.job.join_queued(&cancel).await;
+                if !joined.candidates.is_empty() {
+                    tracing::info!(report = ?joined, "audiobook parts join");
                 }
             }
         })

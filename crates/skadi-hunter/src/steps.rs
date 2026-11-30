@@ -1391,6 +1391,70 @@ fn stall_verdict(
     None
 }
 
+/// The release a live download row stands for, rebuilt from the row
+/// (SKADI-T-0795): its title is the row's `acquirable_ref`, its source the
+/// row's magnet or `.torrent` URL. A magnet keeps its blocklist key (the
+/// info-hash); a `.torrent` URL's key also names the indexer, which the row
+/// does not hold.
+#[must_use]
+pub fn release_of_row(job: &skadi_store::DownloadJob) -> skadi_indexers::Release {
+    use skadi_indexers::{Category, Release, ReleaseFetch};
+    let fetch = if job.source.to_ascii_lowercase().starts_with("magnet:") {
+        ReleaseFetch::Magnet(job.source.clone())
+    } else {
+        ReleaseFetch::TorrentUrl(job.source.clone())
+    };
+    Release {
+        indexer: skadi_core::IndexerId::new(),
+        title: job.acquirable_ref.clone(),
+        fetch,
+        size: u64::try_from(job.total_bytes).unwrap_or(0),
+        published: job.created_at,
+        seeders: None,
+        categories: job
+            .category
+            .as_deref()
+            .and_then(|c| c.trim().parse::<u32>().ok())
+            .map(Category)
+            .into_iter()
+            .collect(),
+        parsed: skadi_quality::parse(&job.acquirable_ref),
+    }
+}
+
+/// Re-attach a new run to the item's live download row, if it has one
+/// (SKADI-T-0795): a run that ended while its download still waited (the
+/// monitor's retry budget, a restart) leaves the row in flight, and the next
+/// sweep must watch it, not grab again. Sets the run's chosen release and
+/// handle from the row, so `snatch` has nothing to grab and `monitor` watches
+/// that row as a first run would. Returns the row, or `None` (no services,
+/// no live row, or the store did not answer: search as today).
+pub async fn reattach_live_download(
+    context: &mut Context<Value>,
+) -> Result<Option<skadi_store::DownloadJob>> {
+    use skadi_store::DownloadJobRepo;
+    let mut state = load_state(context)?;
+    let Some(svc) = crate::services::try_services_for(state.request.kind) else {
+        return Ok(None);
+    };
+    let kind = crate::trace::kind_str(state.request.kind);
+    let job = match svc.store.live_download_for(kind, &state.acquirable.0).await {
+        Ok(Some(job)) => job,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            tracing::warn!(error = %e, "looking up the item's live download failed; searching");
+            return Ok(None);
+        }
+    };
+    state.chosen = Some(release_of_row(&job));
+    state.handle = Some(skadi_downloaders::DownloadHandle {
+        native_id: job.id.clone(),
+        category: job.category.clone().unwrap_or_default(),
+    });
+    store_state(context, &state)?;
+    Ok(Some(job))
+}
+
 /// Write the grab target on the download row behind `native_id` (SKADI-T-0689).
 /// Best-effort: a row the store does not hold (a test fake's handle) is a no-op,
 /// and a write error is logged, never failing the grab.

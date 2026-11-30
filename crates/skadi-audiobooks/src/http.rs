@@ -144,6 +144,13 @@ impl HttpModule for AudiobooksHttp {
             .route("/books/{id}/refresh", post(refresh_book_route))
             .route("/books/refresh", post(refresh_all_books))
             .route("/books/merge-editions", post(merge_editions))
+            // The one-off join of the multi-file books already in the library
+            // (SKADI-T-0796): a dry run by default, one book at a time when
+            // applied, stopped between books by a DELETE. Admin only.
+            .route(
+                "/audiobooks/join-parts",
+                post(join_parts).delete(stop_join_parts),
+            )
             .route("/books/{id}/files/{fid}/acquire", post(acquire_file))
             // Where an imported file lives on disk + how big it is, so the detail
             // page can show "the book is at <folder> · N files · size" (T-0147).
@@ -2501,6 +2508,13 @@ async fn library_import_commit(
         match result {
             Ok(Some((book, placement))) => {
                 imported += 1;
+                // A book of several parts is joined into one M4B after the
+                // import (SKADI-T-0796).
+                for f in &book.files {
+                    if matches!(f.status, AcquisitionStatus::Imported { .. }) {
+                        crate::convert::queue_join(f.id);
+                    }
+                }
                 if upload
                     && placement != import::Placement::AdoptedDest
                     && let Some(file) = book
@@ -3114,6 +3128,71 @@ mod tests {
             ]
         );
         assert_eq!(seed.request.series.as_deref(), Some("Daemon"));
+    }
+}
+
+/// The running one-off join (SKADI-T-0796), so a second cannot start and a
+/// DELETE can stop it between books.
+static JOIN_RUN: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>> =
+    std::sync::Mutex::new(None);
+
+/// `POST /audiobooks/join-parts?apply=` (SKADI-T-0796): list the imported
+/// books whose folder holds several audio parts (a bare POST: a dry run that
+/// changes nothing), or, with `apply=true`, start joining them into one M4B
+/// each, one book at a time, in the background: `202` with the list, `409`
+/// while a run is going. Each book's outcome goes to its trace stream and
+/// `/activity`.
+async fn join_parts(
+    State(http): State<AudiobooksHttp>,
+    axum::extract::Query(opts): axum::extract::Query<ApplyOpts>,
+) -> Result<Response, ApiError> {
+    let job = crate::convert::ConvertJob::new(http.store.clone());
+    let listed = job
+        .join_library(true, &tokio_util::sync::CancellationToken::new())
+        .await;
+    if !opts.apply {
+        return Ok(Json(listed).into_response());
+    }
+    let token = tokio_util::sync::CancellationToken::new();
+    {
+        let mut run = JOIN_RUN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if run.is_some() {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"error": "join_running"})),
+            )
+                .into_response());
+        }
+        *run = Some(token.clone());
+    }
+    tokio::spawn(async move {
+        let report = job.join_library(false, &token).await;
+        tracing::info!(?report, "one-off audiobook parts join finished");
+        *JOIN_RUN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    });
+    let mut listed = listed;
+    listed.dry_run = false;
+    Ok((StatusCode::ACCEPTED, Json(listed)).into_response())
+}
+
+/// `DELETE /audiobooks/join-parts` (SKADI-T-0796): stop the running one-off
+/// join. The book being joined ends with nothing changed. `202`, or `404` when
+/// no run is going.
+async fn stop_join_parts() -> StatusCode {
+    match JOIN_RUN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        Some(t) => {
+            t.cancel();
+            StatusCode::ACCEPTED
+        }
+        None => StatusCode::NOT_FOUND,
     }
 }
 

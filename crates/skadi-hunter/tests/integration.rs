@@ -4101,3 +4101,255 @@ async fn retry_from_activity_blocklists_nothing_and_searches_again_at_once() {
     assert!(r.blocked_after_removal.is_empty());
     assert!(retry_at(&r.after_removal) <= Utc::now());
 }
+
+// ---------------------------------------------------------------------------
+// Re-attach (SKADI-T-0795): an item whose download is still in flight is not
+// searched or grabbed again; the new run watches that row.
+// ---------------------------------------------------------------------------
+
+/// A downloader that records what the hunter asks of it, and answers every
+/// poll with `GaveUp` so a run ends at once (through the give-up path).
+struct RecordingDownloader {
+    id: DownloaderId,
+    adds: std::sync::atomic::AtomicUsize,
+    polled: std::sync::Mutex<Vec<String>>,
+    removed: std::sync::Mutex<Vec<(String, bool)>>,
+}
+#[async_trait]
+impl Downloader for RecordingDownloader {
+    fn id(&self) -> DownloaderId {
+        self.id
+    }
+    fn protocol(&self) -> Protocol {
+        Protocol::Torrent
+    }
+    async fn test(&self) -> SkadiResult<()> {
+        Ok(())
+    }
+    async fn add(&self, _r: &Release, c: &Category) -> SkadiResult<DownloadHandle> {
+        self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(DownloadHandle {
+            native_id: "new-grab".into(),
+            category: format!("{}", c.0),
+        })
+    }
+    async fn status(&self, h: &DownloadHandle) -> SkadiResult<DownloadStatus> {
+        self.polled.lock().unwrap().push(h.native_id.clone());
+        Ok(DownloadStatus::GaveUp {
+            reason: "Stopped after 5 tries with no progress. Last try: No peers.".into(),
+        })
+    }
+    async fn remove(&self, h: &DownloadHandle, delete_data: bool) -> SkadiResult<()> {
+        self.removed
+            .lock()
+            .unwrap()
+            .push((h.native_id.clone(), delete_data));
+        Ok(())
+    }
+}
+
+struct ReattachRun {
+    searches: usize,
+    adds: usize,
+    polled: Vec<String>,
+    removed: Vec<(String, bool)>,
+    blocked: Vec<String>,
+    outcome: Outcome2,
+}
+
+/// Run one acquire for `acquirable` of `kind` over a store prepared by `seed`.
+async fn reattach_run(
+    kind: MediaKind,
+    acquirable: &str,
+    seed_rows: impl AsyncFnOnce(&skadi_store::Store),
+) -> ReattachRun {
+    let dir = tempfile::tempdir().unwrap();
+    let skadi_url = format!("sqlite://{}", dir.path().join("skadi.db").display());
+    let store = skadi_store::Store::connect(&skadi_url).unwrap();
+    store.run_migrations().await.unwrap();
+    seed_rows(&store).await;
+
+    let defs = default_definitions();
+    let hi = defs.iter().find(|q| q.name == "Bluray-1080p").unwrap().id;
+    let profile = QualityProfile {
+        id: ProfileId::new(),
+        name: "reattach".into(),
+        allowed: vec![hi],
+        cutoff: hi,
+        upgrade_allowed: false,
+        formats: vec![],
+        min_format_score: 0,
+    };
+    let title = "Movie.2020.1080p.BluRay.x264-GRP";
+    let indexer = Arc::new(OneShotIndexer {
+        id: IndexerId::new(),
+        release: Release {
+            indexer: IndexerId::new(),
+            title: title.into(),
+            fetch: ReleaseFetch::Magnet(
+                "magnet:?xt=urn:btih:2222222222222222222222222222222222222222".into(),
+            ),
+            size: 8_000_000_000,
+            published: Utc::now(),
+            seeders: Some(42),
+            categories: Vec::new(),
+            parsed: parse(title),
+        },
+        searches: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let downloader = Arc::new(RecordingDownloader {
+        id: DownloaderId::new(),
+        adds: std::sync::atomic::AtomicUsize::new(0),
+        polled: std::sync::Mutex::new(Vec::new()),
+        removed: std::sync::Mutex::new(Vec::new()),
+    });
+    let services = Arc::new(HunterServices {
+        kind,
+        store: store.clone(),
+        status: Arc::new(InMemoryStatusSink::new()),
+        indexers: vec![indexer.clone()],
+        downloaders: vec![downloader.clone()],
+        importer: Arc::new(DefaultImporter::new(PlaceInDir::new(
+            dir.path().to_path_buf(),
+        ))) as Arc<dyn Importer>,
+        importer_factory: None,
+        notifiers: vec![],
+        scoring: ScoringConfig {
+            definitions: defs,
+            profile: profile.clone(),
+            formats: vec![],
+            min_seeders: 0,
+            audiobook: None,
+        },
+    });
+    reset_services();
+    set_services(services);
+    let target = cloacina_target_for(&skadi_url).unwrap();
+    let runner = build_runner_for(&target).await.unwrap();
+    let seed = AcquireSeed {
+        acquirable: AcquirableRef(acquirable.into()),
+        request: SearchSpec {
+            original_language: None,
+            trigger: Default::default(),
+            kind,
+            titles: vec!["Movie".into()],
+            year: Some(2020),
+            external_ids: ExternalIds::default(),
+            categories: vec![Category(2000)],
+            tv: None,
+            series: None,
+            tags: None,
+        },
+        profile: profile.id,
+        current_quality: None,
+        current_format_score: None,
+        current_unplayable: false,
+    };
+    let outcome = start_acquire_2(&runner, seed).await.unwrap();
+    runner.shutdown().await.unwrap();
+    let blocked = store.blocked_keys().await.unwrap().into_iter().collect();
+    ReattachRun {
+        searches: indexer.searches.load(std::sync::atomic::Ordering::SeqCst),
+        adds: downloader.adds.load(std::sync::atomic::Ordering::SeqCst),
+        polled: downloader.polled.lock().unwrap().clone(),
+        removed: downloader.removed.lock().unwrap().clone(),
+        blocked,
+        outcome,
+    }
+}
+
+const WAITING_HASH: &str = "1111111111111111111111111111111111111111";
+
+/// Enqueue the row a first run grabbed for (`kind`, `acquirable`).
+async fn grabbed_row(
+    store: &skadi_store::Store,
+    kind: &str,
+    acquirable: &str,
+) -> skadi_store::DownloadJob {
+    use skadi_store::{DownloadJobRepo, NewDownloadJob};
+    let job = store
+        .enqueue(&NewDownloadJob {
+            acquirable_ref: format!("Waiting.Release.{acquirable}.2020.1080p.BluRay.x264-GRP"),
+            source: format!("magnet:?xt=urn:btih:{WAITING_HASH}"),
+            category: Some("2000".into()),
+            incomplete_dir: None,
+            complete_dir: None,
+        })
+        .await
+        .unwrap();
+    store
+        .set_download_target(&job.id, kind, acquirable)
+        .await
+        .unwrap();
+    job
+}
+
+/// A run for an item with a waiting (queued or set-aside) download grabs
+/// nothing and searches nothing: it watches that row to its end — here a
+/// give-up, which drops that row and blocklists that release. For films, TV
+/// and audiobooks.
+#[tokio::test]
+#[serial_test::serial(hunter_registry)]
+async fn a_new_run_re_attaches_to_the_item_s_live_download() {
+    for (kind, kind_str, set_aside) in [
+        (MediaKind::Movie, "movie", false),
+        (MediaKind::Series, "tv", true),
+        (MediaKind::Audiobook, "audiobook", false),
+    ] {
+        let id = std::sync::Mutex::new(String::new());
+        let run = reattach_run(kind, "item-1", async |store| {
+            use skadi_store::DownloadJobRepo;
+            let job = grabbed_row(store, kind_str, "item-1").await;
+            if set_aside {
+                store.claim_next("w").await.unwrap().unwrap();
+                store
+                    .set_aside(&job.id, "No peers.", false, &Default::default())
+                    .await
+                    .unwrap();
+            }
+            *id.lock().unwrap() = job.id;
+        })
+        .await;
+        let id = id.into_inner().unwrap();
+        assert!(
+            matches!(run.outcome, Outcome2::Started(_)),
+            "{kind_str}: {:?}",
+            run.outcome
+        );
+        assert_eq!(run.searches, 0, "{kind_str}: no new search");
+        assert_eq!(run.adds, 0, "{kind_str}: no new grab");
+        assert_eq!(run.polled, vec![id.clone()], "{kind_str}: watches that row");
+        assert_eq!(run.removed, vec![(id.clone(), true)], "{kind_str}");
+        assert!(
+            run.blocked.contains(&format!("btih:{WAITING_HASH}")),
+            "{kind_str}: the waiting release is the one given up on: {:?}",
+            run.blocked
+        );
+    }
+}
+
+/// An item whose only row is finished, failed or given up, or that belongs to
+/// another item, is searched and grabbed as today.
+#[tokio::test]
+#[serial_test::serial(hunter_registry)]
+async fn an_item_with_no_live_download_is_searched_and_grabbed() {
+    let run = reattach_run(MediaKind::Movie, "item-2", async |store| {
+        use skadi_store::DownloadJobRepo;
+        // This item's failed row.
+        let failed = grabbed_row(store, "movie", "item-2").await;
+        store.claim_next("w").await.unwrap();
+        store.mark_error(&failed.id, "add failed").await.unwrap();
+        // Another item's waiting row.
+        let other = grabbed_row(store, "movie", "other-item").await;
+        assert_ne!(other.id, failed.id);
+    })
+    .await;
+    assert!(
+        matches!(run.outcome, Outcome2::Started(_)),
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.searches, 1);
+    assert_eq!(run.adds, 1);
+    assert_eq!(run.polled, vec!["new-grab".to_string()]);
+}

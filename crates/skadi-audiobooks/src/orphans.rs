@@ -82,10 +82,24 @@ pub(crate) async fn import_orphan(
     if let Err(e) = sink.set_media_info(&aref, info.unwrap_or_default()).await {
         tracing::warn!(edition = %aref.0, error = %e, "library check: media info not stored");
     }
+    // A book of several parts is joined into one M4B, as after a library
+    // import (SKADI-T-0798). The record above moved nothing; the join follows
+    // its own rules. A single file, or one M4B beside other audio (a whole
+    // book with extras, left for a person), is not queued.
+    if wants_join(&parts) {
+        crate::convert::queue_join(file_id);
+    }
     Ok(ImportedOrphan {
         label: item.label,
         files: parts,
     })
+}
+
+/// Whether a book of these parts is queued for the join: several parts, and
+/// not one M4B beside other audio.
+fn wants_join(parts: &[PathBuf]) -> bool {
+    let m4bs = parts.iter().filter(|p| crate::convert::is_m4b(p)).count();
+    parts.len() >= 2 && !(m4bs > 0 && m4bs < parts.len())
 }
 
 /// The audio parts of the folder of `primary`, `primary` among them.
@@ -319,6 +333,8 @@ mod tests {
             );
         }
         assert!(w.orphan_findings().await.is_empty());
+        // Several parts: queued for the join once, after the record.
+        assert_eq!(crate::convert::times_queued(file.id), 1);
     }
 
     #[tokio::test]
@@ -387,5 +403,37 @@ mod tests {
             Some(m4b.clone())
         );
         assert!(extra.is_file() && m4b.is_file(), "nothing moved");
+        // A whole book with extras is left for a person: not queued.
+        assert_eq!(crate::convert::times_queued(file.id), 0);
+    }
+
+    /// SKADI-T-0798: a single-file book is not queued; confirm all queues each
+    /// book of several parts once; nothing is moved by the confirm.
+    #[tokio::test]
+    async fn confirm_all_queues_each_book_of_parts_once_and_no_single_file() {
+        let lib = Lib::new().await;
+        let (_, single) = lib.book("Elantris", "B000UZQHFK").await;
+        let (_, parts_a) = lib.book("Mistborn", "B002GYI9C4").await;
+        let (_, parts_b) = lib.book("Warbreaker", "B002GYIA9K").await;
+        lib.orphan("Robin_Writer/elantris_{asin-B000UZQHFK}/elantris.m4b")
+            .await;
+        let mut on_disk = Vec::new();
+        for (folder, asin) in [("mistborn", "B002GYI9C4"), ("warbreaker", "B002GYIA9K")] {
+            for part in ["Part 1.mp3", "Part 2.mp3", "Part 3.mp3"] {
+                on_disk.push(
+                    lib.orphan(&format!("Robin_Writer/{folder}_{{asin-{asin}}}/{part}"))
+                        .await,
+                );
+            }
+        }
+        let done = lib.worker().confirm_orphans(&[], true, "test").await;
+        assert_eq!(done.iter().filter(|d| d.imported).count(), 3, "{done:?}");
+        assert_eq!(crate::convert::times_queued(single.id), 0);
+        assert_eq!(crate::convert::times_queued(parts_a.id), 1);
+        assert_eq!(crate::convert::times_queued(parts_b.id), 1);
+        assert!(
+            on_disk.iter().all(|p| p.is_file()),
+            "the record moved nothing"
+        );
     }
 }

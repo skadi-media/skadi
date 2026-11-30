@@ -95,12 +95,31 @@ static JOIN_QUEUE: LazyLock<std::sync::Mutex<Vec<skadi_core::BookFileId>>> =
 /// An audiobook import placed this edition: join its parts into one M4B if it
 /// has several (SKADI-T-0796). Wakes the worker.
 pub fn queue_join(file: skadi_core::BookFileId) {
+    #[cfg(test)]
+    if let Ok(mut seen) = QUEUED_EVER.lock() {
+        seen.push(file);
+    }
     if let Ok(mut q) = JOIN_QUEUE.lock()
         && !q.contains(&file)
     {
         q.push(file);
     }
     nudge();
+}
+
+/// Every edition [`queue_join`] was given, for tests: the worker of another
+/// test may take the queue itself at any time.
+#[cfg(test)]
+static QUEUED_EVER: std::sync::Mutex<Vec<skadi_core::BookFileId>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// How many times `file` was queued for the join. Tests only.
+#[cfg(test)]
+pub(crate) fn times_queued(file: skadi_core::BookFileId) -> usize {
+    QUEUED_EVER
+        .lock()
+        .map(|seen| seen.iter().filter(|f| **f == file).count())
+        .unwrap_or(0)
 }
 
 /// Put `file` back in the import queue without waking the worker: it is tried

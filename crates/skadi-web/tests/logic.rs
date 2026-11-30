@@ -2887,7 +2887,7 @@ fn a_queued_download_parses_its_place_and_offers_the_admin_its_moves() {
     assert_eq!(rows[0].priority, 2);
     assert_eq!(rows[2].priority, 0);
     assert_eq!(rows[2].queue_position, None);
-    assert_eq!(queue_len(&rows), 2);
+    assert_eq!(queue_len(&rows, ""), 2);
     assert_eq!(queue_label(&rows[0]).as_deref(), Some("#1"));
     assert_eq!(
         queue_moves(&rows[1], Some("admin"), 2),
@@ -3602,4 +3602,45 @@ fn the_piece_probe_state_reads_in_words() {
         )),
         "ssh-ed25519 …J0ZXN0a2V5Ym9keQ"
     );
+}
+
+// ---- Downloads per media type (SKADI-T-0791) ----
+
+/// The daemon's row with its queue and set-aside state parses, and shows its
+/// place in its own type's queue and why it was set aside.
+#[wasm_bindgen_test]
+fn a_download_row_parses_its_type_queue_and_its_set_aside_state() {
+    use skadi_web::downloads::{SET_ASIDE, queue_label, row_badge, set_aside_line};
+    let rows: Vec<skadi_web::api::Download> = serde_json::from_value(json!([
+        {"id": "t", "acquirable_ref": "rt", "status": "queued", "progress_bytes": 0,
+         "total_bytes": 0, "percent": 0.0, "queue_position": 2, "queue": "tv"},
+        {"id": "s", "acquirable_ref": "rs", "status": "set_aside", "progress_bytes": 0,
+         "total_bytes": 0, "percent": 0.0, "queue": "audiobook", "set_aside_count": 3,
+         "retry_after": "2026-11-30T12:00:00.000Z", "error": "No peers."}
+    ]))
+    .unwrap();
+    assert_eq!(queue_label(&rows[0]).as_deref(), Some("#2 TV"));
+    assert_eq!(rows[1].status, SET_ASIDE);
+    assert_eq!(rows[1].set_aside_count, 3);
+    assert_eq!(row_badge(&rows[1]).unwrap().label, "Set aside");
+    assert_eq!(
+        set_aside_line(&rows[1], Some(7_200.0)).as_deref(),
+        Some("Set aside 3 times in a row: No peers. Back in the queue in 2h 0m.")
+    );
+}
+
+/// The settings answer parses the buffer shares and where each is set.
+#[wasm_bindgen_test]
+fn the_download_settings_parse_the_buffer_shares_and_where_they_are_set() {
+    let s: skadi_web::api::DownloadSettings = serde_json::from_value(json!({
+        "slots_movie": 2, "slots_tv": 4, "slots_audiobook": 2, "slots_total": 8,
+        "buffer_share_movie_gb": 30.0, "buffer_share_tv_gb": 50.0,
+        "buffer_share_audiobook_gb": 20.0, "buffer_share_total_gb": 100.0,
+        "buffer_share_set_in": {"movie": "default", "tv": "env", "audiobook": "runtime"},
+        "down_limit_bps": 0, "up_limit_bps": 0, "seed_ratio": 0.0, "seed_time_mins": 0,
+        "seed_action": "stop"
+    }))
+    .unwrap();
+    assert_eq!(s.buffer_share_tv_gb, 50.0);
+    assert_eq!(s.buffer_share_set_in["tv"], "env");
 }

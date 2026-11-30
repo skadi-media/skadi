@@ -2684,10 +2684,21 @@ pub struct Download {
     /// then oldest first. 0 from a daemon older than that.
     #[serde(default)]
     pub priority: i32,
-    /// 1-based place in the claim order, on `queued` rows only (1 = the next
-    /// claimed). `None` on other rows, and from an older daemon.
+    /// 1-based place in the claim order of its media queue, on `queued` rows
+    /// only (1 = the next of its type claimed). `None` on other rows, and from
+    /// an older daemon.
     #[serde(default)]
     pub queue_position: Option<usize>,
+    /// The media queue of the row (SKADI-T-0787): `movie`, `tv`, `audiobook`;
+    /// empty from an older daemon.
+    #[serde(default)]
+    pub queue: String,
+    /// Set-asides in a row without progress (SKADI-T-0789).
+    #[serde(default)]
+    pub set_aside_count: i32,
+    /// When a set-aside row goes back in the queue (RFC 3339).
+    #[serde(default)]
+    pub retry_after: Option<String>,
 }
 
 /// The manual-import facts of one finished transfer (mirror of the api
@@ -3050,6 +3061,17 @@ pub struct DownloadSettings {
     pub slots_audiobook: u64,
     #[serde(default)]
     pub slots_total: u64,
+    /// The buffer share of each type, in GB (SKADI-T-0788).
+    #[serde(default)]
+    pub buffer_share_movie_gb: f64,
+    #[serde(default)]
+    pub buffer_share_tv_gb: f64,
+    #[serde(default)]
+    pub buffer_share_audiobook_gb: f64,
+    /// Where each share is set, by type: `env`, `runtime` or `default`
+    /// (SKADI-T-0791).
+    #[serde(default)]
+    pub buffer_share_set_in: std::collections::BTreeMap<String, String>,
     pub down_limit_bps: u64,
     pub up_limit_bps: u64,
     pub seed_ratio: f64,
@@ -3074,6 +3096,9 @@ pub async fn set_download_settings(s: &DownloadSettings) -> Result<(), ApiError>
         "slots_movie": s.slots_movie,
         "slots_tv": s.slots_tv,
         "slots_audiobook": s.slots_audiobook,
+        "buffer_share_movie_gb": s.buffer_share_movie_gb,
+        "buffer_share_tv_gb": s.buffer_share_tv_gb,
+        "buffer_share_audiobook_gb": s.buffer_share_audiobook_gb,
         "down_limit_bps": s.down_limit_bps,
         "up_limit_bps": s.up_limit_bps,
         "seed_ratio": s.seed_ratio,

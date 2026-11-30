@@ -1276,7 +1276,7 @@ fn DownloadsSection() -> impl IntoView {
             return view! { <div class="dl-empty">"No transfers in this state."</div> }.into_any();
         }
         let now_ms = js_sys::Date::now();
-        let q_len = jobs.with(|all| dlm::queue_len(all));
+        let all_rows = jobs.get();
         let q_role = queue_role.and_then(|r| r.get());
         let rows = js
             .into_iter()
@@ -1318,7 +1318,16 @@ fn DownloadsSection() -> impl IntoView {
                 let added_str = added_label(j.created_at.as_deref(), now_ms);
                 let added_title = j.created_at.clone().unwrap_or_default();
                 // Icon buttons say what they do and to which row (SKADI-T-0700).
-                let pr_label = format!("{} {full_name}", if paused { "Resume" } else { "Pause" });
+                let set_aside = j.status == dlm::SET_ASIDE;
+                // Resume on a set-aside row brings it back now (SKADI-T-0791).
+                let pr_title = if set_aside {
+                    "Bring back now"
+                } else if paused {
+                    "Resume"
+                } else {
+                    "Pause"
+                };
+                let pr_label = format!("{pr_title} {full_name}");
                 let rm_label = format!("Remove {full_name} (keep files)");
                 let del_label = format!("Delete {full_name} and its files");
 
@@ -1386,8 +1395,10 @@ fn DownloadsSection() -> impl IntoView {
                 let badge = row_badge_view(&j);
                 // Place in the claim order and the queue moves (SKADI-T-0692).
                 let q_pos = dlm::queue_label(&j).map(|l| {
-                    view! { <span class="dl-qpos mono tnum" title="Place in the queue (#1 is claimed next)">{l}</span> }
+                    view! { <span class="dl-qpos mono tnum" title="Place in the queue of its type (#1 is claimed next)">{l}</span> }
                 });
+                // The moves stay within the row's own type (SKADI-T-0791).
+                let q_len = dlm::queue_len(&all_rows, &j.queue);
                 let q_buttons = dlm::queue_moves(&j, q_role.as_deref(), q_len)
                     .into_iter()
                     .map(|(m, enabled)| {
@@ -1407,6 +1418,21 @@ fn DownloadsSection() -> impl IntoView {
                     view! {
                         <tr class=format!("dl-error-row st-{}", state.key())>
                             <td colspan="10"><div class="dl-error" title=e.clone()>{e.clone()}</div></td>
+                        </tr>
+                    }
+                });
+                // A set-aside row: why, how often and when it comes back,
+                // full width under its row (SKADI-T-0791).
+                let secs_to_return = j
+                    .retry_after
+                    .as_deref()
+                    .map(js_sys::Date::parse)
+                    .filter(|t| !t.is_nan())
+                    .map(|t| (t - now_ms) / 1000.0);
+                let set_aside_row = dlm::set_aside_line(&j, secs_to_return).map(|line| {
+                    view! {
+                        <tr class="dl-error-row st-paused dl-set-aside-row">
+                            <td colspan="10"><div class="dl-error dl-set-aside" title=line.clone()>{line.clone()}</div></td>
                         </tr>
                     }
                 });
@@ -1435,7 +1461,7 @@ fn DownloadsSection() -> impl IntoView {
                                 {q_buttons}
                                 {(!failed).then(|| view! {
                                     <Button variant="subtle" size="xs" button_type="button"
-                                        title=if paused { "Resume" } else { "Pause" } aria_label=pr_label
+                                        title=pr_title aria_label=pr_label
                                         on_click=Callback::new(on_pause_resume)>
                                         {if paused { "▶" } else { "⏸" }}
                                     </Button>
@@ -1450,6 +1476,7 @@ fn DownloadsSection() -> impl IntoView {
                         </td>
                     </tr>
                     {error_row}
+                    {set_aside_row}
                 }
             })
             .collect_view();
@@ -1732,9 +1759,13 @@ fn DownloadsSection() -> impl IntoView {
             .filter(|j| j.status == "queued" || j.status == "stalled")
             .count();
         let sd = js.iter().filter(|j| j.status == "seeding").count();
+        // Resume All does not bring back set-aside rows (the API leaves them
+        // to their wait), so they do not offer it (SKADI-T-0791).
         let paused = js
             .iter()
-            .filter(|j| crate::downloads::is_resumable(&j.status))
+            .filter(|j| {
+                crate::downloads::is_resumable(&j.status) && j.status != crate::downloads::SET_ASIDE
+            })
             .count();
         let down: i64 = js.iter().filter_map(|j| j.down_speed_bps).sum();
         let up: i64 = js.iter().filter_map(|j| j.up_speed_bps).sum();
@@ -1947,6 +1978,12 @@ fn DownloadSettingsForm() -> impl IntoView {
     let seed_ratio = RwSignal::new(String::new());
     let seed_time = RwSignal::new(String::new());
     let seed_action = RwSignal::new(String::from("stop"));
+    // The buffer share of each type in GB, and where each is set (SKADI-T-0791).
+    let share_movie = RwSignal::new(String::new());
+    let share_tv = RwSignal::new(String::new());
+    let share_audiobook = RwSignal::new(String::new());
+    let share_set_in = RwSignal::new(std::collections::BTreeMap::<String, String>::new());
+    let loaded_shares = RwSignal::new((0.0_f64, 0.0_f64, 0.0_f64));
     let saving = RwSignal::new(false);
     let msg = RwSignal::new(String::new());
 
@@ -1961,6 +1998,15 @@ fn DownloadSettingsForm() -> impl IntoView {
                 seed_ratio.set(format!("{}", s.seed_ratio));
                 seed_time.set(s.seed_time_mins.to_string());
                 seed_action.set(s.seed_action);
+                share_movie.set(format!("{}", s.buffer_share_movie_gb));
+                share_tv.set(format!("{}", s.buffer_share_tv_gb));
+                share_audiobook.set(format!("{}", s.buffer_share_audiobook_gb));
+                loaded_shares.set((
+                    s.buffer_share_movie_gb,
+                    s.buffer_share_tv_gb,
+                    s.buffer_share_audiobook_gb,
+                ));
+                share_set_in.set(s.buffer_share_set_in);
             }
         });
     });
@@ -1978,6 +2024,20 @@ fn DownloadSettingsForm() -> impl IntoView {
             seed_ratio: seed_ratio.get_untracked().trim().parse().unwrap_or(0.0),
             seed_time_mins: seed_time.get_untracked().trim().parse().unwrap_or(0),
             seed_action: seed_action.get_untracked(),
+            // A share that is not a number keeps the value it had.
+            buffer_share_movie_gb: crate::downloads::parse_share(
+                &share_movie.get_untracked(),
+                loaded_shares.get_untracked().0,
+            ),
+            buffer_share_tv_gb: crate::downloads::parse_share(
+                &share_tv.get_untracked(),
+                loaded_shares.get_untracked().1,
+            ),
+            buffer_share_audiobook_gb: crate::downloads::parse_share(
+                &share_audiobook.get_untracked(),
+                loaded_shares.get_untracked().2,
+            ),
+            buffer_share_set_in: Default::default(),
         };
         spawn_local(async move {
             match api::set_download_settings(&s).await {
@@ -2016,6 +2076,24 @@ fn DownloadSettingsForm() -> impl IntoView {
                                 n(slots_movie) + n(slots_tv) + n(slots_audiobook),
                             )
                         }}
+                    </span>
+                </div>
+                <div class="dl-field">
+                    <TextInput label="Film buffer share (GB)" input_type="number" value=share_movie/>
+                    <span class="muted dl-hint" data-testid="dl-share-movie-set-in">
+                        {move || share_set_in.with(|m| crate::downloads::share_set_in_hint("movie", m))}
+                    </span>
+                </div>
+                <div class="dl-field">
+                    <TextInput label="TV buffer share (GB)" input_type="number" value=share_tv/>
+                    <span class="muted dl-hint" data-testid="dl-share-tv-set-in">
+                        {move || share_set_in.with(|m| crate::downloads::share_set_in_hint("tv", m))}
+                    </span>
+                </div>
+                <div class="dl-field">
+                    <TextInput label="Audiobook buffer share (GB)" input_type="number" value=share_audiobook/>
+                    <span class="muted dl-hint" data-testid="dl-share-audiobook-set-in">
+                        {move || share_set_in.with(|m| crate::downloads::share_set_in_hint("audiobook", m))}
                     </span>
                 </div>
                 <div class="dl-field">

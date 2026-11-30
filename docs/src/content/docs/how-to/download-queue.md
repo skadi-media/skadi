@@ -47,3 +47,18 @@ has does not count.
 Skadi's stall clock and its lifetime cap count only the time a download holds
 a slot. Time waiting in the queue, set aside, or held for buffer room does not
 count. A download held as `buffer_too_small` is never given up on.
+
+## On the Downloads page
+
+- A queued row shows its place in its type's queue: `#1 TV` is the next TV
+  download the worker claims. The queue moves stay within the type.
+- A set-aside row has a **Set aside** badge and a line with the reason, how
+  many times in a row, and when it comes back. **Bring back now** (the resume
+  button) puts it back in the queue now; it keeps its count. **Resume All**
+  leaves set-aside rows to their wait.
+- A download stopped after its last set-aside has a **Gave up** badge and its
+  reason.
+- **Settings** has the slots of each type and their total, and the buffer
+  share of each type. The hint under a share says where it is set: the worker's
+  environment (`SKADI_WORKER_BUFFER_SHARE_*_GB`, which wins at each worker
+  start), these settings, or the default.

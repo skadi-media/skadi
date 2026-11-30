@@ -121,8 +121,9 @@ impl AudiobookStatusSink {
             }
         }
         // Wake the M4B conversion (SKADI-T-0139); it does nothing when off.
+        // A book of several parts is joined into one M4B (SKADI-T-0796).
         if imported {
-            crate::convert::nudge();
+            crate::convert::queue_join(id);
         }
 
         if let Some(event) = event

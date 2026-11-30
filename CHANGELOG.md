@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- A multi-file audiobook played only one part. An import of several audio parts now joins them into one M4B with a chapter per part, in part order: AAC parts are copied, MP3 parts encoded once. The parts move to a holding folder (`import.audiobook_parts_holding`, else the recycle bin) only once the M4B's length is within 1% of the parts'. A failed join changes nothing. `POST /audiobooks/join-parts` (admin; a dry run unless `apply=true`) joins the books already in the library, one at a time (SKADI-T-0796).
+
 ### Added
 - A search for an item that still has a download in flight (queued, in a slot, paused, set aside or held for buffer room) grabs nothing new: the run re-attaches to that download and watches it to its end. A run that ended while its download waited (the monitor's 20-hour budget, a restart) no longer leads to a second download of the same item (SKADI-T-0795).
 - The Downloads page shows each queued row's place in its own type's queue ("#2 TV"), and a set-aside row with its reason, how many times in a row and when it comes back; its Resume button brings it back now. A download stopped after its last set-aside has a "Gave up" badge and its reason. The settings show the buffer share of each type and where it is set (the worker's environment, here, or the default). The Android app does not know the new `set_aside` status yet (SKADI-T-0791).

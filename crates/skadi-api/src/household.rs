@@ -672,8 +672,17 @@ pub fn path_allowed(role: Role, method: &axum::http::Method, path: &str) -> bool
         ["settings", "profiles"] => role.can_contribute(),
         ["movies"] | ["movies", _] => true,
         ["movies", _, "editions", _, "video"] => true,
+        // What a player fetches beside the video: the subtitle list and each
+        // subtitle, and an episode's intro/credits markers. The handlers find
+        // the file through the same member-aware lookup as the video, so a
+        // hidden title still answers 404 (SKADI-T-0799).
+        ["movies", _, "editions", _, "subtitles"]
+        | ["movies", _, "editions", _, "subtitles", _] => true,
         ["series"] | ["series", _] => true,
         ["series", _, "episodes", _, "video"] => true,
+        ["series", _, "episodes", _, "subtitles"]
+        | ["series", _, "episodes", _, "subtitles", _]
+        | ["series", _, "episodes", _, "markers"] => true,
         ["books"] | ["books", _] => true,
         ["books", _, "files", _, "audio"] | ["books", _, "files", _, "chapters"] => true,
         ["library", "genres"] => true,

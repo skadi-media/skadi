@@ -288,6 +288,18 @@ async fn household_policy_hides_titles_over_the_ceiling() {
     )
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND, "the bytes are hidden too");
+    // Non-admins reach the subtitle paths since SKADI-T-0799; the policy
+    // still hides them for a title over the ceiling.
+    for tail in ["subtitles", "subtitles/0"] {
+        let (s, _) = call(
+            as_member(Role::Kid, Some("PG")),
+            "GET",
+            &format!("/movies/{id}/editions/{edition}/{tail}"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{tail} is hidden too");
+    }
 
     // Kid, ceiling R: visible.
     let (_, list) = call(as_member(Role::Kid, Some("R")), "GET", "/movies", None).await;

@@ -85,6 +85,60 @@ async fn call(
     (status, json)
 }
 
+/// SKADI-T-0799: non-admins reach an episode's subtitles and markers, and the
+/// household policy still hides them for a series over the member's ceiling:
+/// the hidden series answers "not found", where a visible one gets as far as
+/// the episode (here: not imported).
+#[tokio::test]
+async fn subtitles_and_markers_follow_the_member_policy() {
+    use skadi_api::household::{MaxRating, Member, Policy, Role};
+    let h = harness().await;
+    set_domain(&h.store, true).await;
+    let mut series = skadi_tv::Series::new(
+        skadi_core::ExternalIds {
+            tvdb: Some(TvdbId(4321)),
+            ..Default::default()
+        },
+        "Severance",
+        skadi_core::ProfileId::new(),
+        skadi_core::RootFolder::new("/library/television"),
+    );
+    series.content_rating = Some("TV-MA".into());
+    h.store.upsert_series(&series).await.unwrap();
+    let ep = skadi_tv::Episode::missing(series.id, 1, 1);
+    h.store.upsert_episode(&ep).await.unwrap();
+
+    let as_kid = |ceiling: &str| {
+        let member = Member {
+            role: Role::Kid,
+            policy: Policy {
+                max_rating: MaxRating {
+                    movie: None,
+                    series: Some(ceiling.to_string()),
+                },
+                ..Policy::default()
+            },
+            ..Member::open_mode_admin()
+        };
+        h.http.routes().layer(axum::Extension(member))
+    };
+    for tail in ["subtitles", "subtitles/0", "markers"] {
+        let uri = format!("/series/{}/episodes/{}/{tail}", series.id, ep.id);
+        let (s, body) = call(as_kid("TV-PG"), "GET", &uri, None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{tail}: {body}");
+        assert!(
+            body.to_string().contains("not found"),
+            "{tail}: hidden by the policy, not by a missing file: {body}"
+        );
+        let (s, body) = call(as_kid("TV-MA"), "GET", &uri, None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{tail}: {body}");
+        assert!(
+            body.to_string().contains("not imported"),
+            "{tail}: visible, so it reaches the episode: {body}"
+        );
+    }
+}
+
 /// Enable or disable the television domain.
 async fn set_domain(store: &Store, enabled: bool) {
     store

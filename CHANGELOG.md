@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- A member, contributor or kid account got "not allowed" on the subtitles of an episode or film and on an episode's markers, so it had no subtitles and no skip intro or next episode. They are now allowed like the video, and a title the account's policy hides still answers not found (SKADI-T-0799).
+
 ## [0.2.0] - 2026-11-30
 
 ### Fixed

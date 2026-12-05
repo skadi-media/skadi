@@ -85,8 +85,14 @@ pub fn allowed(role: Role, method: &str, path: &str) -> bool {
         ["settings", "profiles"] => role.can_contribute(),
         ["movies"] | ["movies", _] => true,
         ["movies", _, "editions", _, "video"] => true,
+        // Subtitles and markers beside the video (SKADI-T-0799).
+        ["movies", _, "editions", _, "subtitles"]
+        | ["movies", _, "editions", _, "subtitles", _] => true,
         ["series"] | ["series", _] => true,
         ["series", _, "episodes", _, "video"] => true,
+        ["series", _, "episodes", _, "subtitles"]
+        | ["series", _, "episodes", _, "subtitles", _]
+        | ["series", _, "episodes", _, "markers"] => true,
         ["books"] | ["books", _] => true,
         ["books", _, "files", _, "audio"] | ["books", _, "files", _, "chapters"] => true,
         ["library", "genres"] => true,

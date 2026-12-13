@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- The compose file passes `PORT_FORWARD_ONLY` to gluetun (default off). With port forwarding on, set it so a reconnect only picks VPN servers that forward a port; the deploy README has a section on port forwarding with ProtonVPN (SKADI-T-0802).
+
 ## [0.2.1] - 2026-12-05
 
 ### Fixed

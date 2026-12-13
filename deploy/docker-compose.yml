@@ -151,6 +151,10 @@ services:
       VPN_PORT_FORWARDING: ${VPN_PORT_FORWARDING:-off}
       VPN_PORT_FORWARDING_PROVIDER: ${VPN_PORT_FORWARDING_PROVIDER:-}
       VPN_PORT_FORWARDING_STATUS_FILE: /tmp/gluetun/forwarded_port
+      # Only pick servers that forward a port (SKADI-T-0802). With port
+      # forwarding on, a reconnect could otherwise land on a server with no
+      # forwarded port, and inbound peers stop until the next reconnect.
+      PORT_FORWARD_ONLY: ${PORT_FORWARD_ONLY:-off}
       # VPN-stability fix (see deploy/README "VPN stability"). The disease is gluetun's
       # internal reconnect STORM: when the tunnel connects but can't route (NordVPN
       # throttling, an MTU blip, a dead server), gluetun tears WireGuard down and

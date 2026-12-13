@@ -297,6 +297,23 @@ WireGuard config) and updating `WIREGUARD_PRIVATE_KEY` + `WIREGUARD_ADDRESSES` i
 4.4.x) — if you run on such a host, pin `qmcgaw/gluetun:v3.38.0` with its digest
 instead (modern kernels are unaffected).
 
+### Port forwarding (inbound peers)
+
+Torrents whose only seeders sit behind their own NAT need inbound connections,
+which only a provider that forwards a port gives (ProtonVPN, PIA, PrivateVPN,
+Perfect Privacy; not NordVPN). With ProtonVPN on WireGuard, generate the config
+with **NAT-PMP (Port Forwarding)** on, then set in `.env`:
+
+```
+VPN_PORT_FORWARDING=on
+VPN_PORT_FORWARDING_PROVIDER=protonvpn
+PORT_FORWARD_ONLY=on
+```
+
+`PORT_FORWARD_ONLY` keeps gluetun on servers that forward a port, so a reconnect
+never lands on one without. gluetun logs `port forwarded is <n>` and writes it
+to the status file the worker reads.
+
 ## First run
 
 There are no CLI steps. On each boot the daemon adds only what is missing, and it

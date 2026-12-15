@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-15
+
 ### Fixed
 - The download worker failed to add a torrent with a file or folder name over 255 bytes ("File name too long"). Such a name is now cut to fit on disk, on a character boundary, keeping its extension and unique in its folder; names that fit are unchanged. The import and seeding use the cut names (SKADI-T-0803).
 

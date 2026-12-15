@@ -39,6 +39,7 @@ const SESSION_RECONCILE_EVERY: Duration = Duration::from_secs(600);
 
 pub mod buffer;
 pub mod egress;
+pub mod fit_names;
 pub mod seed_policy;
 pub use buffer::Buffer;
 pub use seed_policy::{SeedAction, SeedPolicy, SeedVerdict};
@@ -710,6 +711,10 @@ pub async fn build_api(cfg: &Config) -> anyhow::Result<Arc<Api>> {
             upload_bps: cfg.up_limit_bps.and_then(std::num::NonZeroU32::new),
             download_bps: cfg.down_limit_bps.and_then(std::num::NonZeroU32::new),
         },
+        // Files are written under names that fit the file system: a name over
+        // 255 bytes failed the add with "File name too long" (SKADI-T-0803).
+        // Restored torrents get it too, so a restart finds the same files.
+        default_storage_factory: Some(fit_names::storage_factory()),
         ..Default::default()
     };
     // Time the restore (SKADI-T-0480). `Session::new_with_opts` awaits an
@@ -1633,13 +1638,18 @@ async fn resolve_source(source: &str) -> anyhow::Result<AddTorrent<'static>> {
 /// — so files aren't dumped flat and mixed across downloads (operator request).
 /// The `.torrent`'s internal name isn't known at add time for magnets, so the
 /// item/release title skadi tracked is used. `None` (the session default) when the
-/// job carries no incomplete dir.
+/// job carries no incomplete dir. A title over 255 bytes is cut to fit
+/// (SKADI-T-0803).
 fn job_output_folder(job: &DownloadJob) -> Option<String> {
     job.incomplete_dir.as_deref().map(|base| {
         format!(
             "{}/{}",
             base.trim_end_matches('/'),
-            sanitize_folder(&job.acquirable_ref)
+            fit_names::fit_name(
+                &sanitize_folder(&job.acquirable_ref),
+                fit_names::NAME_MAX_BYTES,
+                true
+            )
         )
     })
 }
@@ -2671,15 +2681,21 @@ fn touch_heartbeat_file() {
     let _ = std::fs::write(&path, chrono::Utc::now().to_rfc3339());
 }
 
-fn collect_files(api: &Arc<Api>, torrent_id: TorrentIdOrHash) -> Vec<String> {
+/// The finished files of a torrent, as they are on disk: under names that fit
+/// the file system, as the session's storage wrote them (SKADI-T-0803).
+pub fn collect_files(api: &Arc<Api>, torrent_id: TorrentIdOrHash) -> Vec<String> {
     match api.api_torrent_details(torrent_id) {
         Ok(details) => {
             let output_folder = details.output_folder;
-            details
+            let components: Vec<Vec<String>> = details
                 .files
                 .unwrap_or_default()
                 .into_iter()
-                .map(|f| file_abs_path(&output_folder, &f.components))
+                .map(|f| f.components)
+                .collect();
+            fit_names::fit_paths(&components, fit_names::NAME_MAX_BYTES)
+                .iter()
+                .map(|c| file_abs_path(&output_folder, c))
                 .collect()
         }
         Err(e) => {

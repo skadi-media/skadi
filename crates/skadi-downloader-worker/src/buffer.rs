@@ -651,13 +651,19 @@ pub enum CopyOutcome {
     AlreadyThere,
 }
 
-/// The temporary name a copy to `dest` is written under, beside it.
+/// The temporary name a copy to `dest` is written under, beside it. A long
+/// name is cut so that the temporary name still fits (SKADI-T-0803).
 #[must_use]
 pub fn temp_path(dest: &Path) -> PathBuf {
     let name = dest
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let name = crate::fit_names::fit_name(
+        &name,
+        crate::fit_names::NAME_MAX_BYTES - 1 - COPY_SUFFIX.len(),
+        true,
+    );
     dest.with_file_name(format!(".{name}{COPY_SUFFIX}"))
 }
 
@@ -899,6 +905,17 @@ mod tests {
         // A second run keeps the finished copy.
         assert_eq!(copy_file(&src, &dest).unwrap(), CopyOutcome::AlreadyThere);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_temporary_name_of_a_long_name_fits() {
+        let short = temp_path(Path::new("/lib/book.m4b"));
+        assert_eq!(short, Path::new("/lib/.book.m4b.skadi-copy"));
+        let long = format!("{}.m4b", "a".repeat(251));
+        let tmp = temp_path(&Path::new("/lib").join(&long));
+        let name = tmp.file_name().unwrap().to_str().unwrap();
+        assert!(name.len() <= crate::fit_names::NAME_MAX_BYTES);
+        assert!(name.starts_with(".aaa") && name.ends_with(COPY_SUFFIX));
     }
 
     #[test]

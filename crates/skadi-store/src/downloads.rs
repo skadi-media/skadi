@@ -526,6 +526,16 @@ pub trait DownloadJobRepo: Send + Sync {
     /// flight ([`DownloadJobStatus::is_live`]). A new search re-attaches to it
     /// instead of grabbing again. `None` when the item has none.
     async fn live_download_for(&self, kind: &str, target_ref: &str) -> Result<Option<DownloadJob>>;
+    /// The finished downloads an item was grabbed for that no import has
+    /// recorded (SKADI-T-0804): `completed` or `seeded`, with this
+    /// `target_kind` and `target_ref`, and no `import_state`. Newest first.
+    /// The run that watched one ended before it finished (the monitor's
+    /// budget, a restart), so a new run re-attaches to it and imports it.
+    async fn unimported_downloads_for(
+        &self,
+        kind: &str,
+        target_ref: &str,
+    ) -> Result<Vec<DownloadJob>>;
     /// Record what a transfer was grabbed for (SKADI-T-0689): the domain `kind`
     /// string and the acquirable ref. A missing row is not an error (no-op).
     async fn set_download_target(&self, id: &str, kind: &str, target_ref: &str) -> Result<()>;
@@ -846,9 +856,14 @@ fn claim_row(conn: &mut DualConnection, id: &str, worker_id: &str) -> Result<Opt
     load_one(conn, id)
 }
 
-/// Return an active row to `queued`, with no claim and no lease.
-fn requeue_row(conn: &mut DualConnection, id: &str) -> Result<()> {
-    diesel::update(downloads::table.find(id))
+/// Return an active row to `queued`, with no claim and no lease. Guarded by
+/// its status (SKADI-T-0804): a row that finished, or was paused or removed,
+/// after the caller read it as active keeps its status. Without the guard, a
+/// row the worker marked `completed` between the read and this write went
+/// back to `queued` with its `completed_at` set, and was never imported.
+/// Returns whether the row moved.
+fn requeue_row(conn: &mut DualConnection, id: &str) -> Result<bool> {
+    let n = diesel::update(downloads::table.find(id).filter(active_status()))
         .set((
             downloads::status.eq(DownloadJobStatus::Queued.as_str()),
             downloads::worker_id.eq(None::<String>),
@@ -857,7 +872,7 @@ fn requeue_row(conn: &mut DualConnection, id: &str) -> Result<()> {
         ))
         .execute(conn)
         .map_err(db_err)?;
-    Ok(())
+    Ok(n > 0)
 }
 
 #[async_trait]
@@ -1183,6 +1198,31 @@ impl DownloadJobRepo for Store {
                 .optional()
                 .map_err(db_err)?;
             row.map(DownloadJob::try_from).transpose()
+        })
+        .await
+    }
+
+    async fn unimported_downloads_for(
+        &self,
+        kind: &str,
+        target_ref: &str,
+    ) -> Result<Vec<DownloadJob>> {
+        let kind = kind.to_string();
+        let target_ref = target_ref.to_string();
+        self.with_conn(move |conn| {
+            let rows: Vec<Row> = downloads::table
+                .filter(downloads::target_kind.eq(&kind))
+                .filter(downloads::target_ref.eq(&target_ref))
+                .filter(downloads::status.eq_any([
+                    DownloadJobStatus::Completed.as_str(),
+                    DownloadJobStatus::Seeded.as_str(),
+                ]))
+                .filter(downloads::import_state.is_null())
+                .order((downloads::created_at.desc(), downloads::id.asc()))
+                .select(Row::as_select())
+                .load(conn)
+                .map_err(db_err)?;
+            rows.into_iter().map(DownloadJob::try_from).collect()
         })
         .await
     }
@@ -1528,10 +1568,13 @@ impl DownloadJobRepo for Store {
                 .skip(keep)
                 .map(DownloadJob::try_from)
                 .collect::<Result<_>>()?;
-            for job in &jobs {
-                requeue_row(conn, &job.id)?;
+            let mut released = Vec::with_capacity(jobs.len());
+            for job in jobs {
+                if requeue_row(conn, &job.id)? {
+                    released.push(job);
+                }
             }
-            Ok(jobs)
+            Ok(released)
         })
         .await
     }
@@ -1556,10 +1599,13 @@ impl DownloadJobRepo for Store {
                 .filter(|j| j.queue() == queue)
                 .skip(keep)
                 .collect();
-            for job in &jobs {
-                requeue_row(conn, &job.id)?;
+            let mut released = Vec::with_capacity(jobs.len());
+            for job in jobs {
+                if requeue_row(conn, &job.id)? {
+                    released.push(job);
+                }
             }
-            Ok(jobs)
+            Ok(released)
         })
         .await
     }
@@ -2959,5 +3005,110 @@ mod tests {
             .unwrap();
         store.request_remove(&gone.id, false).await.unwrap();
         assert_eq!(found(&store).await, None, "removal requested");
+    }
+
+    // --- finished, not imported (SKADI-T-0804) ---------------------------------
+
+    /// A finished row of the item with no import recorded is found, newest
+    /// first; a live row, an imported or failed import, and another item's
+    /// row are not.
+    #[tokio::test]
+    async fn the_unimported_finished_downloads_of_an_item_are_found_by_their_target() {
+        let store = temp_store().await;
+        let ids = |store: &Store| {
+            let store = store.clone();
+            async move {
+                store
+                    .unimported_downloads_for("tv", "ep-1")
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|j| j.id)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert!(ids(&store).await.is_empty());
+        let finished = |name: &'static str, target: &'static str| {
+            let store = store.clone();
+            async move {
+                let job = enqueue_cat(&store, name, Some("5000")).await;
+                store
+                    .set_download_target(&job.id, "tv", target)
+                    .await
+                    .unwrap();
+                store.claim_next("w").await.unwrap().unwrap();
+                store
+                    .mark_complete(&job.id, &["/dl/a.mkv".to_string()])
+                    .await
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                job
+            }
+        };
+        let old = finished("Show.S01E01.a", "ep-1").await;
+        let new = finished("Show.S01E01.b", "ep-1").await;
+        let _other = finished("Show.S01E02", "ep-2").await;
+        // A live row is not finished.
+        let live = enqueue_cat(&store, "Show.S01E01.c", Some("5000")).await;
+        store
+            .set_download_target(&live.id, "tv", "ep-1")
+            .await
+            .unwrap();
+        assert_eq!(ids(&store).await, vec![new.id.clone(), old.id.clone()]);
+        // Seeded is finished too.
+        store.mark_seeded(&old.id).await.unwrap();
+        assert_eq!(ids(&store).await, vec![new.id.clone(), old.id.clone()]);
+        // Any import outcome takes a row out.
+        store
+            .set_download_import(&new.id, ImportState::Imported, None)
+            .await
+            .unwrap();
+        assert_eq!(ids(&store).await, vec![old.id.clone()]);
+        store
+            .set_download_import(&old.id, ImportState::Failed, Some("not media"))
+            .await
+            .unwrap();
+        assert!(ids(&store).await.is_empty());
+        assert!(
+            store
+                .unimported_downloads_for("movie", "ep-1")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A row that finished after the cap check read it as active stays
+    /// `completed` (SKADI-T-0804): returning it to the queue would leave a
+    /// finished download `queued`, with its `completed_at`, and never imported.
+    #[tokio::test]
+    async fn requeueing_never_moves_a_row_that_left_the_active_states() {
+        let store = temp_store().await;
+        let job = store.enqueue(&req("Movie.A", "magnet:?a")).await.unwrap();
+        store.claim_next("w").await.unwrap().unwrap();
+        store
+            .mark_complete(&job.id, &["/dl/a.mkv".to_string()])
+            .await
+            .unwrap();
+        let id = job.id.clone();
+        let moved = store
+            .with_conn(move |conn| requeue_row(conn, &id))
+            .await
+            .unwrap();
+        assert!(!moved);
+        let row = store.get_download(&job.id).await.unwrap().unwrap();
+        assert_eq!(row.status, DownloadJobStatus::Completed);
+        // An active row still moves.
+        let other = store.enqueue(&req("Movie.B", "magnet:?b")).await.unwrap();
+        store.claim_next("w").await.unwrap().unwrap();
+        let id = other.id.clone();
+        assert!(
+            store
+                .with_conn(move |conn| requeue_row(conn, &id))
+                .await
+                .unwrap()
+        );
+        let row = store.get_download(&other.id).await.unwrap().unwrap();
+        assert_eq!(row.status, DownloadJobStatus::Queued);
     }
 }

@@ -175,6 +175,21 @@ enum Prepared {
     },
 }
 
+/// The trace line of a re-attach (SKADI-T-0795): the row's status as the
+/// lookup read it, and for a finished row that it waits for its import
+/// (SKADI-T-0804).
+fn reattached_message(job: &skadi_store::DownloadJob) -> String {
+    use skadi_store::DownloadJobStatus as S;
+    let status = match job.status {
+        S::Completed | S::Seeded => format!("{}, not imported", job.status.as_str()),
+        s => s.as_str().to_string(),
+    };
+    format!(
+        "re-attached to the download of \"{}\" ({status})",
+        job.acquirable_ref
+    )
+}
+
 async fn prepare_acquire(seed: AcquireSeed) -> Result<Prepared> {
     let acquirable_ref = seed.acquirable.0.clone();
     let kind = seed.request.kind;
@@ -198,7 +213,9 @@ async fn prepare_acquire(seed: AcquireSeed) -> Result<Prepared> {
     // set aside) is not searched again: the new run re-attaches to that row
     // and watches it (SKADI-T-0795). A run that ended while its download
     // waited — the monitor's retry budget, a restart — otherwise grabbed a
-    // second release beside the first.
+    // second release beside the first. A download that finished after its
+    // run ended, with no import recorded, is taken up first: the new run
+    // imports it (SKADI-T-0804).
     match crate::steps::reattach_live_download(&mut ctx).await {
         Ok(Some(job)) => {
             tracing::info!(acquirable = %acquirable_ref, download = %job.id, status = job.status.as_str(), "item has a live download; re-attaching instead of searching");
@@ -212,11 +229,7 @@ async fn prepare_acquire(seed: AcquireSeed) -> Result<Prepared> {
                 &acquirable_ref,
                 "grabbing",
                 "reattached",
-                format!(
-                    "re-attached to the download of \"{}\" ({})",
-                    job.acquirable_ref,
-                    job.status.as_str()
-                ),
+                reattached_message(&job),
                 None,
             )
             .await;

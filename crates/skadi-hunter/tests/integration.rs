@@ -4353,3 +4353,495 @@ async fn an_item_with_no_live_download_is_searched_and_grabbed() {
     assert_eq!(run.adds, 1);
     assert_eq!(run.polled, vec!["new-grab".to_string()]);
 }
+
+// ---------------------------------------------------------------------------
+// A finished download whose run ended is imported by a later run
+// (SKADI-T-0804). The runs go through the real `downloads` queue and
+// `DbDownloader`, so the row's status is mapped as in production.
+// ---------------------------------------------------------------------------
+
+/// A `DbDownloader` that counts grabs and polls, and when `finish_on_poll` is
+/// set, finishes the polled row with those files first: the worker finishing
+/// the download while the run watches it.
+struct WatchedQueue {
+    inner: skadi_downloaders::DbDownloader,
+    store: Store,
+    adds: std::sync::atomic::AtomicUsize,
+    polled: Mutex<Vec<String>>,
+    finish_on_poll: Option<Vec<String>>,
+}
+
+#[async_trait]
+impl Downloader for WatchedQueue {
+    fn id(&self) -> DownloaderId {
+        self.inner.id()
+    }
+    fn protocol(&self) -> Protocol {
+        Protocol::Torrent
+    }
+    async fn test(&self) -> SkadiResult<()> {
+        Ok(())
+    }
+    async fn add(&self, r: &Release, c: &Category) -> SkadiResult<DownloadHandle> {
+        self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.add(r, c).await
+    }
+    async fn status(&self, h: &DownloadHandle) -> SkadiResult<DownloadStatus> {
+        use skadi_store::{DownloadJobRepo, DownloadJobStatus};
+        self.polled.lock().unwrap().push(h.native_id.clone());
+        if let Some(files) = &self.finish_on_poll
+            && let Some(job) = self.store.get_download(&h.native_id).await?
+            && job.status.is_live()
+            && job.status != DownloadJobStatus::Paused
+        {
+            self.store.mark_complete(&h.native_id, files).await?;
+        }
+        self.inner.status(h).await
+    }
+    async fn remove(&self, h: &DownloadHandle, delete_data: bool) -> SkadiResult<()> {
+        self.inner.remove(h, delete_data).await
+    }
+}
+
+/// Places video files in `dir` for `acquirable` and rejects every other
+/// file, as the domain matchers do (a fake release's `.exe` is not media).
+struct VideoOnlyInDir {
+    dir: std::path::PathBuf,
+    acquirable: AcquirableRef,
+}
+impl AcquirableMatcher for VideoOnlyInDir {
+    fn match_file(
+        &self,
+        _parsed: &skadi_quality::ParsedRelease,
+        source: &Path,
+        _completed: &CompletedDownload,
+    ) -> Vec<AcquirableMatch> {
+        if !skadi_importer::is_video_file(source) {
+            return Vec::new();
+        }
+        vec![
+            AcquirableMatch::new(
+                self.acquirable.clone(),
+                self.dir.join(source.file_name().unwrap()),
+            )
+            .with_collision(CollisionPolicy::Overwrite),
+        ]
+    }
+}
+
+/// An importer that records the download (row id) of each import call.
+struct CountingImporter {
+    inner: Arc<dyn Importer>,
+    calls: Mutex<Vec<String>>,
+}
+#[async_trait]
+impl Importer for CountingImporter {
+    async fn import(
+        &self,
+        completed: CompletedDownload,
+    ) -> SkadiResult<skadi_importer::ImportOutcome> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(completed.handle.native_id.clone());
+        self.inner.import(completed).await
+    }
+    async fn preview(
+        &self,
+        completed: CompletedDownload,
+    ) -> SkadiResult<skadi_importer::ImportPlan> {
+        self.inner.preview(completed).await
+    }
+}
+
+/// One store for several runs of one film, `item`: its own per test, so a
+/// run one test leaves in flight does not hold another. (The re-attach does
+/// not depend on the media kind; the test indexer serves films.)
+struct FinishedEnv {
+    item: &'static str,
+    dir: tempfile::TempDir,
+    url: String,
+    store: Store,
+}
+
+impl FinishedEnv {
+    async fn new(item: &'static str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("skadi.db").display());
+        let store = Store::connect(&url).unwrap();
+        store.run_migrations().await.unwrap();
+        std::fs::create_dir_all(dir.path().join("library")).unwrap();
+        Self {
+            item,
+            dir,
+            url,
+            store,
+        }
+    }
+
+    /// A file of the download in the download folder.
+    fn file(&self, name: &str) -> String {
+        let path = self.dir.path().join("downloads").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"data").unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// A row grabbed for the film, from magnet `hash`.
+    async fn grabbed(&self, title: &str, hash: &str) -> skadi_store::DownloadJob {
+        use skadi_store::{DownloadJobRepo, NewDownloadJob};
+        let job = self
+            .store
+            .enqueue(&NewDownloadJob {
+                acquirable_ref: title.into(),
+                source: format!("magnet:?xt=urn:btih:{hash}"),
+                category: Some("2000".into()),
+                incomplete_dir: None,
+                complete_dir: None,
+            })
+            .await
+            .unwrap();
+        self.store
+            .set_download_target(&job.id, "movie", self.item)
+            .await
+            .unwrap();
+        // Distinct `created_at`s, so "newest" is well defined.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        job
+    }
+
+    /// A row grabbed for the film that finished after its run ended: no
+    /// import recorded.
+    async fn finished(&self, title: &str, hash: &str, files: &[String]) -> String {
+        use skadi_store::DownloadJobRepo;
+        let job = self.grabbed(title, hash).await;
+        self.store.mark_complete(&job.id, files).await.unwrap();
+        job.id
+    }
+
+    async fn row(&self, id: &str) -> skadi_store::DownloadJob {
+        use skadi_store::DownloadJobRepo;
+        self.store.get_download(id).await.unwrap().unwrap()
+    }
+
+    /// One acquire of the film. `upgrade` runs it as an upgrade of a file
+    /// already in the library.
+    async fn run(&self, upgrade: bool, finish_on_poll: Option<Vec<String>>) -> FinishedRun {
+        let defs = default_definitions();
+        let hi = defs.iter().find(|q| q.name == "Bluray-1080p").unwrap().id;
+        let profile = QualityProfile {
+            id: ProfileId::new(),
+            name: "finished".into(),
+            allowed: vec![hi],
+            cutoff: hi,
+            upgrade_allowed: true,
+            formats: vec![],
+            min_format_score: 0,
+        };
+        let title = "Movie.2020.1080p.BluRay.x264-GRP";
+        let indexer = Arc::new(OneShotIndexer {
+            id: IndexerId::new(),
+            release: Release {
+                indexer: IndexerId::new(),
+                title: title.into(),
+                fetch: ReleaseFetch::Magnet(
+                    "magnet:?xt=urn:btih:4444444444444444444444444444444444444444".into(),
+                ),
+                size: 2_000_000_000,
+                published: Utc::now(),
+                seeders: Some(42),
+                categories: Vec::new(),
+                parsed: parse(title),
+            },
+            searches: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let downloader = Arc::new(WatchedQueue {
+            inner: skadi_downloaders::DbDownloader::new(
+                DownloaderId::new(),
+                Arc::new(self.store.clone()) as Arc<dyn skadi_store::DownloadJobRepo>,
+                "/downloads/incomplete".into(),
+                "/downloads/complete".into(),
+            ),
+            store: self.store.clone(),
+            adds: std::sync::atomic::AtomicUsize::new(0),
+            polled: Mutex::new(Vec::new()),
+            finish_on_poll,
+        });
+        let importer = Arc::new(CountingImporter {
+            inner: Arc::new(DefaultImporter::new(VideoOnlyInDir {
+                dir: self.dir.path().join("library"),
+                acquirable: AcquirableRef(self.item.into()),
+            })),
+            calls: Mutex::new(Vec::new()),
+        });
+        let status = Arc::new(InMemoryStatusSink::new());
+        let services = Arc::new(HunterServices {
+            kind: MediaKind::Movie,
+            store: self.store.clone(),
+            status: status.clone(),
+            indexers: vec![indexer.clone()],
+            downloaders: vec![downloader.clone()],
+            importer: importer.clone() as Arc<dyn Importer>,
+            importer_factory: None,
+            notifiers: vec![],
+            scoring: ScoringConfig {
+                definitions: defs.clone(),
+                profile: profile.clone(),
+                formats: vec![],
+                min_seeders: 0,
+                audiobook: None,
+            },
+        });
+        reset_services();
+        set_services(services);
+        let target = cloacina_target_for(&self.url).unwrap();
+        // The last run's runner can hold the SQLite file for a moment after
+        // its shutdown ("database is locked").
+        let mut tries = 0;
+        let runner = loop {
+            match build_runner_for(&target).await {
+                Ok(r) => break r,
+                Err(e) if tries < 10 => {
+                    tries += 1;
+                    tracing::debug!("runner not ready yet: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+                Err(e) => panic!("building the runner: {e}"),
+            }
+        };
+        let low = defs.iter().find(|q| q.name == "HDTV-720p").unwrap().id;
+        let seed = AcquireSeed {
+            acquirable: AcquirableRef(self.item.into()),
+            request: SearchSpec {
+                original_language: None,
+                trigger: Default::default(),
+                kind: MediaKind::Movie,
+                titles: vec!["Movie".into()],
+                year: Some(2020),
+                external_ids: ExternalIds::default(),
+                categories: vec![Category(2000)],
+                tv: None,
+                series: None,
+                tags: None,
+            },
+            profile: profile.id,
+            current_quality: upgrade.then_some(low),
+            current_format_score: None,
+            current_unplayable: false,
+        };
+        // A run that watches a row nobody finishes would poll for hours: end
+        // the test instead.
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            start_acquire_2(&runner, seed),
+        )
+        .await
+        .expect("the run ended")
+        .unwrap();
+        runner.shutdown().await.unwrap();
+        let traces = {
+            use skadi_store::TraceRepo;
+            self.store
+                .traces_for(self.item)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|t| t.message)
+                .collect()
+        };
+        let item_status = status
+            .get_status(&AcquirableRef(self.item.into()))
+            .await
+            .unwrap();
+        FinishedRun {
+            searches: indexer.searches.load(std::sync::atomic::Ordering::SeqCst),
+            adds: downloader.adds.load(std::sync::atomic::Ordering::SeqCst),
+            polled: downloader.polled.lock().unwrap().clone(),
+            imports: importer.calls.lock().unwrap().clone(),
+            status: item_status,
+            traces,
+            outcome,
+        }
+    }
+}
+
+struct FinishedRun {
+    searches: usize,
+    adds: usize,
+    polled: Vec<String>,
+    imports: Vec<String>,
+    status: Option<AcquisitionStatus>,
+    traces: Vec<String>,
+    outcome: Outcome2,
+}
+
+const FINISHED_HASH: &str = "3333333333333333333333333333333333333333";
+const DUPLICATE_HASH: &str = "5555555555555555555555555555555555555555";
+
+/// A download that finished after its run ended (budget, restart, pause) is
+/// imported by the next run: no search, no grab, one import of that row, and
+/// the row records it. The trace names the row's real status.
+#[tokio::test]
+#[serial_test::serial(hunter_registry)]
+async fn a_later_run_imports_a_download_that_finished_after_its_run_ended() {
+    use skadi_store::ImportState;
+    let env = FinishedEnv::new("film-1").await;
+    let video = env.file("Movie.2020.1080p.WEB.x264-GRP/Movie.2020.mkv");
+    let id = env
+        .finished("Movie.2020.1080p.WEB.x264-GRP", FINISHED_HASH, &[video])
+        .await;
+    let run = env.run(false, None).await;
+    assert!(
+        matches!(run.outcome, Outcome2::Started(_)),
+        "{:?}",
+        run.outcome
+    );
+    assert_eq!(run.searches, 0, "no new search");
+    assert_eq!(run.adds, 0, "no new grab");
+    assert_eq!(run.polled, vec![id.clone()], "takes up the finished row");
+    assert_eq!(run.imports, vec![id.clone()], "imports it once");
+    assert!(
+        matches!(run.status, Some(AcquisitionStatus::Imported { .. })),
+        "{:?}",
+        run.status
+    );
+    assert_eq!(env.row(&id).await.import_state, Some(ImportState::Imported));
+    assert!(
+        run.traces.iter().any(|m| m
+            == "re-attached to the download of \"Movie.2020.1080p.WEB.x264-GRP\" (completed, not imported)"),
+        "{:?}",
+        run.traces
+    );
+
+    // A later run does not take it up again: it searches as for any item.
+    let again = env.run(false, Some(vec![])).await;
+    assert_eq!(again.searches, 1);
+    assert!(!again.polled.contains(&id), "{:?}", again.polled);
+    assert!(!again.imports.contains(&id), "never imported twice");
+}
+
+/// The live case (Shrinking S01E01, 2026-12-16): the item has a finished
+/// download and a newer one still queued. The run imports the finished one
+/// rather than watching the queued one.
+#[tokio::test]
+#[serial_test::serial(hunter_registry)]
+async fn a_finished_download_comes_before_a_queued_duplicate() {
+    use skadi_store::ImportState;
+    let env = FinishedEnv::new("film-2").await;
+    let video = env.file("Movie.2020.1080p.WEB.x264-GRP/Movie.2020.mkv");
+    let id = env
+        .finished("Movie.2020.1080p.WEB.x264-GRP", FINISHED_HASH, &[video])
+        .await;
+    let queued = env
+        .grabbed("Movie.2020.720p.HDTV.x264-OTHER", DUPLICATE_HASH)
+        .await;
+    // Any row the run polls finishes at once, so the run ends either way.
+    let other = env.file("Movie.2020.720p.HDTV.x264-OTHER/Movie.2020.mkv");
+    let run = env.run(false, Some(vec![other])).await;
+    assert_eq!(run.searches, 0);
+    assert_eq!(run.adds, 0);
+    assert_eq!(run.polled, vec![id.clone()]);
+    assert_eq!(run.imports, vec![id.clone()]);
+    assert_eq!(env.row(&id).await.import_state, Some(ImportState::Imported));
+    assert_eq!(env.row(&queued.id).await.import_state, None);
+}
+
+/// A run that re-attaches to a queued row imports it when it finishes while
+/// the run watches.
+#[tokio::test]
+#[serial_test::serial(hunter_registry)]
+async fn a_re_attached_run_imports_a_download_that_finishes_while_it_watches() {
+    use skadi_store::ImportState;
+    let env = FinishedEnv::new("film-3").await;
+    let job = env
+        .grabbed("Movie.2020.1080p.WEB.x264-GRP", FINISHED_HASH)
+        .await;
+    let video = env.file("Movie.2020.1080p.WEB.x264-GRP/Movie.2020.mkv");
+    let run = env.run(false, Some(vec![video])).await;
+    assert_eq!(run.searches, 0);
+    assert_eq!(run.adds, 0);
+    assert_eq!(run.polled, vec![job.id.clone()]);
+    assert_eq!(run.imports, vec![job.id.clone()]);
+    assert!(
+        run.traces
+            .iter()
+            .any(|m| m
+                == "re-attached to the download of \"Movie.2020.1080p.WEB.x264-GRP\" (queued)"),
+        "{:?}",
+        run.traces
+    );
+    assert_eq!(
+        env.row(&job.id).await.import_state,
+        Some(ImportState::Imported)
+    );
+}
+
+/// A finished download with no media in it (a fake release's `.exe`) is
+/// taken up once, rejected by the importer, and never taken up again.
+#[tokio::test]
+#[serial_test::serial(hunter_registry)]
+async fn a_finished_download_with_no_media_is_not_imported() {
+    use skadi_store::ImportState;
+    let env = FinishedEnv::new("film-4").await;
+    let exe = env.file("Movie.2020.1080p.WEB.x264-FAKE/Movie.2020.exe");
+    let id = env
+        .finished("Movie.2020.1080p.WEB.x264-FAKE", FINISHED_HASH, &[exe])
+        .await;
+    let run = env.run(false, None).await;
+    assert!(!run.imports.is_empty());
+    assert!(run.imports.iter().all(|i| *i == id), "{:?}", run.imports);
+    assert!(
+        !matches!(run.status, Some(AcquisitionStatus::Imported { .. })),
+        "{:?}",
+        run.status
+    );
+    assert_eq!(env.row(&id).await.import_state, Some(ImportState::Failed));
+    assert!(
+        std::fs::read_dir(env.dir.path().join("library"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "nothing placed"
+    );
+    let again = env.run(false, Some(vec![])).await;
+    assert_eq!(again.searches, 1);
+    assert!(!again.polled.contains(&id));
+}
+
+/// A finished download whose release is blocklisted is not taken up; nor is
+/// one on an upgrade run (the item is already in the library, perhaps from a
+/// manual import of that very download).
+#[tokio::test]
+#[serial_test::serial(hunter_registry)]
+async fn a_blocklisted_finished_download_and_an_upgrade_run_do_not_take_it_up() {
+    let env = FinishedEnv::new("film-5").await;
+    let video = env.file("Movie.2020.1080p.WEB.x264-GRP/Movie.2020.mkv");
+    let id = env
+        .finished(
+            "Movie.2020.1080p.WEB.x264-GRP",
+            FINISHED_HASH,
+            std::slice::from_ref(&video),
+        )
+        .await;
+
+    let upgrade = env.run(true, Some(vec![video.clone()])).await;
+    assert_eq!(upgrade.searches, 1, "an upgrade run searches");
+    assert!(!upgrade.polled.contains(&id));
+    assert_eq!(env.row(&id).await.import_state, None);
+
+    env.store
+        .block(&skadi_store::NewBlocklistEntry {
+            release_key: format!("btih:{FINISHED_HASH}"),
+            title: "Movie.2020.1080p.WEB.x264-GRP".into(),
+            acquirable_ref: Some(env.item.into()),
+            indexer: None,
+            reason: Some("given up".into()),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    let run = env.run(false, Some(vec![video])).await;
+    assert_eq!(run.searches, 1, "a blocklisted release is not taken up");
+    assert!(!run.polled.contains(&id));
+    assert!(!run.imports.contains(&id));
+}

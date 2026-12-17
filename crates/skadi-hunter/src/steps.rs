@@ -1422,13 +1422,20 @@ pub fn release_of_row(job: &skadi_store::DownloadJob) -> skadi_indexers::Release
     }
 }
 
-/// Re-attach a new run to the item's live download row, if it has one
-/// (SKADI-T-0795): a run that ended while its download still waited (the
-/// monitor's retry budget, a restart) leaves the row in flight, and the next
-/// sweep must watch it, not grab again. Sets the run's chosen release and
-/// handle from the row, so `snatch` has nothing to grab and `monitor` watches
-/// that row as a first run would. Returns the row, or `None` (no services,
-/// no live row, or the store did not answer: search as today).
+/// Re-attach a new run to the item's download, if it has one (SKADI-T-0795,
+/// SKADI-T-0804): a run that ended before its download did (the monitor's
+/// retry budget, a restart) leaves the row behind, and the next sweep must
+/// take it up, not grab again. Sets the run's chosen release and handle from
+/// the row, so `snatch` has nothing to grab and `monitor` watches that row as
+/// a first run would.
+///
+/// A finished row with no import recorded comes first: its run ended before
+/// it finished, so nothing imported it, and `monitor` sees it complete at the
+/// first poll and hands it to `import`. A row whose release is blocklisted is
+/// skipped. Only a first acquire takes a finished row up: an upgrade run's
+/// item is already in the library, perhaps from a manual import of this very
+/// download. Then the newest live row, as before. Returns the row, or `None`
+/// (no services, no such row, or the store did not answer: search as today).
 pub async fn reattach_live_download(
     context: &mut Context<Value>,
 ) -> Result<Option<skadi_store::DownloadJob>> {
@@ -1438,13 +1445,43 @@ pub async fn reattach_live_download(
         return Ok(None);
     };
     let kind = crate::trace::kind_str(state.request.kind);
-    let job = match svc.store.live_download_for(kind, &state.acquirable.0).await {
-        Ok(Some(job)) => job,
-        Ok(None) => return Ok(None),
-        Err(e) => {
-            tracing::warn!(error = %e, "looking up the item's live download failed; searching");
-            return Ok(None);
+    let mut finished = None;
+    if state.current_quality.is_none() && !state.manual {
+        match svc
+            .store
+            .unimported_downloads_for(kind, &state.acquirable.0)
+            .await
+        {
+            Ok(rows) => {
+                for job in rows {
+                    let key = skadi_indexers::release_key(&release_of_row(&job));
+                    match svc.store.is_blocked(&key).await {
+                        Ok(false) => {
+                            finished = Some(job);
+                            break;
+                        }
+                        Ok(true) => {}
+                        Err(e) => {
+                            tracing::warn!(error = %e, "blocklist check of a finished download failed; skipping it");
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "looking up the item's finished downloads failed");
+            }
         }
+    }
+    let job = match finished {
+        Some(job) => job,
+        None => match svc.store.live_download_for(kind, &state.acquirable.0).await {
+            Ok(Some(job)) => job,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                tracing::warn!(error = %e, "looking up the item's live download failed; searching");
+                return Ok(None);
+            }
+        },
     };
     state.chosen = Some(release_of_row(&job));
     state.handle = Some(skadi_downloaders::DownloadHandle {

@@ -69,5 +69,13 @@ A search for an item that still has a download in flight (queued, in a slot,
 paused, set aside or held for buffer room) grabs nothing new: the run
 re-attaches to that download and watches it to its end. So a run that ends
 while its download waits, at the monitor's 20-hour limit or at a restart,
-does not lead to a second download of the item. A finished, failed or
-given-up download does not count: the item is searched as before.
+does not lead to a second download of the item.
+
+A download that finished after its run ended, and that nothing has imported
+yet, comes first: the next search for the item re-attaches to it and imports
+it. The trace says `re-attached to the download of "…" (completed, not
+imported)`. Each download is imported once: one with an import outcome
+(imported or failed) is not taken up again, nor is one whose release is
+blocklisted. An upgrade search does not take up a finished download, since
+the item is already in the library. A failed or given-up download does not
+count: the item is searched as before.

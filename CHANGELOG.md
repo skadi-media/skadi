@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- A download that finished after its hunter run had ended was never imported: the next run did not take it up. The next run now re-attaches to a finished download that has no import yet and imports it, once; not one whose release is blocklisted, and not on an upgrade run. The worker's slot cap no longer puts a row that has just finished back in the queue (SKADI-T-0804).
+
 ## [0.2.3] - 2026-12-15
 
 ### Fixed

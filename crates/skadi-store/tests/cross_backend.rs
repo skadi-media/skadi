@@ -21,10 +21,10 @@
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use diesel::{Connection, PgConnection, RunQueryDsl};
 use skadi_store::{
-    ConfigRepo, ConfigSource, DomainState, DomainStateRepo, DownloadJobRepo, LibraryCheckChange,
-    LibraryCheckOutcome, LibraryCheckRepo, LibraryCheckRun, LibraryFileRepo, LibraryFileStat,
-    MediaQueue, NewDownloadJob, ProbeState, SetAsideOutcome, SetAsidePolicy, StorageProbeRepo,
-    Store,
+    ConfigRepo, ConfigSource, DomainState, DomainStateRepo, DownloadJobRepo, DownloadJobStatus,
+    ImportState, LibraryCheckChange, LibraryCheckOutcome, LibraryCheckRepo, LibraryCheckRun,
+    LibraryFileRepo, LibraryFileStat, MediaQueue, NewDownloadJob, ProbeState, SetAsideOutcome,
+    SetAsidePolicy, StorageProbeRepo, Store,
 };
 
 fn unique_sqlite_url() -> String {
@@ -1011,6 +1011,58 @@ async fn assert_set_aside_contract(store: &Store, label: &str) {
     assert_eq!(order, ["book-b", "book-c", "book-dead"], "{label}");
 }
 
+/// A finished download with no import recorded (SKADI-T-0804) on both
+/// backends: found by its target until an import outcome is written; a row
+/// that finished is never put back in the queue by the cap.
+async fn assert_unimported_finished_contract(store: &Store, label: &str) {
+    let job = store
+        .enqueue(&NewDownloadJob {
+            acquirable_ref: "Show.S01E01.unimported".into(),
+            source: "magnet:?unimported".into(),
+            category: Some("5000".into()),
+            incomplete_dir: None,
+            complete_dir: None,
+        })
+        .await
+        .unwrap();
+    store
+        .set_download_target(&job.id, "tv", "ep-unimported")
+        .await
+        .unwrap();
+    while let Some(j) = store.claim_next_in("w", MediaQueue::Tv).await.unwrap() {
+        if j.id == job.id {
+            break;
+        }
+    }
+    let found = || async {
+        store
+            .unimported_downloads_for("tv", "ep-unimported")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|j| j.id)
+            .collect::<Vec<_>>()
+    };
+    assert!(found().await.is_empty(), "{label}: still downloading");
+    store
+        .mark_complete(&job.id, &["/dl/a.mkv".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(found().await, vec![job.id.clone()], "{label}");
+    // The cap never re-queues it.
+    store
+        .release_active_beyond_in(MediaQueue::Tv, 0)
+        .await
+        .unwrap();
+    let row = store.get_download(&job.id).await.unwrap().unwrap();
+    assert_eq!(row.status, DownloadJobStatus::Completed, "{label}");
+    store
+        .set_download_import(&job.id, ImportState::Imported, None)
+        .await
+        .unwrap();
+    assert!(found().await.is_empty(), "{label}: imported");
+}
+
 #[tokio::test]
 async fn backends_behave_identically() {
     let backends = backends();
@@ -1025,5 +1077,6 @@ async fn backends_behave_identically() {
         assert_library_check_contract(&store, label).await;
         assert_download_queue_contract(&store, label).await;
         assert_set_aside_contract(&store, label).await;
+        assert_unimported_finished_contract(&store, label).await;
     }
 }

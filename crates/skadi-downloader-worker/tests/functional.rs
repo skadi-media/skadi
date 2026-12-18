@@ -114,6 +114,7 @@ async fn picks_up_and_downloads_from_magnet_url_and_watch_folder() {
         worker_id: "fn-worker".into(),
         poll_interval: Duration::from_secs(1),
         tick_interval: Duration::from_secs(1),
+        room_check_interval: Duration::from_secs(1),
         watch_dir: Some(watch.clone()),
         migrate: true,
         seed_policy: skadi_downloader_worker::SeedPolicy::unlimited(),
@@ -222,6 +223,7 @@ async fn seed_time_limit_stops_seeding_after_completion() {
         worker_id: "seed-fn".into(),
         poll_interval: Duration::from_secs(1),
         tick_interval: Duration::from_secs(1),
+        room_check_interval: Duration::from_secs(1),
         watch_dir: None,
         migrate: true,
         seed_policy: SeedPolicy {
@@ -300,6 +302,7 @@ async fn tracker_drops_a_torrent_whose_row_is_already_removed() {
         // One claim at start, then no sweep for the length of the test.
         poll_interval: Duration::from_secs(600),
         tick_interval: Duration::from_secs(1),
+        room_check_interval: Duration::from_secs(1),
         watch_dir: None,
         migrate: true,
         seed_policy: SeedPolicy::unlimited(),

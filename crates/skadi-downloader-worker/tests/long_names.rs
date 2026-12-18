@@ -231,6 +231,7 @@ fn config(base: &Path, buffer: PathBuf, port: u16) -> Config {
         worker_id: "long-names-test".into(),
         poll_interval: Duration::from_millis(300),
         tick_interval: Duration::from_millis(300),
+        room_check_interval: Duration::from_secs(1),
         watch_dir: None,
         migrate: true,
         seed_policy: SeedPolicy::unlimited(),

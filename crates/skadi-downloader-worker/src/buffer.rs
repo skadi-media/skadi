@@ -17,7 +17,8 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use skadi_store::{DownloadJob, MediaQueue};
 
@@ -42,17 +43,36 @@ pub fn copies_peak() -> usize {
     COPIES_PEAK.load(Ordering::SeqCst)
 }
 
+/// The rows and the free space one room check read (SKADI-T-0806), shared by
+/// every download that waits for room in the buffer.
+#[derive(Clone, Debug)]
+pub struct RoomView {
+    /// When the rows were read.
+    pub read_at: std::time::Instant,
+    /// The room generation ([`Buffer::room_generation`]) before the read. A
+    /// view of an older generation predates an admit or an eviction, so no
+    /// decision is made on it.
+    pub generation: u64,
+    /// The worker's rows, passed through [`Buffer::apply`].
+    pub jobs: Arc<Vec<DownloadJob>>,
+    /// Free space on the buffer's filesystem.
+    pub free: u64,
+}
+
 /// The buffer folder, and the complete folder a buffer job uses when its row
 /// names none (a watched-folder job).
 ///
 /// The limits are shared by every clone: the worker sets new shares on the
 /// tick they change (SKADI-T-0788), and a job waiting for room sees them at
-/// its next check.
+/// its next check. So are the last room view and the room generation
+/// (SKADI-T-0806).
 #[derive(Clone, Debug)]
 pub struct Buffer {
     root: PathBuf,
     fallback_complete: PathBuf,
-    limits: std::sync::Arc<std::sync::RwLock<Limits>>,
+    limits: Arc<std::sync::RwLock<Limits>>,
+    room_view: Arc<tokio::sync::Mutex<Option<RoomView>>>,
+    room_generation: Arc<AtomicU64>,
 }
 
 impl Buffer {
@@ -61,8 +81,29 @@ impl Buffer {
         Self {
             root: root.into(),
             fallback_complete: fallback_complete.into(),
-            limits: std::sync::Arc::new(std::sync::RwLock::new(Limits::default())),
+            limits: Arc::new(std::sync::RwLock::new(Limits::default())),
+            room_view: Arc::new(tokio::sync::Mutex::new(None)),
+            room_generation: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// The last room view, behind the lock that one reader holds while it
+    /// reads a new one (SKADI-T-0806), so the waiting downloads share a read.
+    #[must_use]
+    pub fn room_view(&self) -> &tokio::sync::Mutex<Option<RoomView>> {
+        &self.room_view
+    }
+
+    /// Counts the admits and evictions (SKADI-T-0806): each one changes the
+    /// room, so a view read before it is out of date.
+    #[must_use]
+    pub fn room_generation(&self) -> u64 {
+        self.room_generation.load(Ordering::SeqCst)
+    }
+
+    /// Record an admit or an eviction (SKADI-T-0806).
+    pub fn bump_room_generation(&self) {
+        self.room_generation.fetch_add(1, Ordering::SeqCst);
     }
 
     /// The same buffer with `limits`.
@@ -459,11 +500,22 @@ pub enum Room {
     /// empty when it fits as it is).
     Start { evict: Vec<String> },
     /// It does not fit now, but will once the downloads in the buffer finish
-    /// and can be evicted. The reason is for the log.
-    Wait { reason: String },
+    /// and can be evicted. The reason is for the log; `limit` is the limit
+    /// that holds it, which the log uses to tell a new reason from the same
+    /// one with new sizes (SKADI-T-0806).
+    Wait { reason: String, limit: WaitLimit },
     /// It can never fit: bigger than the cap, or than the buffer with every
     /// buffer job gone. The reason says what to change.
     Never { reason: String },
+}
+
+/// The limit a waiting download waits on (SKADI-T-0806).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitLimit {
+    /// The share of its media type.
+    Share,
+    /// The free-space floor.
+    Floor,
 }
 
 /// Decide whether a new download of `size` bytes of media queue `queue` fits
@@ -542,6 +594,11 @@ pub fn check_room(size: u64, queue: MediaQueue, held: &[Held], free: u64, limits
         return Room::Start { evict };
     }
     Room::Wait {
+        limit: if need_share >= need_floor {
+            WaitLimit::Share
+        } else {
+            WaitLimit::Floor
+        },
         reason: format!(
             "waiting for room in the download buffer: the {kind} download is {}, {} more is needed \
              than the {kind} seeding copies free; {}",
@@ -1160,7 +1217,10 @@ mod tests {
         // 60 more needs 50, the seeds free 50 — fits; 61 must wait for the
         // download to finish and become a seed.
         match check_room(61 * GB, Movie, &held, 500 * GB, lim(Some(100), None)) {
-            Room::Wait { reason } => assert!(reason.contains("61.0 GB"), "{reason}"),
+            Room::Wait { reason, limit } => {
+                assert!(reason.contains("61.0 GB"), "{reason}");
+                assert_eq!(limit, WaitLimit::Share);
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -1248,7 +1308,10 @@ mod tests {
         // An audiobook may not evict the film seed for the floor: it waits.
         assert!(matches!(
             check_room(12 * GB, Audiobook, &held, 50 * GB, lim(None, Some(20))),
-            Room::Wait { .. }
+            Room::Wait {
+                limit: WaitLimit::Floor,
+                ..
+            }
         ));
     }
 

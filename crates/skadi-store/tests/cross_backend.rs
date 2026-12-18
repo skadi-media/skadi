@@ -1063,6 +1063,71 @@ async fn assert_unimported_finished_contract(store: &Store, label: &str) {
     assert!(found().await.is_empty(), "{label}: imported");
 }
 
+/// The worker's rows (SKADI-T-0806) on both backends: the status filter of
+/// `WORKER_HELD` returns every row but the `seeded` and `removed` history.
+async fn assert_worker_held_contract(store: &Store, label: &str) {
+    let mut ids = std::collections::HashMap::new();
+    for name in [
+        "queued",
+        "completed",
+        "seeded",
+        "error",
+        "remove_req",
+        "removed",
+    ] {
+        let job = store
+            .enqueue(&NewDownloadJob {
+                acquirable_ref: format!("Held.{name}"),
+                source: format!("magnet:?held-{name}"),
+                category: None,
+                incomplete_dir: None,
+                complete_dir: None,
+            })
+            .await
+            .unwrap();
+        ids.insert(name, job.id);
+    }
+    store.mark_complete(&ids["completed"], &[]).await.unwrap();
+    store.mark_complete(&ids["seeded"], &[]).await.unwrap();
+    store.mark_seeded(&ids["seeded"]).await.unwrap();
+    store.mark_error(&ids["error"], "boom").await.unwrap();
+    store
+        .request_remove(&ids["remove_req"], false)
+        .await
+        .unwrap();
+    store.request_remove(&ids["removed"], false).await.unwrap();
+    store.mark_removed(&ids["removed"]).await.unwrap();
+
+    let before = skadi_store::download_rows_read();
+    let rows = store
+        .list_downloads_with_status(&DownloadJobStatus::WORKER_HELD)
+        .await
+        .unwrap();
+    assert_eq!(
+        skadi_store::download_rows_read() - before,
+        rows.len() as u64,
+        "{label}: the gauge counts the rows returned"
+    );
+    let mut got: Vec<&str> = ids
+        .iter()
+        .filter(|(_, id)| rows.iter().any(|r| &r.id == *id))
+        .map(|(name, _)| *name)
+        .collect();
+    got.sort_unstable();
+    assert_eq!(
+        got,
+        ["completed", "error", "queued", "remove_req"],
+        "{label}"
+    );
+    assert!(
+        rows.iter().all(|r| !matches!(
+            r.status,
+            DownloadJobStatus::Seeded | DownloadJobStatus::Removed
+        )),
+        "{label}"
+    );
+}
+
 #[tokio::test]
 async fn backends_behave_identically() {
     let backends = backends();
@@ -1078,5 +1143,6 @@ async fn backends_behave_identically() {
         assert_download_queue_contract(&store, label).await;
         assert_set_aside_contract(&store, label).await;
         assert_unimported_finished_contract(&store, label).await;
+        assert_worker_held_contract(&store, label).await;
     }
 }

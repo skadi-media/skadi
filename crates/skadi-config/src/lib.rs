@@ -649,6 +649,15 @@ pub const REGISTRY: &[ConfigKeySpec] = &[
         default: "1",
         tier: Tier::Tier1,
     },
+    // How often a download waiting for room in the buffer checks again
+    // (SKADI-T-0806). Each check reads the worker's download rows, so it is
+    // not every tick.
+    ConfigKeySpec {
+        key: "worker.room_check_secs",
+        kind: ValueKind::U64,
+        default: "10",
+        tier: Tier::Tier1,
+    },
     ConfigKeySpec {
         key: "worker.migrate",
         kind: ValueKind::Bool,

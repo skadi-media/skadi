@@ -74,6 +74,10 @@ pub struct Config {
     pub poll_interval: Duration,
     /// How often a tracking task writes progress for its torrent.
     pub tick_interval: Duration,
+    /// How often a download waiting for room in the buffer checks again
+    /// (SKADI-T-0806, `worker.room_check_secs`, default 10 s). Each check
+    /// reads the worker's rows, so it is not every tick.
+    pub room_check_interval: Duration,
     /// Optional **watched folder**: dropped `.torrent` / `.magnet` files are
     /// ingested into the `downloads` queue each poll (see [`scan_watch_dir`]).
     /// `None` ⇒ no watch folder.
@@ -282,6 +286,12 @@ impl Config {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1),
         );
+        let room_check_interval = Duration::from_secs(
+            std::env::var("SKADI_WORKER_ROOM_CHECK_SECS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(10),
+        );
         let watch_dir = std::env::var("SKADI_WORKER_WATCH_DIR")
             .ok()
             .filter(|s| !s.is_empty())
@@ -315,6 +325,7 @@ impl Config {
             worker_id,
             poll_interval,
             tick_interval,
+            room_check_interval,
             watch_dir,
             migrate,
             seed_policy: SeedPolicy::from_config(seed_ratio, seed_time_mins, seed_action),
@@ -366,6 +377,7 @@ impl Config {
             worker_id: view.get_string("worker.id")?,
             poll_interval: Duration::from_secs(view.get_u64("worker.poll_secs")?),
             tick_interval: Duration::from_secs(view.get_u64("worker.tick_secs")?),
+            room_check_interval: Duration::from_secs(view.get_u64("worker.room_check_secs")?),
             watch_dir: view.get_path("worker.watch_dir")?,
             migrate,
             seed_policy: SeedPolicy::from_config(
@@ -875,7 +887,10 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     // Re-attach seeding torrents (Completed rows) to librqbit so the worker resumes
     // live tracking and can action removals after a restart (SKADI-T-0172). De-dupe
     // by info_hash — duplicate rows for one real torrent only need one tracker.
-    match store.list_downloads().await {
+    match store
+        .list_downloads_with_status(&[DownloadJobStatus::Completed])
+        .await
+    {
         Ok(jobs) => {
             let mut seen = std::collections::HashSet::new();
             let seeds: Vec<DownloadJob> = jobs
@@ -1012,6 +1027,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
                 live.metadata_timeout_secs,
                 live.set_aside,
                 cfg.lease_secs,
+                cfg.room_check_interval,
             ));
         }
 
@@ -1080,9 +1096,14 @@ async fn handle_removals(api: &Arc<Api>, store: &Store, buffer: Option<&Buffer>)
             return;
         }
     };
-    // Read once, only when a delete-data removal needs it for the folder prune.
+    if pending.is_empty() {
+        return;
+    }
+    // Read once, only when a removal needs it: for the folder prune of a
+    // delete-data removal, or for a buffer copy. Only the rows the worker
+    // still holds (SKADI-T-0806): the checks below skip the history anyway.
     let all_jobs = if pending.iter().any(|j| j.delete_data) || buffer.is_some() {
-        store.list_downloads().await.ok().map(|mut all| {
+        worker_rows(store).await.ok().map(|mut all| {
             if let Some(b) = buffer {
                 for j in &mut all {
                     b.apply(j);
@@ -1293,7 +1314,7 @@ pub fn orphan_action(
 /// `forget` keeps the files on disk — this only detaches the torrent — so the
 /// worst case of a wrong call is that a seed stops seeding, not data loss.
 async fn reconcile_session(api: &Arc<Api>, store: &Store) {
-    let jobs = match store.list_downloads().await {
+    let jobs = match worker_rows(store).await {
         Ok(j) => j,
         Err(e) => {
             tracing::warn!("list_downloads (session reconcile) failed: {e}");
@@ -1388,21 +1409,20 @@ async fn pause_released(api: &Arc<Api>, released: Vec<DownloadJob>) {
 /// tells librqbit to actually halt the transfer. Idempotent (re-pausing is a
 /// no-op), and a no-op for a queued/not-yet-added job (no info_hash).
 async fn handle_pauses(api: &Arc<Api>, store: &Store) {
-    let jobs = match store.list_downloads().await {
+    // A set-aside row's torrent stays paused too (SKADI-T-0789): a session
+    // restore starts every torrent it knows. Only those rows are read
+    // (SKADI-T-0806).
+    let jobs = match store
+        .list_downloads_with_status(&[DownloadJobStatus::Paused, DownloadJobStatus::SetAside])
+        .await
+    {
         Ok(j) => j,
         Err(e) => {
             tracing::warn!("list_downloads (pauses) failed: {e}");
             return;
         }
     };
-    // A set-aside row's torrent stays paused too (SKADI-T-0789): a session
-    // restore starts every torrent it knows.
-    for job in jobs.into_iter().filter(|j| {
-        matches!(
-            j.status,
-            DownloadJobStatus::Paused | DownloadJobStatus::SetAside
-        )
-    }) {
+    for job in jobs {
         if let Some(hash) = &job.info_hash
             && let Ok(id) = TorrentIdOrHash::parse(hash)
             && let Err(e) = api.api_torrent_action_pause(id).await
@@ -1696,6 +1716,7 @@ async fn run_job(
     metadata_timeout_secs: Option<i64>,
     set_aside: SetAsidePolicy,
     lease_secs: i64,
+    room_check: Duration,
 ) {
     let id = job.id.clone();
 
@@ -1841,7 +1862,14 @@ async fn run_job(
     if needs_room
         && let Some(b) = buffer.as_ref()
         && !wait_for_room(
-            &api, &store, b, &job, torrent_id, &info_hash, tick, lease_secs,
+            &api,
+            &store,
+            b,
+            &job,
+            torrent_id,
+            &info_hash,
+            room_wait_interval(tick, room_check, lease_secs),
+            lease_secs,
         )
         .await
     {
@@ -1911,14 +1939,55 @@ async fn set_aside_job(
     }
 }
 
-/// One room check at a time over the worker, so two new downloads cannot both
-/// take the same room (SKADI-T-0784).
+/// One room decision at a time over the worker, so two new downloads cannot
+/// both take the same room (SKADI-T-0784). Held only around the decision and
+/// what it does (evict, admit), not while rows are read (SKADI-T-0806).
 static ROOM_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// How often a waiting download says why it waits when the reason has not
+/// changed (SKADI-T-0806).
+const ROOM_WAIT_LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// The rows the worker's loops read (SKADI-T-0806): every row but the
+/// `seeded` and `removed` history, which grows forever and which no worker
+/// path needs. Every check that used the full list skips those two statuses.
+async fn worker_rows(store: &Store) -> anyhow::Result<Vec<DownloadJob>> {
+    Ok(store
+        .list_downloads_with_status(&DownloadJobStatus::WORKER_HELD)
+        .await?)
+}
+
+/// How long a download waiting for room sleeps between checks (SKADI-T-0806):
+/// the room-check setting, at least one tick and one second, and at most a
+/// third of the claim lease, so the lease renewed at each check never lapses.
+#[must_use]
+pub fn room_wait_interval(tick: Duration, room_check: Duration, lease_secs: i64) -> Duration {
+    let wait = room_check.max(tick).max(Duration::from_secs(1));
+    if lease_secs > 0 {
+        wait.min(Duration::from_secs((lease_secs as u64 / 3).max(1)))
+    } else {
+        wait
+    }
+}
+
+/// Whether a waiting download logs its reason (SKADI-T-0806): when the limit
+/// it waits on changed, and else at most once a minute.
+#[must_use]
+pub fn log_room_wait(
+    last: Option<(buffer::WaitLimit, std::time::Instant)>,
+    limit: buffer::WaitLimit,
+    now: std::time::Instant,
+) -> bool {
+    match last {
+        None => true,
+        Some((was, at)) => was != limit || now.duration_since(at) >= ROOM_WAIT_LOG_EVERY,
+    }
+}
 
 /// The buffer jobs and the buffer's free space, for a room check or a status
 /// line. `None` when the rows cannot be read.
 async fn buffer_view(store: &Store, buffer: &Buffer) -> Option<(Vec<DownloadJob>, u64)> {
-    let mut jobs = match store.list_downloads().await {
+    let mut jobs = match worker_rows(store).await {
         Ok(j) => j,
         Err(e) => {
             tracing::warn!("list_downloads (buffer room) failed: {e}");
@@ -1938,6 +2007,36 @@ async fn buffer_view(store: &Store, buffer: &Buffer) -> Option<(Vec<DownloadJob>
         })
         .unwrap_or(0);
     Some((jobs, free))
+}
+
+/// The room view the waiting downloads share (SKADI-T-0806): the last one
+/// while it is younger than `max_age` and no admit or eviction came after it;
+/// else one new read, which the other waiters then use. `None` when the rows
+/// cannot be read.
+async fn shared_room_view(
+    store: &Store,
+    buffer: &Buffer,
+    max_age: Duration,
+) -> Option<buffer::RoomView> {
+    let mut slot = buffer.room_view().lock().await;
+    if let Some(v) = slot.as_ref()
+        && v.generation == buffer.room_generation()
+        && v.read_at.elapsed() < max_age
+    {
+        return Some(v.clone());
+    }
+    // The generation before the read: an admit during the read makes the
+    // view out of date.
+    let generation = buffer.room_generation();
+    let (jobs, free) = buffer_view(store, buffer).await?;
+    let view = buffer::RoomView {
+        read_at: std::time::Instant::now(),
+        generation,
+        jobs: Arc::new(jobs),
+        free,
+    };
+    *slot = Some(view.clone());
+    Some(view)
 }
 
 /// Log the buffer's use and limits (SKADI-T-0784: the worker's status is its
@@ -1960,6 +2059,10 @@ async fn log_buffer_status(store: &Store, buffer: &Buffer) {
 /// a row that leaves `downloading` while it waits ends the wait. Both give
 /// `false`. While it waits the row stays `downloading` with client state
 /// `initializing`, which the daemon reports as queued: no stall clock runs.
+///
+/// It checks every `every` ([`room_wait_interval`]), renewing its lease at
+/// each check, and the waiting downloads share one read of the rows per
+/// check (SKADI-T-0806).
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_room(
     api: &Arc<Api>,
@@ -1968,7 +2071,7 @@ async fn wait_for_room(
     job: &DownloadJob,
     torrent_id: TorrentIdOrHash,
     info_hash: &str,
-    tick: Duration,
+    every: Duration,
     lease_secs: i64,
 ) -> bool {
     let id = job.id.as_str();
@@ -1986,8 +2089,7 @@ async fn wait_for_room(
             },
         )
         .await;
-    let mut last_reason = String::new();
-    let mut last_logged = std::time::Instant::now();
+    let mut last_logged: Option<(buffer::WaitLimit, std::time::Instant)> = None;
     loop {
         if let Err(e) = store.heartbeat(id, lease_secs).await {
             tracing::warn!(job = %id, "heartbeat (waiting for buffer room) failed: {e}");
@@ -2009,14 +2111,20 @@ async fn wait_for_room(
             }
             Err(e) => tracing::warn!(job = %id, "get_download (buffer room) failed: {e}"),
         }
-        let turn = ROOM_LOCK.lock().await;
-        let Some((jobs, free)) = buffer_view(store, buffer).await else {
-            drop(turn);
-            tokio::time::sleep(tick.max(Duration::from_secs(1))).await;
+        let Some(view) = shared_room_view(store, buffer, every).await else {
+            tokio::time::sleep(every).await;
             continue;
         };
-        let held = buffer::held_jobs(buffer, &jobs);
-        match buffer::check_room(size, job.queue(), &held, free, buffer.limits()) {
+        let turn = ROOM_LOCK.lock().await;
+        if view.generation != buffer.room_generation() {
+            // Another download was admitted, or seeds evicted, since the
+            // read: read again now rather than decide on old rows.
+            drop(turn);
+            continue;
+        }
+        let jobs = view.jobs.as_slice();
+        let held = buffer::held_jobs(buffer, jobs);
+        match buffer::check_room(size, job.queue(), &held, view.free, buffer.limits()) {
             buffer::Room::Start { evict } => {
                 for victim in &evict {
                     if let Some(v) = jobs.iter().find(|j| &j.id == victim) {
@@ -2025,7 +2133,7 @@ async fn wait_for_room(
                             store,
                             buffer,
                             v,
-                            &jobs,
+                            jobs,
                             "to make room for a new download",
                         )
                         .await;
@@ -2034,6 +2142,7 @@ async fn wait_for_room(
                 if let Err(e) = buffer.admit(id) {
                     tracing::warn!(job = %id, "could not record the buffer room: {e}");
                 }
+                buffer.bump_room_generation();
                 drop(turn);
                 tracing::info!(job = %id, size = %buffer::gb(size), evicted = evict.len(), "room in the buffer; starting");
                 log_buffer_status(store, buffer).await;
@@ -2045,22 +2154,22 @@ async fn wait_for_room(
                 // Nothing of it is downloaded: drop it from the session and its
                 // empty folder, then hold the row with the reason.
                 let _ = api.api_torrent_action_delete(torrent_id).await;
-                prune_job_folder(job, &jobs).await;
+                prune_job_folder(job, jobs).await;
                 if let Err(e) = store.mark_buffer_too_small(id, &reason).await {
                     tracing::warn!(job = %id, "mark_buffer_too_small failed: {e}");
                 }
                 return false;
             }
-            buffer::Room::Wait { reason } => {
+            buffer::Room::Wait { reason, limit } => {
                 drop(turn);
-                if reason != last_reason || last_logged.elapsed() >= SESSION_RECONCILE_EVERY {
+                let now = std::time::Instant::now();
+                if log_room_wait(last_logged, limit, now) {
                     tracing::info!(job = %id, "{reason}");
-                    last_reason = reason;
-                    last_logged = std::time::Instant::now();
+                    last_logged = Some((limit, now));
                 }
             }
         }
-        tokio::time::sleep(tick.max(Duration::from_secs(1))).await;
+        tokio::time::sleep(every).await;
     }
 }
 
@@ -2475,7 +2584,7 @@ async fn track(
                     // A buffer job's buffer copy goes at the seed limit; the library
                     // copy stays (SKADI-T-0784).
                     if let Some(b) = buffer.as_ref().filter(|b| b.recorded(&id).is_some()) {
-                        match store.list_downloads().await {
+                        match worker_rows(&store).await {
                             Ok(mut jobs) => {
                                 for j in &mut jobs {
                                     b.apply(j);
@@ -2536,7 +2645,7 @@ async fn drop_if_orphaned(
     {
         return;
     }
-    let jobs = match store.list_downloads().await {
+    let jobs = match worker_rows(store).await {
         Ok(mut j) => {
             if let Some(b) = buffer {
                 for job in &mut j {
@@ -3042,6 +3151,7 @@ mod tests {
             worker_id: "test".into(),
             poll_interval: Duration::from_secs(1),
             tick_interval: Duration::from_secs(1),
+            room_check_interval: Duration::from_secs(10),
             watch_dir: Some(watch),
             migrate: false,
             seed_policy: SeedPolicy::unlimited(),
@@ -3085,6 +3195,7 @@ mod tests {
         assert_eq!(cfg.worker_id, "skadi-worker");
         assert_eq!(cfg.poll_interval, Duration::from_secs(3));
         assert_eq!(cfg.tick_interval, Duration::from_secs(1));
+        assert_eq!(cfg.room_check_interval, Duration::from_secs(10));
 
         // An empty view yields all defaults (standalone / no daemon).
         let empty = Config::from_view(
@@ -3753,5 +3864,36 @@ mod tests {
         );
         // A path not under the incomplete dir maps to nothing (reported as-is).
         assert_eq!(map_to_complete("/elsewhere/x.mkv", inc, comp), None);
+    }
+
+    /// SKADI-T-0806: a waiting download checks at the room-check setting, not
+    /// every tick, and never so seldom that its lease lapses.
+    #[test]
+    fn the_room_wait_checks_at_its_setting_within_the_lease() {
+        let s = Duration::from_secs;
+        assert_eq!(room_wait_interval(s(1), s(10), 120), s(10));
+        // At least a tick and a second.
+        assert_eq!(room_wait_interval(s(3), s(1), 120), s(3));
+        assert_eq!(
+            room_wait_interval(Duration::ZERO, Duration::ZERO, 120),
+            s(1)
+        );
+        // At most a third of the lease.
+        assert_eq!(room_wait_interval(s(1), s(600), 120), s(40));
+        assert_eq!(room_wait_interval(s(1), s(600), 0), s(600));
+    }
+
+    /// SKADI-T-0806: "waiting for room" is logged when the limit changes, and
+    /// else at most once a minute.
+    #[test]
+    fn the_room_wait_is_logged_on_a_new_reason_or_once_a_minute() {
+        use buffer::WaitLimit::{Floor, Share};
+        let t0 = std::time::Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        assert!(log_room_wait(None, Share, t0));
+        assert!(!log_room_wait(Some((Share, t0)), Share, at(10)));
+        assert!(!log_room_wait(Some((Share, t0)), Share, at(59)));
+        assert!(log_room_wait(Some((Share, t0)), Share, at(60)));
+        assert!(log_room_wait(Some((Share, t0)), Floor, at(1)));
     }
 }

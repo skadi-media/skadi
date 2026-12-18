@@ -28,6 +28,23 @@ use skadi_core::{AppError, Result};
 use crate::schema::downloads;
 use crate::{Store, db_err};
 
+/// Rows the download list reads of this process have returned
+/// (SKADI-T-0806): `list_downloads`, `list_downloads_with_status` and
+/// `list_remove_requested`. A cheap gauge of how much of the table a loop
+/// reads; tests use it to show a hot path reads no history.
+static DOWNLOAD_ROWS_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The rows the download list reads of this process have returned so far
+/// (SKADI-T-0806).
+#[must_use]
+pub fn download_rows_read() -> u64 {
+    DOWNLOAD_ROWS_READ.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn count_rows_read(n: usize) {
+    DOWNLOAD_ROWS_READ.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Lifecycle state of a download job. Walks `Queued → Downloading →
 /// Completed|Error`; teardown is `RemoveRequested → Removed`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +117,21 @@ impl DownloadJobStatus {
                 | DownloadJobStatus::SetAside
         )
     }
+
+    /// Every status but `seeded` and `removed` (SKADI-T-0806): the rows whose
+    /// torrent or files the worker may still hold. The two left out are
+    /// finished history, which grows forever and which no worker path needs.
+    pub const WORKER_HELD: [DownloadJobStatus; 9] = [
+        DownloadJobStatus::Queued,
+        DownloadJobStatus::Downloading,
+        DownloadJobStatus::Paused,
+        DownloadJobStatus::Stalled,
+        DownloadJobStatus::BufferTooSmall,
+        DownloadJobStatus::SetAside,
+        DownloadJobStatus::Completed,
+        DownloadJobStatus::Error,
+        DownloadJobStatus::RemoveRequested,
+    ];
 
     /// Every status, for tests that walk them.
     pub const ALL: [DownloadJobStatus; 11] = [
@@ -1710,6 +1742,7 @@ impl DownloadJobRepo for Store {
                 .select(Row::as_select())
                 .load(conn)
                 .map_err(db_err)?;
+            count_rows_read(rows.len());
             rows.into_iter().map(DownloadJob::try_from).collect()
         })
         .await
@@ -1726,6 +1759,7 @@ impl DownloadJobRepo for Store {
                 .select(Row::as_select())
                 .load(conn)
                 .map_err(db_err)?;
+            count_rows_read(rows.len());
             rows.into_iter().map(DownloadJob::try_from).collect()
         })
         .await
@@ -1746,6 +1780,7 @@ impl DownloadJobRepo for Store {
                 .select(Row::as_select())
                 .load(conn)
                 .map_err(db_err)?;
+            count_rows_read(rows.len());
             rows.into_iter().map(DownloadJob::try_from).collect()
         })
         .await

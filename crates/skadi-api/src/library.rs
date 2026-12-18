@@ -1844,13 +1844,16 @@ async fn pause_all(
         .store
         .as_ref()
         .ok_or_else(|| ApiError(skadi_core::AppError::Internal("no store configured".into())))?;
-    for j in store.list_downloads().await? {
-        if matches!(
-            j.status,
-            DownloadJobStatus::Downloading | DownloadJobStatus::Queued | DownloadJobStatus::Stalled
-        ) {
-            let _ = store.request_pause(&j.id).await;
-        }
+    // Only the rows it pauses, not the history (SKADI-T-0806).
+    for j in store
+        .list_downloads_with_status(&[
+            DownloadJobStatus::Downloading,
+            DownloadJobStatus::Queued,
+            DownloadJobStatus::Stalled,
+        ])
+        .await?
+    {
+        let _ = store.request_pause(&j.id).await;
     }
     Ok(StatusCode::ACCEPTED)
 }
@@ -1865,13 +1868,12 @@ async fn resume_all(
         .store
         .as_ref()
         .ok_or_else(|| ApiError(skadi_core::AppError::Internal("no store configured".into())))?;
-    for j in store.list_downloads().await? {
-        if matches!(
-            j.status,
-            DownloadJobStatus::Paused | DownloadJobStatus::BufferTooSmall
-        ) {
-            let _ = store.resume(&j.id).await;
-        }
+    // Only the rows it resumes, not the history (SKADI-T-0806).
+    for j in store
+        .list_downloads_with_status(&[DownloadJobStatus::Paused, DownloadJobStatus::BufferTooSmall])
+        .await?
+    {
+        let _ = store.resume(&j.id).await;
     }
     Ok(StatusCode::ACCEPTED)
 }

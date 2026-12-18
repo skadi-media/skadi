@@ -53,6 +53,9 @@ on its disk, counting what downloads still have to fetch). The first limit
 reached applies.
 
 - A new download that does not fit waits, still queued, until there is room.
+  It checks again every 10 seconds (`SKADI_WORKER_ROOM_CHECK_SECS`, setting
+  `worker.room_check_secs`), and logs why it waits when the reason changes and
+  at most once a minute.
 - To make room, the worker evicts the oldest seeding copies of the same type
   first. An evicted torrent stops seeding; the library copy stays. Nothing that
   is still downloading or being copied is evicted, and nothing of another type.

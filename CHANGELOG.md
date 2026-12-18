@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- The download worker read every download row, history included, about once a second for each download waiting for buffer room, so with a long history its loop stalled, its heartbeat went stale and leases lapsed. It now reads only the rows it can still act on, a waiting download checks for room every 10 seconds (`worker.room_check_secs`) sharing one read with the others, and "waiting for room" is logged when its reason changes and at most once a minute. Pause all and Resume all read only the rows they change (SKADI-T-0806).
+
 ## [0.2.4] - 2026-12-16
 
 ### Fixed

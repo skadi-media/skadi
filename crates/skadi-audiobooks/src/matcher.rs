@@ -369,7 +369,9 @@ impl AcquirableMatcher for AudiobookMatcher {
     ) -> Vec<AcquirableMatch> {
         match self.disposition(parsed, source, completed) {
             FileDisposition::Place(m) => m,
-            FileDisposition::Quarantine(_) | FileDisposition::Ignore => vec![],
+            FileDisposition::Quarantine(_) | FileDisposition::Ignore | FileDisposition::Keep(_) => {
+                vec![]
+            }
         }
     }
 

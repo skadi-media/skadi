@@ -768,6 +768,8 @@ pub fn import_note(d: &Download) -> Option<String> {
 pub enum PlanLineKind {
     Place,
     Replace,
+    /// The library copy stays: it is as good as or better (SKADI-T-0805).
+    Keep,
     Reject,
 }
 
@@ -777,6 +779,7 @@ impl PlanLineKind {
         match self {
             PlanLineKind::Place => "place",
             PlanLineKind::Replace => "replace",
+            PlanLineKind::Keep => "keep",
             PlanLineKind::Reject => "reject",
         }
     }
@@ -827,6 +830,11 @@ pub fn plan_view(plan: &ImportPlan, target: &str) -> PlanView {
             detail: aref.clone(),
         })
         .collect();
+    lines.extend(plan.would_keep.iter().map(|(path, reason)| PlanLine {
+        kind: PlanLineKind::Keep,
+        path: path.clone(),
+        detail: reason.clone(),
+    }));
     lines.extend(plan.would_reject.iter().map(|(path, reason)| PlanLine {
         kind: PlanLineKind::Reject,
         path: path.clone(),
@@ -838,6 +846,7 @@ pub fn plan_view(plan: &ImportPlan, target: &str) -> PlanView {
         .count();
     let place = plan.would_import.len() - replace;
     let reject = plan.would_reject.len();
+    let keep = plan.would_keep.len();
     let can_import = !plan.would_import.is_empty();
     let summary = if can_import {
         let mut parts = Vec::new();
@@ -847,10 +856,18 @@ pub fn plan_view(plan: &ImportPlan, target: &str) -> PlanView {
         if replace > 0 {
             parts.push(format!("{} to replace", files(replace)));
         }
+        if keep > 0 {
+            parts.push(format!("{keep} kept"));
+        }
         if reject > 0 {
             parts.push(format!("{reject} rejected"));
         }
         parts.join(", ")
+    } else if keep > 0 {
+        format!(
+            "Nothing to import: the library already has {} at the same or a better quality.",
+            files(keep)
+        )
     } else if reject > 0 {
         format!("Nothing to import: {} rejected.", files(reject))
     } else {
@@ -891,8 +908,9 @@ pub fn import_result(outcome: &ImportOutcome) -> (bool, String) {
         .chain(outcome.failed.iter())
         .collect();
     let present = outcome.already_present.len();
+    let kept = outcome.kept.len();
     let first_reason = refused.first().map(|(_, r)| r.as_str());
-    if done == 0 && replaced == 0 && present == 0 {
+    if done == 0 && replaced == 0 && present == 0 && kept == 0 {
         return (
             false,
             match first_reason {
@@ -901,9 +919,19 @@ pub fn import_result(outcome: &ImportOutcome) -> (bool, String) {
             },
         );
     }
-    let mut text = if done == 0 && replaced == 0 {
+    let mut text = if done == 0 && replaced == 0 && present > 0 {
         // Recorded on the item, nothing placed (SKADI-T-0782).
-        format!("Already in the library: {}", files(present))
+        let mut t = format!("Already in the library: {}", files(present));
+        if kept > 0 {
+            t.push_str(&format!(", {kept} kept"));
+        }
+        t
+    } else if done == 0 && replaced == 0 {
+        // The library copies are as good or better (SKADI-T-0805).
+        format!(
+            "Kept the library copies: {} at the same or a better quality",
+            files(kept)
+        )
     } else {
         let mut t = format!("Imported {}", files(done));
         if replaced > 0 {
@@ -911,6 +939,9 @@ pub fn import_result(outcome: &ImportOutcome) -> (bool, String) {
         }
         if present > 0 {
             t.push_str(&format!(", {present} already in place"));
+        }
+        if kept > 0 {
+            t.push_str(&format!(", {kept} kept"));
         }
         t
     };
@@ -1120,6 +1151,7 @@ mod tests {
                 .map(|(p, r)| ((*p).into(), (*r).into()))
                 .collect(),
             would_replace: Vec::new(),
+            would_keep: Vec::new(),
         }
     }
 
@@ -1173,6 +1205,7 @@ mod tests {
             rejected: vec![("/dl/s.mkv".into(), "sample".into())],
             failed: vec![],
             already_present: vec![],
+            kept: vec![],
         };
         assert_eq!(
             import_result(&ok),
@@ -1210,6 +1243,46 @@ mod tests {
         assert_eq!(
             import_result(&mixed),
             (true, "Imported 1 file, 1 already in place.".into())
+        );
+        // SKADI-T-0805: a kept file is a success, and the line says so.
+        let kept = ImportOutcome {
+            kept: vec![("/dl/a.mkv".into(), "kept S01E01".into())],
+            ..Default::default()
+        };
+        assert_eq!(
+            import_result(&kept),
+            (
+                true,
+                "Kept the library copies: 1 file at the same or a better quality.".into()
+            )
+        );
+        let pack = ImportOutcome {
+            imported: vec!["/lib/a.mkv".into(), "/lib/c.mkv".into()],
+            replaced: vec!["/lib/c-old.mkv".into()],
+            kept: vec![("/dl/b.mkv".into(), "kept S01E02".into())],
+            ..Default::default()
+        };
+        assert_eq!(
+            import_result(&pack),
+            (true, "Imported 2 files, replaced 1, 1 kept.".into())
+        );
+    }
+
+    /// SKADI-T-0805: the preview lists a kept file with its reason.
+    #[test]
+    fn the_preview_lists_kept_files_with_their_reason() {
+        let mut p = plan(&[("ep-1", "/lib/S01E01.mkv", "place")], &[]);
+        p.would_keep = vec![("/dl/S01E02.mkv".into(), "kept S01E02: …".into())];
+        let v = plan_view(&p, "season");
+        assert_eq!(v.summary, "1 file to place, 1 kept");
+        assert_eq!(v.lines[1].kind, PlanLineKind::Keep);
+        assert_eq!(v.lines[1].detail, "kept S01E02: …");
+        p.would_import.clear();
+        let v = plan_view(&p, "season");
+        assert!(!v.can_import);
+        assert_eq!(
+            v.summary,
+            "Nothing to import: the library already has 1 file at the same or a better quality."
         );
     }
 

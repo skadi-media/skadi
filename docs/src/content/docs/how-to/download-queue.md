@@ -79,3 +79,15 @@ imported)`. Each download is imported once: one with an import outcome
 blocklisted. An upgrade search does not take up a finished download, since
 the item is already in the library. A failed or given-up download does not
 count: the item is searched as before.
+
+## Season packs
+
+A season pack places each of its episodes that the library lacks. An episode
+the library already has is replaced only when the pack's copy ranks higher
+under the series' quality profile: a higher quality, or the same quality and a
+higher custom-format score. Otherwise the library copy stays, and the import
+lists the file as kept with the reason (`kept S01E02: the library copy
+(WEBDL-1080p) is as good as or better than this file (HDTV-720p)`). An episode
+with no recorded quality is always replaced. The quality of a file is read from
+its name, else from the pack's folder name. The import preview shows the same
+decisions. A pack whose every episode is kept is not a failed import.

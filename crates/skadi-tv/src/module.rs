@@ -240,6 +240,7 @@ impl TelevisionModule {
             importer_factory: Some(Arc::new(EpisodeImporterFactory {
                 repo,
                 config: self.store.clone(),
+                default_profile: self.default_profile.clone(),
             })),
             notifiers: providers.notifiers.clone(),
             scoring,
@@ -366,6 +367,9 @@ impl Worker for SpawnedHunterWorker {
 struct EpisodeImporterFactory {
     repo: Arc<dyn TvRepo>,
     config: Store,
+    /// The fallback when a series' own profile row cannot be read, as in the
+    /// hunter (SKADI-T-0805).
+    default_profile: QualityProfile,
 }
 
 impl EpisodeImporterFactory {
@@ -378,6 +382,35 @@ impl EpisodeImporterFactory {
                 SeriesNaming::from_view(&view)
             }
             Err(_) => SeriesNaming::default(),
+        }
+    }
+
+    /// The rule a pack import judges held episodes by (SKADI-T-0805): the
+    /// series' own profile, as the hunter resolves it, and the custom formats
+    /// of the TV domain.
+    async fn upgrade_rule(
+        &self,
+        profile: skadi_core::ProfileId,
+        exempt: Option<skadi_core::EpisodeId>,
+    ) -> crate::matcher::UpgradeRule {
+        let definitions = default_definitions();
+        let profile = match skadi_hunter::services::resolve_profile_by_id(
+            &self.config,
+            profile,
+            &definitions,
+        )
+        .await
+        {
+            Some(p) => p,
+            None => resolve_active_profile(&self.config, &self.default_profile, &definitions).await,
+        };
+        let formats =
+            skadi_hunter::services::resolve_custom_formats(&self.config, MediaKind::Series).await;
+        crate::matcher::UpgradeRule {
+            profile,
+            definitions,
+            formats,
+            exempt,
         }
     }
 
@@ -404,14 +437,16 @@ impl ImporterFactory for EpisodeImporterFactory {
     async fn for_acquirable(&self, acquirable: &AcquirableRef) -> Result<Arc<dyn Importer>> {
         // Either shape names one series (SKADI-T-0590): an episode ref through
         // its episode, a season-pack ref directly.
-        let series_id = match crate::acquirable::TvAcquirable::parse(acquirable)? {
-            crate::acquirable::TvAcquirable::Season { series, .. } => series,
+        let (series_id, exempt) = match crate::acquirable::TvAcquirable::parse(acquirable)? {
+            crate::acquirable::TvAcquirable::Season { series, .. } => (series, None),
             crate::acquirable::TvAcquirable::Episode(episode_id) => {
-                self.repo
+                let series = self
+                    .repo
                     .get_episode(episode_id)
                     .await?
                     .ok_or_else(|| AppError::NotFound(format!("Episode {episode_id} not found")))?
-                    .series_id
+                    .series_id;
+                (series, Some(episode_id))
             }
         };
         // Load the series with ALL its episodes so the matcher can resolve every
@@ -422,7 +457,9 @@ impl ImporterFactory for EpisodeImporterFactory {
             .await?
             .ok_or_else(|| AppError::NotFound(format!("Series {series_id} not found")))?;
         let episodes = series.episodes.clone();
-        let matcher = EpisodeMatcher::with_naming(series, episodes, self.naming().await);
+        let rule = self.upgrade_rule(series.profile, exempt).await;
+        let matcher = EpisodeMatcher::with_naming(series, episodes, self.naming().await)
+            .with_upgrade_rule(rule);
         let g = self.guards().await;
         Ok(Arc::new(
             DefaultImporter::new(matcher)

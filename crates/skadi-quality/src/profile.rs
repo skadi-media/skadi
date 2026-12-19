@@ -156,6 +156,42 @@ impl QualityProfile {
         }
     }
 
+    /// Does a file at `candidate` quality and format score rank above the held
+    /// one (SKADI-T-0805)? The two axes the hunter's upgrade ranking uses: a
+    /// higher rank in `allowed`, or the same rank and a higher custom-format
+    /// score. Used at import, where the file is already here, so the cutoff
+    /// (which only stops the search for more) does not apply.
+    ///
+    /// A held file with no recorded quality (`None` or the unknown marker) is
+    /// always replaceable. A held quality outside the profile ranks below
+    /// everything allowed, as in [`decide_id`](Self::decide_id). A candidate
+    /// outside the profile never ranks above a known held quality. With
+    /// upgrades off, nothing replaces a known held quality.
+    #[must_use]
+    pub fn ranks_above(
+        &self,
+        candidate: QualityId,
+        candidate_score: i32,
+        current: Option<QualityId>,
+        current_score: i32,
+    ) -> bool {
+        let Some(cur) = current.filter(|q| !crate::is_unknown_quality(*q)) else {
+            return true;
+        };
+        if !self.upgrade_allowed {
+            return false;
+        }
+        let Some(cand_rank) = self.rank(candidate) else {
+            return false;
+        };
+        match self.rank(cur) {
+            None => true,
+            Some(cur_rank) => {
+                cand_rank > cur_rank || (cand_rank == cur_rank && candidate_score > current_score)
+            }
+        }
+    }
+
     /// Whether an aggregate custom-format `score` clears the profile floor.
     #[must_use]
     pub fn accepts_format_score(&self, score: i32) -> bool {
@@ -302,6 +338,30 @@ mod tests {
             p.decide(&quality(mid), Some(&quality(low))),
             Decision::Reject
         );
+    }
+
+    /// SKADI-T-0805: the import-time ranking of a file against the held one.
+    #[test]
+    fn ranks_above_compares_rank_then_format_score() {
+        let (mut p, low, mid, high) = profile();
+        // Higher rank wins, lower loses, the cutoff does not stop it.
+        assert!(p.ranks_above(high, 0, Some(mid), 0));
+        assert!(!p.ranks_above(low, 0, Some(mid), 0));
+        // Same rank: only a higher format score wins; equal keeps.
+        assert!(!p.ranks_above(mid, 0, Some(mid), 0));
+        assert!(p.ranks_above(mid, 10, Some(mid), 0));
+        assert!(!p.ranks_above(high, 0, Some(high), 10));
+        // No recorded quality: replaceable, whatever the candidate.
+        assert!(p.ranks_above(low, 0, None, 0));
+        assert!(p.ranks_above(QualityId::new(), 0, Some(crate::UNKNOWN_QUALITY_ID), 0));
+        // Held outside the profile ranks below anything allowed.
+        assert!(p.ranks_above(low, 0, Some(QualityId::new()), 0));
+        // A candidate outside the profile never beats a known held quality.
+        assert!(!p.ranks_above(QualityId::new(), 100, Some(low), 0));
+        // Upgrades off: nothing replaces a known held quality.
+        p.upgrade_allowed = false;
+        assert!(!p.ranks_above(high, 0, Some(low), 0));
+        assert!(p.ranks_above(high, 0, None, 0));
     }
 
     #[test]

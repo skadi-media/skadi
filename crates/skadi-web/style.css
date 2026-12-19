@@ -1420,6 +1420,7 @@ p.genres.muted {
 .seed-plan-kind { font-weight: 600; text-transform: uppercase; font-size: 0.7rem; }
 .seed-plan-kind.place { color: var(--ok); }
 .seed-plan-kind.replace { color: var(--gold); }
+.seed-plan-kind.keep { color: var(--faint); }
 .seed-plan-kind.reject { color: var(--bad); }
 /* Activity row actions (SKADI-T-0691): admin-only buttons at the row's end;
    the outcome line sits above the board, since a removed run leaves it. */

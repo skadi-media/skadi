@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- A season-pack import, by the hunter or by hand, places the pack's missing episodes and replaces an episode the library has only when the pack's copy ranks higher under the series' quality profile. Each other file is kept out with a reason, the preview shows the same, and a pack whose every episode is kept is not a failed import (SKADI-T-0805).
+
 ## [0.2.5] - 2026-12-18
 
 ### Fixed

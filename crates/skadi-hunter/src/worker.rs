@@ -912,6 +912,9 @@ impl Worker for HunterWorker {
 
             // Re-read each tick; `None` until the first successful config read.
             let mut retention_days: Option<i64> = None;
+            // Days a `removed` download row is kept (SKADI-T-0807); 0 or unset
+            // keeps them.
+            let mut removed_download_days: i64 = 0;
             // `sweep_max_concurrent` was documented as config-plane tunable but
             // only ever came from the constructor argument, so setting it did
             // nothing (SKADI-T-0440). The stored value now wins when present;
@@ -951,6 +954,7 @@ impl Worker for HunterWorker {
                             // Retention is read the same way, so a change applies
                             // without a restart (SKADI-T-0440).
                             retention_days = get("history.retention_days").map(|d| d.max(0));
+                            removed_download_days = get("downloads.removed_retention_days").unwrap_or(0).clamp(0, 36_500);
                             live_concurrent = get("sweep_max_concurrent")
                                 // `0` would stop the sweep entirely, which is
                                 // never what an operator means by a concurrency
@@ -1034,6 +1038,15 @@ impl Worker for HunterWorker {
                                 Ok(n) if n > 0 => tracing::debug!(purged = n, "purged old decision rows"),
                                 Ok(_) => {}
                                 Err(e) => tracing::warn!(error = %e, "decision retention purge failed"),
+                            }
+                        }
+                        // Removed download rows (SKADI-T-0807). Off unless set.
+                        if removed_download_days > 0 {
+                            let cutoff = Utc::now() - chrono::Duration::days(removed_download_days);
+                            match skadi_store::DownloadJobRepo::purge_removed_downloads_before(&self.services.store, cutoff).await {
+                                Ok(n) if n > 0 => tracing::debug!(purged = n, "purged old removed downloads"),
+                                Ok(_) => {}
+                                Err(e) => tracing::warn!(error = %e, "removed downloads purge failed"),
                             }
                         }
                         let concurrent = live_concurrent.unwrap_or(self.max_concurrent);

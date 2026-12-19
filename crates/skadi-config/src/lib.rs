@@ -426,6 +426,15 @@ pub const REGISTRY: &[ConfigKeySpec] = &[
         default: "90",
         tier: Tier::Tier1,
     },
+    // How long a `removed` download row is kept (SKADI-T-0807). Every removed
+    // transfer stays in `downloads` as history, so the table grows without
+    // bound. `0` (the default) keeps them for ever, as before.
+    ConfigKeySpec {
+        key: "downloads.removed_retention_days",
+        kind: ValueKind::U64,
+        default: "0",
+        tier: Tier::Tier1,
+    },
     // Sonarr's "search for undated episodes" (SKADI-T-0446). An episode with no
     // air date has not aired, so it is not searched: those rows are the least
     // likely to have a real release (a provider placeholder, a season stub), each
@@ -998,6 +1007,10 @@ pub const HELP: &[(&str, &str)] = &[
     (
         "history.retention_days",
         "How many days history, trace events and decisions are kept. 0 keeps them for ever.",
+    ),
+    (
+        "downloads.removed_retention_days",
+        "How many days the record of a removed download is kept. 0 keeps them for ever.",
     ),
     (
         "blocklist.auto_ttl_hours",

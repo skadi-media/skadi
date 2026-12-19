@@ -690,6 +690,10 @@ pub trait DownloadJobRepo: Send + Sync {
     ) -> Result<Vec<DownloadJob>>;
     /// Mark a job fully `removed` (the worker has torn it down).
     async fn mark_removed(&self, id: &str) -> Result<()>;
+    /// Delete the `removed` rows last updated before `cutoff` (SKADI-T-0807),
+    /// and return how many went. Only `removed` rows: the worker reads a
+    /// deleted row as removed, and no other path needs that history.
+    async fn purge_removed_downloads_before(&self, cutoff: DateTime<Utc>) -> Result<usize>;
 }
 
 /// Parse a stored `files` JSON array back into abs paths (tolerant: a malformed
@@ -1816,6 +1820,19 @@ impl DownloadJobRepo for Store {
                 .execute(conn)
                 .map_err(db_err)?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn purge_removed_downloads_before(&self, cutoff: DateTime<Utc>) -> Result<usize> {
+        self.with_conn(move |conn| {
+            diesel::delete(
+                downloads::table
+                    .filter(downloads::status.eq(DownloadJobStatus::Removed.as_str()))
+                    .filter(downloads::updated_at.lt(Timestamp(cutoff))),
+            )
+            .execute(conn)
+            .map_err(db_err)
         })
         .await
     }

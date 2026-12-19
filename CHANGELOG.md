@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- The `downloads` table has indexes on `status` and on (`target_kind`, `target_ref`), so the worker's status reads and the per-item lookups no longer read the whole table. A new setting, `downloads.removed_retention_days` (default 0, off), deletes removed download rows older than that many days on the hunter's sweep (SKADI-T-0807).
+
 ## [0.2.5] - 2026-12-18
 
 ### Fixed

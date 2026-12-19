@@ -2246,6 +2246,15 @@ pub async fn import(state: &mut AcquireState, importer: &dyn Importer) -> Result
                 "import: destination already holds this item; treating as imported"
             );
             outcome.imported = std::mem::take(&mut outcome.already_present);
+        } else if !outcome.kept.is_empty() && outcome.failed.is_empty() {
+            // Every episode the download names is already in the library at
+            // the same or a better quality (SKADI-T-0805): the library is left
+            // as it is, and that is not a failure of the release.
+            tracing::info!(
+                acquirable = %state.acquirable.0,
+                files = outcome.kept.len(),
+                "import: the library already holds these at the same or a better quality"
+            );
         } else {
             // Keep the outcome on a failure too (SKADI-T-0592): the task wrapper
             // reads it to tell "nothing here was media" from "something broke".
@@ -2301,6 +2310,7 @@ pub(crate) fn audio_language_refusal(original: &str, tracks: &[Vec<String>]) -> 
 pub fn import_was_unusable(outcome: &skadi_importer::ImportOutcome) -> bool {
     outcome.imported.is_empty()
         && outcome.already_present.is_empty()
+        && outcome.kept.is_empty()
         && outcome.quarantined.is_empty()
         && outcome.failed.is_empty()
         && !outcome.rejected.is_empty()
@@ -2348,6 +2358,9 @@ fn import_failure_summary(outcome: &skadi_importer::ImportOutcome) -> String {
     }
     if !outcome.quarantined.is_empty() {
         parts.push(format!("quarantined: {}", outcome.quarantined.len()));
+    }
+    if !outcome.kept.is_empty() {
+        parts.push(format!("kept: {}", outcome.kept.len()));
     }
     if !reasons.is_empty() {
         parts.push(format!("reasons: {}", reasons.join("; ")));
@@ -2407,6 +2420,16 @@ async fn fan_event(
 /// The payload's `message` names what it replaced, because "upgraded to 2160p" is
 /// only useful next to what it replaced.
 pub async fn notify(state: &AcquireState, notifiers: &[Arc<dyn Notifier>]) -> Result<()> {
+    // Nothing placed: every file was kept out because the library already
+    // holds it at the same or a better quality (SKADI-T-0805). No import to
+    // announce.
+    if state
+        .outcome
+        .as_ref()
+        .is_some_and(|o| o.imported.is_empty() && !o.kept.is_empty())
+    {
+        return Ok(());
+    }
     let replaced: &[std::path::PathBuf] = state
         .outcome
         .as_ref()
@@ -3251,6 +3274,44 @@ mod snatch_monitor_tests {
         let msg = err.to_string();
         assert!(msg.contains("rejected: 1"), "{msg}");
         assert!(msg.contains("no matching acquirable"), "{msg}");
+    }
+
+    /// SKADI-T-0805: a pack whose every file is kept (the library already has
+    /// each episode at the same or a better quality) is not a failed import:
+    /// nothing is placed, the release is not blocklisted, the data stays.
+    #[tokio::test]
+    async fn import_with_every_file_kept_is_not_a_failure() {
+        struct KeepAll;
+        impl AcquirableMatcher for KeepAll {
+            fn match_file(
+                &self,
+                _: &ParsedRelease,
+                _: &std::path::Path,
+                _: &CompletedDownload,
+            ) -> Vec<AcquirableMatch> {
+                vec![]
+            }
+            fn disposition(
+                &self,
+                _: &ParsedRelease,
+                _: &std::path::Path,
+                _: &CompletedDownload,
+            ) -> skadi_importer::FileDisposition {
+                skadi_importer::FileDisposition::Keep("kept S01E01".into())
+            }
+        }
+        let mut state = state_with_chosen(ReleaseFetch::Magnet("magnet:?xt=urn:btih:abc".into()));
+        state.handle = Some(DownloadHandle {
+            native_id: "h1".into(),
+            category: "5000".into(),
+        });
+        state.completed_paths = Some(vec![PathBuf::from("/nowhere/Show.S01E01.mkv")]);
+        let importer: Arc<dyn skadi_importer::Importer> = Arc::new(DefaultImporter::new(KeepAll));
+        super::import(&mut state, importer.as_ref()).await.unwrap();
+        let outcome = state.outcome.as_ref().unwrap();
+        assert!(outcome.imported.is_empty());
+        assert_eq!(outcome.kept.len(), 1);
+        assert!(!import_was_unusable(outcome), "kept files are not junk");
     }
 
     /// SKADI-T-0385: a re-download of something already imported hits the `Skip`

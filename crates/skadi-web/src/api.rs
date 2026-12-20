@@ -48,14 +48,26 @@ pub fn store_token(token: &str) {
         let _ = s.set_item(TOKEN_KEY, token);
     }
     clear_auth_expired();
+    // A new sign-in starts with no kept lists (SKADI-T-0808).
+    crate::library_store::clear();
 }
 
-/// Forget the token this browser holds, and the role it was signed in as.
+/// Forget the token this browser holds, the role it was signed in as, and
+/// the library lists kept for it (SKADI-T-0808).
 pub fn forget_token() {
     if let Some(s) = storage() {
         let _ = s.remove_item(TOKEN_KEY);
     }
     set_role(None);
+    crate::library_store::clear();
+}
+
+/// Who the library lists kept in memory belong to (SKADI-T-0808): the token
+/// this browser is signed in with, or `""` with none (open mode). A list kept
+/// for one key is never shown under another.
+#[must_use]
+pub fn session_key() -> String {
+    api_token().unwrap_or_default()
 }
 
 thread_local! {
@@ -742,6 +754,48 @@ pub async fn get_if_changed<T: serde::de::DeserializeOwned>(
     Ok(Some(parsed))
 }
 
+/// What a conditional GET found (SKADI-T-0808).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Conditional<T> {
+    /// `304`: what the caller holds is still current.
+    NotModified,
+    /// `200`: the new value and its `ETag` (absent from an older server).
+    Fresh { value: T, etag: Option<String> },
+}
+
+/// GET `url` with `If-None-Match: etag` when the caller holds a copy
+/// (SKADI-T-0808). The library lists answer `304` with no body when nothing
+/// the member can see changed, so an unchanged list costs no transfer and no
+/// parse. Unlike [`get_if_changed`], which compares bodies after downloading
+/// them, this asks the server.
+pub async fn get_conditional<T: serde::de::DeserializeOwned>(
+    url: &str,
+    what: &str,
+    etag: Option<&str>,
+) -> Result<Conditional<T>, ApiError> {
+    let mut req = get(url)?;
+    if let Some(tag) = etag {
+        req = req.header("If-None-Match", tag);
+    }
+    let resp = req.send().await.noted()?;
+    if resp.status() == 304 {
+        return Ok(Conditional::NotModified);
+    }
+    if !resp.ok() {
+        return Err(ApiError(format!("{what} -> HTTP {}", resp.status())));
+    }
+    let etag = resp.headers().get("etag");
+    let value = resp.json::<T>().await?;
+    Ok(Conditional::Fresh { value, etag })
+}
+
+/// The URL of the series list the library pages read (`view=summary`, see
+/// [`list_series`]).
+#[must_use]
+pub fn series_list_url() -> String {
+    format!("{API_BASE}/series?view=summary")
+}
+
 /// `GET /movies/{id}`, only when it changed since `last` (see [`get_if_changed`]).
 pub async fn get_movie_if_changed(
     id: &str,
@@ -938,10 +992,7 @@ pub struct SeriesSearchResult {
 /// this deserialises unchanged. Use `get_series` for the detail page, which does
 /// need the full episode.
 pub async fn list_series() -> Result<Vec<Series>, ApiError> {
-    let resp = get(&format!("{API_BASE}/series?view=summary"))?
-        .send()
-        .await
-        .noted()?;
+    let resp = get(&series_list_url())?.send().await.noted()?;
     if !resp.ok() {
         return Err(ApiError(format!("list series -> HTTP {}", resp.status())));
     }

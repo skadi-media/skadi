@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- The web app keeps the films, TV and audiobooks lists across navigation and shows them at once on return, then checks them with the server. `/movies`, `/series` and `/books` send an ETag per member and answer 304 when the list did not change. Sign-in and sign-out clear the kept lists (SKADI-T-0808).
+
 ## [0.2.6] - 2026-12-20
 
 ### Changed

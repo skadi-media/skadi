@@ -3745,3 +3745,43 @@ fn the_check_settings_read_their_value_or_default() {
     );
     assert_eq!(config_value(&keys, "nope"), None);
 }
+
+/// The library lists kept across navigation (SKADI-T-0808): a kept list is
+/// reused for the same session, hidden from another, and cleared by sign-in
+/// and sign-out.
+#[wasm_bindgen_test]
+fn kept_library_lists_belong_to_one_session_and_sign_out_clears_them() {
+    use skadi_web::library_store;
+    let storage = web_sys::window().unwrap().local_storage().unwrap().unwrap();
+    skadi_web::api::forget_token();
+    assert!(library_store::movies().is_none(), "empty after sign-out");
+
+    let film = Movie {
+        id: "m1".into(),
+        title: "Robin's Film".into(),
+        ..Default::default()
+    };
+    library_store::keep_movies_for_test(Some("W/\"1\"".into()), vec![film]);
+    let kept = library_store::movies().expect("reused on return");
+    assert_eq!(kept[0].id, "m1");
+
+    // Another session (a sign-in in another tab writes the token): not shown.
+    storage.set_item("skadi.token", "another-member").unwrap();
+    assert!(
+        library_store::movies().is_none(),
+        "never another member's list"
+    );
+    storage.remove_item("skadi.token").unwrap();
+    assert!(library_store::movies().is_some());
+
+    // Signing in starts empty; signing out clears.
+    skadi_web::api::store_token("a-device-token");
+    assert!(library_store::movies().is_none(), "a sign-in starts empty");
+    library_store::keep_movies_for_test(None, vec![Movie::default()]);
+    assert!(library_store::movies().is_some());
+    skadi_web::api::forget_token();
+    assert!(
+        library_store::movies().is_none(),
+        "sign-out clears the store"
+    );
+}

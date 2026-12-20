@@ -71,9 +71,16 @@ pub fn MoviesPage() -> impl IntoView {
 
     // Adding lives in the unified `/add` view (SKADI-T-0248); this page is purely
     // the library wall now.
+    // The list kept from the last visit shows at once; the fetch then asks
+    // the server whether it changed and re-renders only if it did
+    // (SKADI-T-0808).
+    if let Some(m) = crate::library_store::movies() {
+        movies.set(m);
+        load.done();
+    }
     let fetch = move || {
         spawn_local(async move {
-            if let Some(m) = load.settle(api::list_movies().await) {
+            if let Some(Some(m)) = load.settle(crate::library_store::refresh_movies().await) {
                 let _ = movies.try_set(m);
             }
         });

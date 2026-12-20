@@ -81,9 +81,14 @@ pub fn TvPage() -> impl IntoView {
     let role_signal = use_context::<crate::subnav::RoleCtx>().map(|r| r.0);
     let is_admin = move || role_signal.and_then(|r| r.get()).as_deref() == Some("admin");
 
+    // Kept list first, then revalidate (SKADI-T-0808, see the films page).
+    if let Some(s) = crate::library_store::series() {
+        series.set(s);
+        load.done();
+    }
     let fetch = move || {
         spawn_local(async move {
-            if let Some(s) = load.settle(api::list_series().await) {
+            if let Some(Some(s)) = load.settle(crate::library_store::refresh_series().await) {
                 let _ = series.try_set(s);
             }
         });

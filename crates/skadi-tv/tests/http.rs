@@ -681,3 +681,72 @@ async fn new_imports_resolve_episodes_by_the_member_policy() {
         .unwrap();
     assert!(no_drama.is_empty(), "a blocked genre hides the series");
 }
+
+// --- ETag / 304 (SKADI-T-0808) ---
+
+/// GET `uri` with an optional `If-None-Match`: the status and the `ETag`.
+async fn get_tagged(
+    router: Router,
+    uri: &str,
+    if_none_match: Option<&str>,
+) -> (StatusCode, String) {
+    let mut builder = Request::builder().method("GET").uri(uri);
+    if let Some(t) = if_none_match {
+        builder = builder.header("if-none-match", t);
+    }
+    let res = router
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let tag = res
+        .headers()
+        .get("etag")
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default();
+    (res.status(), tag)
+}
+
+/// The summary list answers 304 to its own tag, a new tag when the list
+/// changes, and never shares a tag between members.
+#[tokio::test]
+async fn the_summary_list_is_revalidated_by_etag_per_member() {
+    use skadi_api::household::{Member, Role};
+    let h = harness().await;
+    let (_series, episode) = seed(&h.store).await;
+    let uri = "/series?view=summary";
+
+    let (s, tag) = get_tagged(h.http.routes(), uri, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!tag.is_empty(), "the list carries an ETag");
+    let (s, again) = get_tagged(h.http.routes(), uri, Some(&tag)).await;
+    assert_eq!(s, StatusCode::NOT_MODIFIED, "unchanged: 304");
+    assert_eq!(again, tag);
+
+    // Another member with the same view of the library still gets a 200 and
+    // a tag of their own.
+    let other = Member {
+        id: "member-2".into(),
+        role: Role::Member,
+        ..Member::open_mode_admin()
+    };
+    let routes = h.http.routes().layer(axum::Extension(other));
+    let (s, theirs) = get_tagged(routes, uri, Some(&tag)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_ne!(theirs, tag);
+
+    // An episode status the list shows changes: a new tag, and a 200.
+    h.store
+        .set_episode_status(
+            episode,
+            AcquisitionStatus::Failed {
+                attempts: 1,
+                reason: skadi_core::FailureReason::NoSuitableRelease,
+                retry_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    let (s, changed) = get_tagged(h.http.routes(), uri, Some(&tag)).await;
+    assert_eq!(s, StatusCode::OK, "changed: the full list");
+    assert_ne!(changed, tag);
+}

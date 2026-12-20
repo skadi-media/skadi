@@ -1590,3 +1590,73 @@ async fn new_imports_resolve_editions_by_the_member_policy() {
         .unwrap();
     assert!(gone.is_empty(), "a deleted film's imports drop out");
 }
+
+// --- ETag / 304 (SKADI-T-0808) ---
+
+/// GET `uri` with an optional `If-None-Match`: the status and the `ETag`.
+async fn get_tagged(
+    router: Router,
+    uri: &str,
+    if_none_match: Option<&str>,
+) -> (StatusCode, String) {
+    let mut builder = Request::builder().method("GET").uri(uri);
+    if let Some(t) = if_none_match {
+        builder = builder.header("if-none-match", t);
+    }
+    let res = router
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let tag = res
+        .headers()
+        .get("etag")
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default();
+    (res.status(), tag)
+}
+
+/// `/movies` answers 304 to its own tag, a new tag when a film is added, and
+/// a different tag for a member whose policy hides the film.
+#[tokio::test]
+async fn the_movie_list_is_revalidated_by_etag_per_member() {
+    use skadi_api::household::{MaxRating, Member, Policy, Role};
+    let h = harness().await;
+    let (profile_id, root_path) = register_profile_and_root(&h.store).await;
+    let add = |tmdb: u64| serde_json::json!({ "tmdb_id": tmdb, "profile": profile_id, "root_folder": root_path });
+    let (s, _) = call(h.http.routes(), "POST", "/movies", Some(add(603))).await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    let (s, tag) = get_tagged(h.http.routes(), "/movies", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!tag.is_empty());
+    let (s, again) = get_tagged(h.http.routes(), "/movies", Some(&tag)).await;
+    assert_eq!(s, StatusCode::NOT_MODIFIED);
+    assert_eq!(again, tag);
+
+    // A kid whose ceiling hides the R-rated film: own tag, full answer.
+    let kid = Member {
+        id: "kid-1".into(),
+        role: Role::Kid,
+        policy: Policy {
+            max_rating: MaxRating {
+                movie: Some("PG".into()),
+                series: None,
+            },
+            ..Policy::default()
+        },
+        ..Member::open_mode_admin()
+    };
+    let kid_routes = || h.http.routes().layer(axum::Extension(kid.clone()));
+    let (s, kid_tag) = get_tagged(kid_routes(), "/movies", Some(&tag)).await;
+    assert_eq!(s, StatusCode::OK, "the admin's tag is not the kid's");
+    assert_ne!(kid_tag, tag);
+    let (s, _) = get_tagged(kid_routes(), "/movies", Some(&kid_tag)).await;
+    assert_eq!(s, StatusCode::NOT_MODIFIED);
+
+    // A second film: the admin's list changed.
+    let (s, _) = call(h.http.routes(), "POST", "/movies", Some(add(604))).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, changed) = get_tagged(h.http.routes(), "/movies", Some(&tag)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_ne!(changed, tag);
+}

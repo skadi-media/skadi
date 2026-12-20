@@ -178,6 +178,7 @@ struct ListParams {
 async fn list_movies(
     State(http): State<MoviesHttp>,
     member: Option<axum::extract::Extension<skadi_api::household::Member>>,
+    headers: axum::http::HeaderMap,
     Query(params): Query<ListParams>,
 ) -> Result<impl IntoResponse, ApiError> {
     let member = skadi_api::household::member_or_admin(member);
@@ -247,7 +248,13 @@ async fn list_movies(
     // Each record carries its sort key, so clients order by the server's rule
     // instead of holding a copy of it (SKADI-T-0737).
     let movies: Vec<ListedMovie> = movies.into_iter().map(ListedMovie::from).collect();
-    Ok(([("x-total-count", total.to_string())], Json(movies)))
+    // ETag + 304 (SKADI-T-0808): the web app revalidates the list it keeps.
+    Ok(skadi_api::etag::conditional_json(
+        &headers,
+        &member,
+        &[("x-total-count", total.to_string())],
+        &movies,
+    ))
 }
 
 /// A movie as `GET /movies` lists it: the record plus its title sort key and,

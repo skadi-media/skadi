@@ -166,6 +166,7 @@ struct ListParams {
 async fn list_series(
     State(http): State<TelevisionHttp>,
     member: Option<axum::extract::Extension<skadi_api::household::Member>>,
+    headers: axum::http::HeaderMap,
     Query(params): Query<ListParams>,
 ) -> Result<impl IntoResponse, ApiError> {
     let member = skadi_api::household::member_or_admin(member);
@@ -203,9 +204,12 @@ async fn list_series(
     }
     if params.view.as_deref() == Some("summary") {
         let slim: Vec<SeriesSummaryDto> = series.iter().map(SeriesSummaryDto::from).collect();
-        return Ok((
-            [("x-total-count", total.to_string())],
-            Json(serde_json::to_value(slim).unwrap_or_default()),
+        // ETag + 304 (SKADI-T-0808): the web app revalidates the list it keeps.
+        return Ok(skadi_api::etag::conditional_json(
+            &headers,
+            &member,
+            &[("x-total-count", total.to_string())],
+            &serde_json::to_value(slim).unwrap_or_default(),
         ));
     }
     // Each record carries its sort key (SKADI-T-0737).
@@ -216,9 +220,11 @@ async fn list_series(
             skadi_core::sorting::Titled::new(s, &title)
         })
         .collect();
-    Ok((
-        [("x-total-count", total.to_string())],
-        Json(serde_json::to_value(series).unwrap_or_default()),
+    Ok(skadi_api::etag::conditional_json(
+        &headers,
+        &member,
+        &[("x-total-count", total.to_string())],
+        &serde_json::to_value(series).unwrap_or_default(),
     ))
 }
 

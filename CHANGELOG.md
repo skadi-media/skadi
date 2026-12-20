@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - A season-pack import, by the hunter or by hand, places the pack's missing episodes and replaces an episode the library has only when the pack's copy ranks higher under the series' quality profile. Each other file is kept out with a reason, the preview shows the same, and a pack whose every episode is kept is not a failed import (SKADI-T-0805).
+- The `downloads` table has indexes on `status` and on (`target_kind`, `target_ref`), so the worker's status reads and the per-item lookups no longer read the whole table. A new setting, `downloads.removed_retention_days` (default 0, off), deletes removed download rows older than that many days on the hunter's sweep (SKADI-T-0807).
 
 ## [0.2.5] - 2026-12-18
 

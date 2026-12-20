@@ -1128,6 +1128,148 @@ async fn assert_worker_held_contract(store: &Store, label: &str) {
     );
 }
 
+/// The retention of `removed` rows (SKADI-T-0807) on both backends: a purge
+/// deletes the `removed` rows older than the cutoff and nothing else.
+async fn assert_removed_retention_contract(store: &Store, label: &str) {
+    for name in ["kept", "gone"] {
+        let job = store
+            .enqueue(&NewDownloadJob {
+                acquirable_ref: format!("Retain.{name}"),
+                source: format!("magnet:?retain-{name}"),
+                category: None,
+                incomplete_dir: None,
+                complete_dir: None,
+            })
+            .await
+            .unwrap();
+        if name == "gone" {
+            store.request_remove(&job.id, false).await.unwrap();
+            store.mark_removed(&job.id).await.unwrap();
+        }
+    }
+    let removed = |rows: &[skadi_store::DownloadJob]| {
+        rows.iter()
+            .filter(|r| r.status == DownloadJobStatus::Removed)
+            .count()
+    };
+    let before = store.list_downloads().await.unwrap();
+    assert!(removed(&before) >= 1, "{label}: a removed row to purge");
+
+    // A cutoff in the past keeps the rows just removed.
+    let past = Utc::now() - Duration::days(1);
+    assert_eq!(
+        store.purge_removed_downloads_before(past).await.unwrap(),
+        0,
+        "{label}: nothing older than a day"
+    );
+
+    let future = Utc::now() + Duration::minutes(1);
+    assert_eq!(
+        store.purge_removed_downloads_before(future).await.unwrap(),
+        removed(&before),
+        "{label}: every removed row goes"
+    );
+    let after = store.list_downloads().await.unwrap();
+    assert_eq!(removed(&after), 0, "{label}");
+    assert_eq!(
+        after.len(),
+        before.len() - removed(&before),
+        "{label}: the other rows stay"
+    );
+    assert!(
+        after.iter().any(|r| r.acquirable_ref == "Retain.kept"),
+        "{label}"
+    );
+}
+
+#[derive(diesel::QueryableByName)]
+struct PlanLine {
+    #[diesel(sql_type = diesel::sql_types::Text, column_name = "QUERY PLAN")]
+    line: String,
+}
+
+/// `EXPLAIN` of `sql` on Postgres, one string.
+fn pg_plan(conn: &mut PgConnection, sql: &str) -> String {
+    diesel::sql_query(format!("EXPLAIN {sql}"))
+        .load::<PlanLine>(conn)
+        .expect("explain")
+        .into_iter()
+        .map(|l| l.line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The Postgres planner uses the indexes of SKADI-T-0807 for the worker's
+/// status read and the per-item lookups, on a table shaped like the live one:
+/// many `removed` rows, few live ones. The SQL has the shape the store's
+/// queries send (`list_downloads_with_status(WORKER_HELD)`,
+/// `live_download_for`, `unimported_downloads_for`); the planner settings are
+/// the defaults (no `enable_seqscan = off`).
+fn assert_download_indexes_used_on_postgres(url: &str) {
+    let mut conn = PgConnection::establish(url).expect("connect");
+    diesel::sql_query(
+        "INSERT INTO downloads (id, acquirable_ref, source, status, progress_bytes, \
+         total_bytes, files, delete_data, created_at, updated_at, target_kind, target_ref) \
+         SELECT 'bulk-' || g, 'Bulk.' || g, 'magnet:?bulk-' || g, \
+         CASE WHEN g % 50 = 0 THEN 'seeded' ELSE 'removed' END, 0, 0, '[]'::jsonb, false, \
+         now() - g * interval '1 minute', now() - g * interval '1 minute', \
+         CASE g % 3 WHEN 0 THEN 'movie' WHEN 1 THEN 'tv' ELSE 'audiobook' END, \
+         'item-' || (g % 5000) \
+         FROM generate_series(1, 20000) AS g",
+    )
+    .execute(&mut conn)
+    .expect("bulk insert");
+    diesel::sql_query("ANALYZE downloads")
+        .execute(&mut conn)
+        .expect("analyze");
+
+    let held = DownloadJobStatus::WORKER_HELD
+        .iter()
+        .map(|s| format!("'{}'", s.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let worker = pg_plan(
+        &mut conn,
+        &format!(
+            "SELECT * FROM downloads WHERE status IN ({held}) \
+             ORDER BY created_at DESC, id ASC"
+        ),
+    );
+    assert!(
+        worker.contains("downloads_status_idx"),
+        "the worker's status read uses downloads_status_idx:\n{worker}"
+    );
+
+    let live = DownloadJobStatus::ALL
+        .iter()
+        .filter(|s| s.is_live())
+        .map(|s| format!("'{}'", s.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let per_item = pg_plan(
+        &mut conn,
+        &format!(
+            "SELECT * FROM downloads WHERE target_kind = 'tv' AND target_ref = 'item-7' \
+             AND status IN ({live}) ORDER BY created_at DESC, id ASC LIMIT 1"
+        ),
+    );
+    assert!(
+        per_item.contains("downloads_target_idx"),
+        "the per-item lookup uses downloads_target_idx:\n{per_item}"
+    );
+
+    let unimported = pg_plan(
+        &mut conn,
+        "SELECT * FROM downloads WHERE target_kind = 'tv' AND target_ref = 'item-7' \
+         AND status IN ('completed', 'seeded') AND import_state IS NULL \
+         ORDER BY created_at DESC, id ASC",
+    );
+    assert!(
+        unimported.contains("downloads_target_idx"),
+        "the unimported lookup uses downloads_target_idx:\n{unimported}"
+    );
+}
+
 #[tokio::test]
 async fn backends_behave_identically() {
     let backends = backends();
@@ -1144,5 +1286,9 @@ async fn backends_behave_identically() {
         assert_set_aside_contract(&store, label).await;
         assert_unimported_finished_contract(&store, label).await;
         assert_worker_held_contract(&store, label).await;
+        assert_removed_retention_contract(&store, label).await;
+        if *label == "postgres" {
+            assert_download_indexes_used_on_postgres(url);
+        }
     }
 }

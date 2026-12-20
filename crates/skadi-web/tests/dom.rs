@@ -2405,6 +2405,33 @@ fn a_cleared_piece_probe_keeps_the_last_failure_as_a_record() {
     );
 }
 
+/// Returning to the films page shows the kept list at once, with no loading
+/// skeleton (SKADI-T-0808). Checked before the page's own fetch can answer.
+#[wasm_bindgen_test]
+async fn the_films_page_shows_the_kept_list_at_once() {
+    use skadi_web::api::Movie;
+    use skadi_web::library_store;
+    use skadi_web::movies::MoviesPage;
+    skadi_web::api::forget_token();
+    library_store::keep_movies_for_test(
+        Some("W/\"1\"".into()),
+        vec![Movie {
+            id: "m1".into(),
+            title: "Kept Film".into(),
+            ..Default::default()
+        }],
+    );
+    let el = host();
+    let handle = mount_to(el.clone(), || view! { <Router><MoviesPage/></Router> });
+    assert_eq!(count(&el, ".skeleton"), 0, "no loading state on return");
+    assert!(
+        el.text_content().unwrap_or_default().contains("Kept Film"),
+        "the kept list is on screen"
+    );
+    drop(handle);
+    library_store::clear();
+}
+
 /// A poster that fails to load falls back to the provider's URL, and when
 /// that fails too, to the title placeholder: never a broken image
 /// (SKADI-T-0809). Both URLs here answer 404 from the test server.

@@ -708,10 +708,15 @@ pub fn AudiobooksPage() -> impl IntoView {
     let reload = RwSignal::new(0u32);
 
     // Adding lives in the unified `/add` view; this page is the library wall.
+    // Kept list first, then revalidate (SKADI-T-0808, see the films page).
+    if let Some(b) = crate::library_store::books() {
+        books.set(b);
+        load.done();
+    }
     Effect::new(move |_| {
         reload.track();
         spawn_local(async move {
-            if let Some(b) = load.settle(api::list_books(None, None).await) {
+            if let Some(Some(b)) = load.settle(crate::library_store::refresh_books().await) {
                 let _ = books.try_set(b);
             }
         });

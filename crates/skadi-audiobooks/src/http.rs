@@ -990,6 +990,7 @@ struct ListBooksParams {
 async fn list_books(
     State(http): State<AudiobooksHttp>,
     member: Option<axum::extract::Extension<skadi_api::household::Member>>,
+    headers: axum::http::HeaderMap,
     Query(params): Query<ListBooksParams>,
 ) -> Result<impl IntoResponse, ApiError> {
     let member = skadi_api::household::member_or_admin(member);
@@ -1054,7 +1055,13 @@ async fn list_books(
         .into_iter()
         .map(|b| ListedBook::from(b).with_poster_src(posters))
         .collect();
-    Ok(([("x-total-count", total.to_string())], Json(books)))
+    // ETag + 304 (SKADI-T-0808): the web app revalidates the list it keeps.
+    Ok(skadi_api::etag::conditional_json(
+        &headers,
+        &member,
+        &[("x-total-count", total.to_string())],
+        &books,
+    ))
 }
 
 #[derive(Deserialize)]

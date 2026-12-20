@@ -179,6 +179,7 @@ struct ListParams {
 async fn list_series(
     State(http): State<TelevisionHttp>,
     member: Option<axum::extract::Extension<skadi_api::household::Member>>,
+    headers: axum::http::HeaderMap,
     Query(params): Query<ListParams>,
 ) -> Result<impl IntoResponse, ApiError> {
     let member = skadi_api::household::member_or_admin(member);
@@ -218,7 +219,13 @@ async fn list_series(
         let slim: Vec<SeriesSummaryDto> = series.iter().map(SeriesSummaryDto::from).collect();
         let mut body = serde_json::to_value(slim).unwrap_or_default();
         add_poster_src(&mut body, http.posters.is_some());
-        return Ok(([("x-total-count", total.to_string())], Json(body)));
+        // ETag + 304 (SKADI-T-0808), over the body with `poster_src`.
+        return Ok(skadi_api::etag::conditional_json(
+            &headers,
+            &member,
+            &[("x-total-count", total.to_string())],
+            &body,
+        ));
     }
     // Each record carries its sort key (SKADI-T-0737).
     let series: Vec<_> = series
@@ -230,7 +237,13 @@ async fn list_series(
         .collect();
     let mut body = serde_json::to_value(series).unwrap_or_default();
     add_poster_src(&mut body, http.posters.is_some());
-    Ok(([("x-total-count", total.to_string())], Json(body)))
+    // ETag + 304 (SKADI-T-0808): the web app revalidates the list it keeps.
+    Ok(skadi_api::etag::conditional_json(
+        &headers,
+        &member,
+        &[("x-total-count", total.to_string())],
+        &body,
+    ))
 }
 
 /// Add `poster_src`, the poster as Skadi serves it (SKADI-T-0809), to each

@@ -1133,6 +1133,58 @@ async fn join_parts_is_a_dry_run_by_default() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
+// --- ETag / 304 (SKADI-T-0808) ---
+
+/// `/books` answers 304 to its own tag, a new tag when a book is added, and
+/// never shares a tag between members.
+#[tokio::test]
+async fn the_book_list_is_revalidated_by_etag_per_member() {
+    use skadi_api::household::{Member, Role};
+    let h = harness().await;
+    seed_book(
+        &h.store,
+        "B000000001",
+        "/library/audiobook",
+        AcquisitionStatus::Missing,
+    )
+    .await;
+    let tag_of = |hm: &axum::http::HeaderMap| {
+        hm.get("etag")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default()
+    };
+
+    let (s, hm, _) = call_raw(h.http.routes(), "/books", &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    let tag = tag_of(&hm);
+    assert!(!tag.is_empty());
+    let (s, hm, body) = call_raw(h.http.routes(), "/books", &[("if-none-match", &tag)]).await;
+    assert_eq!(s, StatusCode::NOT_MODIFIED);
+    assert!(body.is_empty(), "a 304 has no body");
+    assert_eq!(tag_of(&hm), tag);
+
+    let other = Member {
+        id: "member-2".into(),
+        role: Role::Member,
+        ..Member::open_mode_admin()
+    };
+    let routes = h.http.routes().layer(axum::Extension(other));
+    let (s, hm, _) = call_raw(routes, "/books", &[("if-none-match", &tag)]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_ne!(tag_of(&hm), tag);
+
+    seed_book(
+        &h.store,
+        "B000000002",
+        "/library/audiobook",
+        AcquisitionStatus::Missing,
+    )
+    .await;
+    let (s, hm, _) = call_raw(h.http.routes(), "/books", &[("if-none-match", &tag)]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_ne!(tag_of(&hm), tag);
+}
+
 // --- posters served by Skadi (SKADI-T-0809) ---
 
 /// The list gives a same-origin `poster_src` for a book's cover, and the

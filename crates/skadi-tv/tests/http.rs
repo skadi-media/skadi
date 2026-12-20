@@ -681,3 +681,47 @@ async fn new_imports_resolve_episodes_by_the_member_policy() {
         .unwrap();
     assert!(no_drama.is_empty(), "a blocked genre hides the series");
 }
+
+// --- posters served by Skadi (SKADI-T-0809) ---
+
+/// The summary list gives a same-origin `poster_src`, and the route serves
+/// the poster, fetched once (stub fetcher, no network).
+#[tokio::test]
+async fn the_series_poster_is_listed_and_served_by_skadi() {
+    use skadi_api::posters::{FixedFetch, IMMUTABLE, PosterCache};
+    let h = harness().await;
+    let (series_id, _) = seed(&h.store).await;
+    let mut series = h.store.get_series(series_id).await.unwrap().unwrap();
+    series.poster_url = Some("https://artworks.example.org/banners/v4/series/1/poster.jpg".into());
+    h.store.upsert_series(&series).await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let fetch = Arc::new(FixedFetch::png(680, 1000));
+    let cache = Arc::new(PosterCache::new(dir.path(), 1 << 30, fetch.clone()));
+    let http = h.http.clone().with_posters(cache);
+
+    for uri in ["/series?view=summary", "/series"] {
+        let (_, list) = call(http.routes(), "GET", uri, None).await;
+        let src = list[0]["poster_src"].as_str().expect("poster_src");
+        assert!(
+            src.starts_with(&format!("/api/v1/series/{series_id}/poster/")),
+            "{uri}: {src}"
+        );
+    }
+    let (_, list) = call(http.routes(), "GET", "/series?view=summary", None).await;
+    let route = list[0]["poster_src"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("/api/v1")
+        .to_string();
+    for _ in 0..2 {
+        let res = http
+            .routes()
+            .oneshot(Request::builder().uri(&route).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["cache-control"], IMMUTABLE);
+    }
+    assert_eq!(fetch.calls(), 1);
+}

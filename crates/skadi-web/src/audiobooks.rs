@@ -30,7 +30,7 @@ use crate::library_toolbar::{
 use crate::loading::{ListLoad, SkeletonKind};
 use crate::movies::{DiagnosticsPanel, HistoryPanel, ReleasesPanel, status_class};
 use crate::sorting::{key_or_raw, sort_by_key};
-use crate::ui::{LevelDot, tone};
+use crate::ui::{LevelDot, PosterImg, tone};
 
 /// Decode the handful of HTML entities Audnexus/Audible synopses actually use.
 fn decode_entities(s: &str) -> String {
@@ -1059,7 +1059,9 @@ fn cover_tile_in(b: api::Book, sel: Option<Selection>) -> AnyView {
         _ => "wanted",
     };
     let wanted = status == "wanted";
-    let cover = b.cover_url.clone().filter(|u| !u.is_empty());
+    // Skadi's cover first, the provider's as the fallback (SKADI-T-0809).
+    let (cover_src, cover_fallback) =
+        crate::ui::poster_sources(b.poster_src.as_deref(), b.cover_url.clone());
     let title = b.title.clone();
     let byline = b.authors.join(", ");
     let label = if byline.is_empty() {
@@ -1087,10 +1089,7 @@ fn cover_tile_in(b: api::Book, sel: Option<Selection>) -> AnyView {
             }
         >
             <div class="poster-img book-cover">
-                {match cover {
-                    Some(src) => view! { <img src=src alt=title.clone() loading="lazy"/> }.into_any(),
-                    None => view! { <div class="poster-ph">{title.clone()}</div> }.into_any(),
-                }}
+                <PosterImg src=cover_src fallback=cover_fallback alt=title.clone()/>
                 {check}
                 {(status != "owned")
                     .then(|| view! { <LevelDot level=dot class="status-dot" size=11/> })}

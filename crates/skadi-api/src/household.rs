@@ -671,6 +671,9 @@ pub fn path_allowed(role: Role, method: &axum::http::Method, path: &str) -> bool
         ["wanted"] => role.can_contribute(),
         ["settings", "profiles"] => role.can_contribute(),
         ["movies"] | ["movies", _] => true,
+        // A poster served by Skadi (SKADI-T-0809). The handler hides one of a
+        // title the member may not see, like the detail.
+        ["movies", _, "poster", _] | ["series", _, "poster", _] | ["books", _, "poster", _] => true,
         ["movies", _, "editions", _, "video"] => true,
         // What a player fetches beside the video: the subtitle list and each
         // subtitle, and an episode's intro/credits markers. The handlers find

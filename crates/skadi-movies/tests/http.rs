@@ -1590,3 +1590,150 @@ async fn new_imports_resolve_editions_by_the_member_policy() {
         .unwrap();
     assert!(gone.is_empty(), "a deleted film's imports drop out");
 }
+
+// --- posters served by Skadi (SKADI-T-0809) ---
+
+/// GET `uri`: status, headers and body bytes.
+async fn get_raw(router: Router, uri: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let res = router
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    (status, headers, body)
+}
+
+/// The list gives a same-origin `poster_src`; the route fetches the poster
+/// once, serves it long-cached, and hides it from a member who may not see
+/// the film. No network: the fetcher is a stub.
+#[tokio::test]
+async fn the_movie_poster_is_listed_and_served_by_skadi() {
+    use skadi_api::household::{MaxRating, Member, Policy, Role};
+    use skadi_api::posters::{FixedFetch, IMMUTABLE, PosterCache};
+    let h = harness().await;
+    let (profile_id, root_path) = register_profile_and_root(&h.store).await;
+    let req =
+        serde_json::json!({ "tmdb_id": 603, "profile": profile_id, "root_folder": root_path });
+    let (s, created) = call(h.http.routes(), "POST", "/movies", Some(req)).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let id = created["id"].as_str().unwrap().to_string();
+    let movie_id: skadi_core::MovieId =
+        skadi_core::MovieId::from(uuid::Uuid::parse_str(&id).unwrap());
+    let mut movie = h.store.get_movie(movie_id).await.unwrap().unwrap();
+    movie.poster_url = Some("https://image.tmdb.org/t/p/original/poster-a.jpg".into());
+    h.store.upsert_movie(&movie).await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let fetch = Arc::new(FixedFetch::png(1000, 1500));
+    let cache = Arc::new(PosterCache::new(dir.path(), 1 << 30, fetch.clone()));
+    let http = h.http.clone().with_posters(cache);
+
+    let (_, list) = call(http.routes(), "GET", "/movies", None).await;
+    let src = list[0]["poster_src"]
+        .as_str()
+        .expect("poster_src")
+        .to_string();
+    assert!(
+        src.starts_with(&format!("/api/v1/movies/{id}/poster/")),
+        "{src}"
+    );
+    assert_eq!(
+        list[0]["poster_url"], "https://image.tmdb.org/t/p/original/poster-a.jpg",
+        "the provider's URL is kept for older clients"
+    );
+    let route = src.trim_start_matches("/api/v1").to_string();
+
+    let (s, headers, body) = get_raw(http.routes(), &route).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(headers["cache-control"], IMMUTABLE);
+    assert_eq!(headers["content-type"], "image/jpeg");
+    assert!(!body.is_empty());
+    let (s, _, again) = get_raw(http.routes(), &route).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(again, body);
+    assert_eq!(fetch.calls(), 1, "fetched once");
+
+    // A new poster: a new URL in the list, and the old one points at it.
+    movie.poster_url = Some("https://image.tmdb.org/t/p/original/poster-b.jpg".into());
+    h.store.upsert_movie(&movie).await.unwrap();
+    let (_, list) = call(http.routes(), "GET", "/movies", None).await;
+    assert_ne!(list[0]["poster_src"].as_str().unwrap(), src);
+    let (s, headers, _) = get_raw(http.routes(), &route).await;
+    assert_eq!(s, StatusCode::FOUND);
+    assert_eq!(headers["location"], list[0]["poster_src"].as_str().unwrap());
+
+    // A kid whose ceiling hides the R-rated film gets a 404.
+    let kid = Member {
+        role: Role::Kid,
+        policy: Policy {
+            max_rating: MaxRating {
+                movie: Some("PG".into()),
+                series: None,
+            },
+            ..Policy::default()
+        },
+        ..Member::open_mode_admin()
+    };
+    let new_route = list[0]["poster_src"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("/api/v1")
+        .to_string();
+    let (s, _, _) = get_raw(http.routes().layer(axum::Extension(kid)), &new_route).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// A poster that cannot be fetched sends the browser to the provider's URL.
+#[tokio::test]
+async fn a_movie_poster_that_cannot_be_fetched_redirects_to_the_source() {
+    use skadi_api::posters::{FixedFetch, PosterCache};
+    let h = harness().await;
+    let (profile_id, root_path) = register_profile_and_root(&h.store).await;
+    let req =
+        serde_json::json!({ "tmdb_id": 603, "profile": profile_id, "root_folder": root_path });
+    let (_, created) = call(h.http.routes(), "POST", "/movies", Some(req)).await;
+    let movie_id: skadi_core::MovieId =
+        skadi_core::MovieId::from(uuid::Uuid::parse_str(created["id"].as_str().unwrap()).unwrap());
+    let mut movie = h.store.get_movie(movie_id).await.unwrap().unwrap();
+    movie.poster_url = Some("https://artworks.example.org/poster.jpg".into());
+    h.store.upsert_movie(&movie).await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(PosterCache::new(
+        dir.path(),
+        1 << 30,
+        Arc::new(FixedFetch::failing()),
+    ));
+    let http = h.http.clone().with_posters(cache);
+    let (_, list) = call(http.routes(), "GET", "/movies", None).await;
+    let route = list[0]["poster_src"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("/api/v1")
+        .to_string();
+    let (s, headers, _) = get_raw(http.routes(), &route).await;
+    assert_eq!(s, StatusCode::FOUND);
+    assert_eq!(
+        headers["location"],
+        "https://artworks.example.org/poster.jpg"
+    );
+}
+
+/// Without a poster cache the list has no `poster_src`, as before.
+#[tokio::test]
+async fn without_a_poster_cache_the_list_is_unchanged() {
+    let h = harness().await;
+    let (profile_id, root_path) = register_profile_and_root(&h.store).await;
+    let req =
+        serde_json::json!({ "tmdb_id": 603, "profile": profile_id, "root_folder": root_path });
+    let (_, created) = call(h.http.routes(), "POST", "/movies", Some(req)).await;
+    let movie_id: skadi_core::MovieId =
+        skadi_core::MovieId::from(uuid::Uuid::parse_str(created["id"].as_str().unwrap()).unwrap());
+    let mut movie = h.store.get_movie(movie_id).await.unwrap().unwrap();
+    movie.poster_url = Some("https://artworks.example.org/poster.jpg".into());
+    h.store.upsert_movie(&movie).await.unwrap();
+    let (_, list) = call(h.http.routes(), "GET", "/movies", None).await;
+    assert!(list[0].get("poster_src").is_none());
+}

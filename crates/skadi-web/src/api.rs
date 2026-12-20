@@ -664,6 +664,10 @@ pub struct Movie {
     pub overview: Option<String>,
     #[serde(default)]
     pub poster_url: Option<String>,
+    /// The poster as Skadi serves it (SKADI-T-0809): same origin, resized,
+    /// long-cached. Absent from an older server or with the cache off.
+    #[serde(default)]
+    pub poster_src: Option<String>,
     #[serde(default)]
     pub backdrop_url: Option<String>,
     pub monitored: bool,
@@ -905,6 +909,10 @@ pub struct Series {
     pub content_rating: Option<String>,
     #[serde(default)]
     pub poster_url: Option<String>,
+    /// The poster as Skadi serves it (SKADI-T-0809): same origin, resized,
+    /// long-cached. Absent from an older server or with the cache off.
+    #[serde(default)]
+    pub poster_src: Option<String>,
     #[serde(default)]
     pub backdrop_url: Option<String>,
     #[serde(default)]
@@ -3485,6 +3493,10 @@ pub struct Book {
     pub overview: Option<String>,
     #[serde(default)]
     pub cover_url: Option<String>,
+    /// The cover as Skadi serves it (SKADI-T-0809): same origin, resized,
+    /// long-cached. Absent from an older server or with the cache off.
+    #[serde(default)]
+    pub poster_src: Option<String>,
     pub monitored: bool,
     /// When the item joined the library (server RFC 3339, UTC); the
     /// "Date added" sort reads it (SKADI-T-0695).
@@ -3674,6 +3686,14 @@ pub fn movie_video_url(id: &str, eid: &str) -> String {
 
 pub fn episode_video_url(sid: &str, eid: &str) -> String {
     with_api_key(format!("{API_BASE}/series/{sid}/episodes/{eid}/video"))
+}
+
+/// The URL an `<img>` loads a Skadi poster from (SKADI-T-0809): `src` as the
+/// list gave it, with the token in the query string, since an image request
+/// cannot send a bearer header (as for video).
+#[must_use]
+pub fn poster_img_url(src: &str) -> String {
+    with_api_key(src.to_string())
 }
 
 fn with_api_key(url: String) -> String {

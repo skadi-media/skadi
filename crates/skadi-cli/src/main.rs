@@ -770,14 +770,34 @@ async fn run_daemon(logs: skadi_api::logbuf::LogBuffer) -> Result<()> {
         audiobooks.runner(),
     );
 
-    let movies_http = MoviesHttp::new(module.store(), provider.clone(), module.runner());
+    // Posters served by Skadi (SKADI-T-0809): fetched once through the
+    // metadata client (so they ride the egress proxy too), resized, and kept
+    // in `posters.cache_dir`.
+    let posters = {
+        let dir = config_view
+            .get_string("posters.cache_dir")
+            .context("reading posters.cache_dir")?;
+        let max_mb = config_view
+            .get_u64("posters.cache_max_mb")
+            .context("reading posters.cache_max_mb")?;
+        tracing::info!(dir = %dir, max_mb, "poster cache");
+        Arc::new(skadi_api::posters::PosterCache::new(
+            dir,
+            max_mb.saturating_mul(1024 * 1024),
+            Arc::new(http.clone()),
+        ))
+    };
+    let audiobooks_http = audiobooks_http.with_posters(posters.clone());
+    let movies_http = MoviesHttp::new(module.store(), provider.clone(), module.runner())
+        .with_posters(posters.clone());
     // `with_provider` is what makes movies addable from an import list
     // (SKADI-T-0511): the hook goes through `add_movie`, which needs metadata.
     let movies_library: Arc<dyn skadi_api::LibraryProvider> =
         Arc::new(MoviesLibrary::new(module.store()).with_provider(provider.clone()));
 
     let television_http =
-        TelevisionHttp::new(television.store(), tv_provider.clone(), television.runner());
+        TelevisionHttp::new(television.store(), tv_provider.clone(), television.runner())
+            .with_posters(posters);
     // `with_provider` is what makes series addable from an import list
     // (SKADI-T-0564); the hook goes through `add_series`, which needs metadata.
     let television_library: Arc<dyn skadi_api::LibraryProvider> =

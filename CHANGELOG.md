@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Skadi serves library posters itself. The first request for a poster fetches it once from the provider, stores a copy 342 px wide in `posters.cache_dir` (compose: a `posters` volume at `/data/posters`, capped by `posters.cache_max_mb`, default 1024, oldest out), and serves it with a one-year immutable cache. Lists add `poster_src`; the web tiles load it lazily, the service worker keeps it, and a poster that cannot be fetched falls back to the provider's URL (SKADI-T-0809).
+
 ## [0.2.6] - 2026-12-20
 
 ### Changed

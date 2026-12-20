@@ -108,3 +108,48 @@ mod tests {
         assert_eq!(tone("something else"), token::MUTED);
     }
 }
+
+/// A library tile's poster (SKADI-T-0809). Loads `src` (the poster Skadi
+/// serves) lazily; if it fails, loads `fallback` (the provider's URL); if
+/// that fails too, shows the title placeholder instead of a broken image.
+/// With no `src`, starts from `fallback`.
+#[component]
+pub fn PosterImg(
+    src: Option<String>,
+    fallback: Option<String>,
+    #[prop(into)] alt: String,
+) -> impl IntoView {
+    let (first, rest) = match (src, fallback) {
+        (Some(s), f) => (Some(s), f),
+        (None, f) => (f, None),
+    };
+    let current = RwSignal::new(first);
+    let rest = StoredValue::new(rest);
+    let on_error = move |_| {
+        let next = rest.get_value();
+        rest.set_value(None);
+        current.set(next);
+    };
+    let placeholder = alt.clone();
+    move || match current.get() {
+        Some(url) => view! {
+            <img src=url alt=alt.clone() loading="lazy" decoding="async" on:error=on_error/>
+        }
+        .into_any(),
+        None => view! { <div class="poster-ph">{placeholder.clone()}</div> }.into_any(),
+    }
+}
+
+/// The poster URLs of a library tile (SKADI-T-0809): Skadi's `poster_src`
+/// (with the token) first, the provider's URL as the fallback.
+#[must_use]
+pub fn poster_sources(
+    poster_src: Option<&str>,
+    provider_url: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let src = poster_src
+        .filter(|s| !s.is_empty())
+        .map(crate::api::poster_img_url);
+    let fallback = provider_url.filter(|u| !u.is_empty());
+    (src, fallback)
+}

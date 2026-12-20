@@ -608,6 +608,22 @@ pub const REGISTRY: &[ConfigKeySpec] = &[
         default: "",
         tier: Tier::Tier1,
     },
+    // The poster cache (SKADI-T-0809): resized posters the daemon serves, in
+    // its data folder, never the library. The compose file mounts a volume at
+    // /data/posters; a bare run keeps them beside the working directory.
+    ConfigKeySpec {
+        key: "posters.cache_dir",
+        kind: ValueKind::Path,
+        default: "./posters",
+        tier: Tier::Tier1,
+    },
+    // Past this size the oldest posters are deleted.
+    ConfigKeySpec {
+        key: "posters.cache_max_mb",
+        kind: ValueKind::U64,
+        default: "1024",
+        tier: Tier::Tier1,
+    },
     // Worker (the `SKADI_WORKER_*` surface; defaults match its current
     // `Config::from_env`).
     ConfigKeySpec {

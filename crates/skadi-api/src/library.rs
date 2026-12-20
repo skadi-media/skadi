@@ -1939,6 +1939,9 @@ struct ManualImportResponse {
     /// import records them on the item as it does `imported`, but places
     /// nothing, so they are listed apart: `imported` keeps meaning "placed now".
     already_present: Vec<String>,
+    /// `(path, reason)` of files left out because the library already holds
+    /// the item at the same or a better quality (SKADI-T-0805).
+    kept: Vec<(String, String)>,
 }
 
 /// `POST /downloads/import` — scan an operator path and import its files into the
@@ -2053,6 +2056,11 @@ async fn manual_import(
             .into_iter()
             .map(|f| path_str(f.file.path))
             .collect(),
+        kept: outcome
+            .kept
+            .into_iter()
+            .map(|(p, r)| (path_str(p), r))
+            .collect(),
     }))
 }
 
@@ -2108,12 +2116,16 @@ fn manual_import_parse(path: &str) -> skadi_quality::ParsedRelease {
 }
 
 /// What a manual import's outcome means for the download row (SKADI-T-0709):
-/// imported when a file was placed, replaced, or already in place; failed with
-/// the first refusal otherwise.
+/// imported when a file was placed, replaced, already in place, or kept out
+/// because the library holds the item at the same or a better quality
+/// (SKADI-T-0805); failed with the first refusal otherwise.
 fn import_state_of(
     outcome: &skadi_importer::ImportOutcome,
 ) -> (skadi_store::ImportState, Option<String>) {
-    let satisfied = outcome.imported.len() + outcome.replaced.len() + outcome.already_present.len();
+    let satisfied = outcome.imported.len()
+        + outcome.replaced.len()
+        + outcome.already_present.len()
+        + outcome.kept.len();
     let first_refusal = outcome
         .rejected
         .iter()
@@ -2146,6 +2158,10 @@ struct ImportPlanResponse {
     would_import: Vec<(String, String, String)>,
     would_reject: Vec<(String, String)>,
     would_replace: Vec<String>,
+    /// `(path, reason)` of files the import would leave out because the
+    /// library already holds the item at the same or a better quality
+    /// (SKADI-T-0805). The import reports the same files as `kept`.
+    would_keep: Vec<(String, String)>,
 }
 
 /// `POST /downloads/import/preview` — dry-run a manual import (SKADI-T-0224): the same
@@ -2174,6 +2190,11 @@ async fn manual_import_preview(
             .map(|(p, r)| (path_str(p), r))
             .collect(),
         would_replace: plan.would_replace.into_iter().map(path_str).collect(),
+        would_keep: plan
+            .would_keep
+            .into_iter()
+            .map(|(p, r)| (path_str(p), r))
+            .collect(),
     }))
 }
 
@@ -2363,6 +2384,23 @@ mod manual_import_state_tests {
         assert_eq!(
             import_verdict(0, None),
             (ImportState::Failed, Some("nothing imported".to_string()))
+        );
+    }
+
+    /// SKADI-T-0805: a pack whose files are all kept (the library has each
+    /// episode at the same or a better quality) is a finished import.
+    #[test]
+    fn a_manual_import_with_every_file_kept_is_imported() {
+        let outcome = skadi_importer::ImportOutcome {
+            kept: vec![(
+                std::path::PathBuf::from("/dl/a.mkv"),
+                "kept S01E01".to_string(),
+            )],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::import_state_of(&outcome),
+            (ImportState::Imported, None)
         );
     }
 }

@@ -31,7 +31,7 @@ pub mod wanted;
 
 pub use episode::{Episode, Season};
 pub use http::{TelevisionHttp, TelevisionLibrary};
-pub use matcher::EpisodeMatcher;
+pub use matcher::{EpisodeMatcher, UpgradeRule};
 pub use metadata::{add_series, refresh_series};
 pub use module::{DEFAULT_SWEEP_INTERVAL, SharedHunterDeps, TelevisionModule};
 pub use monitor::MonitorMode;

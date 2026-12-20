@@ -12,12 +12,22 @@
 //! - **anime absolute** (`- 134`) → matched on `absolute_number`,
 //! - **daily** (`2024-03-01`) → matched on `air_date`.
 //!
+//! With an [`UpgradeRule`] (SKADI-T-0805), an episode the library already holds
+//! is replaced only when the file ranks above the held copy under the series'
+//! quality profile; otherwise the file is kept out with a reason
+//! ([`FileDisposition::Keep`]). Missing episodes are always placed.
+//!
 //! No async, no DB, no global state — exhaustively unit-testable.
 
 use std::path::{Path, PathBuf};
 
-use skadi_importer::{AcquirableMatch, AcquirableMatcher, CollisionPolicy, CompletedDownload};
-use skadi_quality::{ParsedRelease, parse_tv};
+use skadi_core::{AcquisitionStatus, EpisodeId, QualityId};
+use skadi_importer::{
+    AcquirableMatch, AcquirableMatcher, CollisionPolicy, CompletedDownload, FileDisposition,
+};
+use skadi_quality::{
+    CustomFormat, ParsedRelease, QualityDefinition, QualityProfile, ReleaseMeta, parse, parse_tv,
+};
 
 /// Minimum title coverage for a file to be accepted as this series
 /// (SKADI-T-0445); mirrors the hunter's decide-side threshold.
@@ -27,11 +37,116 @@ use crate::episode::Episode;
 use crate::naming::{EpisodeNaming, SeriesNaming};
 use crate::series::Series;
 
+/// How an import judges a file against the copy the library holds
+/// (SKADI-T-0805): the series' quality profile, the quality definitions and the
+/// custom formats the hunter ranks upgrades with.
+#[derive(Clone, Debug)]
+pub struct UpgradeRule {
+    pub profile: QualityProfile,
+    pub definitions: Vec<QualityDefinition>,
+    pub formats: Vec<CustomFormat>,
+    /// The episode the run is for, when it is one episode: the hunter already
+    /// chose its release as an upgrade (or the operator picked it), so its file
+    /// is not judged again.
+    pub exempt: Option<EpisodeId>,
+}
+
+/// A file's quality and custom-format score, as an import reads them.
+struct Candidate {
+    quality: Option<QualityId>,
+    score: i32,
+}
+
+impl UpgradeRule {
+    /// The file's quality and score: from its own name, else from the
+    /// download's folder (a pack's files often carry no quality tokens; the
+    /// folder is the release name the hunter scored).
+    fn candidate(&self, source: &Path, completed: &CompletedDownload) -> Candidate {
+        let file_name = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let folder = skadi_importer::download_root_name(completed);
+        let names = std::iter::once(file_name).chain(folder);
+        let meta = ReleaseMeta {
+            size_bytes: None,
+            indexer_flags: &[],
+        };
+        for name in names {
+            let parsed = parse(&name);
+            if let Some(q) = skadi_quality::to_quality(&parsed, &self.definitions) {
+                let score = skadi_quality::aggregate_score(
+                    &self.profile.formats,
+                    &self.formats,
+                    &name,
+                    &parsed,
+                    &meta,
+                );
+                return Candidate {
+                    quality: Some(q.id),
+                    score,
+                };
+            }
+        }
+        Candidate {
+            quality: None,
+            score: 0,
+        }
+    }
+
+    fn quality_name(&self, id: Option<QualityId>) -> String {
+        id.and_then(|id| self.definitions.iter().find(|d| d.id == id))
+            .map_or_else(|| "unknown quality".to_string(), |d| d.name.clone())
+    }
+
+    /// Why `ep`'s held file stays, or `None` when `file` replaces it.
+    fn keep_reason(&self, ep: &Episode, file: &Candidate) -> Option<String> {
+        let (held, held_score) = held_quality(ep);
+        let candidate = file.quality.unwrap_or(skadi_quality::UNKNOWN_QUALITY_ID);
+        if self
+            .profile
+            .ranks_above(candidate, file.score, held, held_score)
+        {
+            return None;
+        }
+        let code = format!("S{:02}E{:02}", ep.season, ep.number);
+        if !self.profile.upgrade_allowed {
+            return Some(format!(
+                "kept {code}: the library has it and the profile allows no upgrades"
+            ));
+        }
+        let with_score = |name: String, score: i32| {
+            if score == 0 {
+                name
+            } else {
+                format!("{name}, score {score}")
+            }
+        };
+        Some(format!(
+            "kept {code}: the library copy ({}) is as good as or better than this file ({})",
+            with_score(self.quality_name(held), held_score),
+            with_score(self.quality_name(file.quality), file.score),
+        ))
+    }
+}
+
+/// The quality and format score recorded for an episode's file.
+fn held_quality(ep: &Episode) -> (Option<QualityId>, i32) {
+    match &ep.status {
+        AcquisitionStatus::Imported { quality, score, .. } => (Some(*quality), *score),
+        _ => (ep.quality, ep.format_score),
+    }
+}
+
 /// Domain-supplied matcher built per acquire run.
 pub struct EpisodeMatcher {
     series: Series,
     episodes: Vec<Episode>,
     naming: SeriesNaming,
+    /// `None`: every held episode the file names is replaced (library import,
+    /// orphan adoption).
+    upgrade: Option<UpgradeRule>,
 }
 
 impl EpisodeMatcher {
@@ -48,7 +163,15 @@ impl EpisodeMatcher {
             series,
             episodes,
             naming,
+            upgrade: None,
         }
+    }
+
+    /// Replace a held episode only when the file ranks above it (SKADI-T-0805).
+    #[must_use]
+    pub fn with_upgrade_rule(mut self, rule: UpgradeRule) -> Self {
+        self.upgrade = Some(rule);
+        self
     }
 
     /// Is this parsed file plausibly *this* series (SKADI-T-0445)?
@@ -193,7 +316,7 @@ impl EpisodeMatcher {
         &self,
         source: &Path,
         completed: &CompletedDownload,
-    ) -> Result<Vec<AcquirableMatch>, String> {
+    ) -> Result<FileDisposition, String> {
         if skadi_importer::looks_like_sample(source) {
             return Err("a sample, not an episode".into());
         }
@@ -255,34 +378,68 @@ impl EpisodeMatcher {
         // A multi-episode file satisfies several acquirables at one path; Overwrite
         // so each placement (a hardlink to the same inode) records its episode.
         let multi = targets.len() > 1;
-        Ok(targets
-            .iter()
-            .map(|ep| {
-                let mut m = AcquirableMatch::new(ep.acquirable_ref(), dest.clone());
-                if multi {
-                    m = m.with_collision(CollisionPolicy::Overwrite);
-                }
-                // Not a file another episode still points at (SKADI-T-0782): a
-                // multi-episode file, or one read as a range, is the file of
-                // several episodes, and replacing one of them must not delete it
-                // from under the rest.
-                if let Some(existing) = ep.file.as_ref() {
-                    if !self.held_by_other_episode(&existing.path, &targets) {
-                        m = m.superseding(vec![existing.path.clone()]);
-                    } else if existing.path != dest {
-                        // Still an upgrade at its own path; only the removal
-                        // is dropped. At the shared path itself the default
-                        // Skip stays, so the shared file is not overwritten.
-                        m = m.superseding(Vec::new());
+        // Keep each held episode the file does not beat (SKADI-T-0805). The
+        // rest are placed: missing ones always, held ones as upgrades.
+        let mut kept = Vec::new();
+        let placed: Vec<&Episode> = match &self.upgrade {
+            None => targets.clone(),
+            Some(rule) => {
+                let file = rule.candidate(source, completed);
+                targets
+                    .iter()
+                    .copied()
+                    .filter(|ep| {
+                        if ep.file.is_none() || rule.exempt == Some(ep.id) {
+                            return true;
+                        }
+                        match rule.keep_reason(ep, &file) {
+                            Some(why) => {
+                                kept.push(why);
+                                false
+                            }
+                            None => true,
+                        }
+                    })
+                    .collect()
+            }
+        };
+        if placed.is_empty() {
+            return Ok(FileDisposition::Keep(kept.join("; ")));
+        }
+        if !kept.is_empty() {
+            tracing::info!(src = ?source, kept = %kept.join("; "), "placing the file for some of its episodes only");
+        }
+        Ok(FileDisposition::Place(
+            placed
+                .iter()
+                .map(|ep| {
+                    let mut m = AcquirableMatch::new(ep.acquirable_ref(), dest.clone());
+                    if multi {
+                        m = m.with_collision(CollisionPolicy::Overwrite);
                     }
-                }
-                m
-            })
-            .collect())
+                    // Not a file another episode still points at (SKADI-T-0782): a
+                    // multi-episode file, or one read as a range, is the file of
+                    // several episodes, and replacing one of them must not delete it
+                    // from under the rest.
+                    if let Some(existing) = ep.file.as_ref() {
+                        if !self.held_by_other_episode(&existing.path, &placed) {
+                            m = m.superseding(vec![existing.path.clone()]);
+                        } else if existing.path != dest {
+                            // Still an upgrade at its own path; only the removal
+                            // is dropped. At the shared path itself the default
+                            // Skip stays, so the shared file is not overwritten.
+                            m = m.superseding(Vec::new());
+                        }
+                    }
+                    m
+                })
+                .collect(),
+        ))
     }
 
-    /// Does an episode outside `targets` point at `path`? Those episodes keep
-    /// their file through this import, so it must not be removed.
+    /// Does an episode outside `targets` (the episodes this file is placed
+    /// for; a kept one is outside) point at `path`? Those episodes keep their
+    /// file through this import, so it must not be removed.
     fn held_by_other_episode(&self, path: &Path, targets: &[&Episode]) -> bool {
         self.episodes.iter().any(|e| {
             !targets.iter().any(|t| t.id == e.id) && e.file.as_ref().is_some_and(|f| f.path == path)
@@ -318,7 +475,10 @@ impl AcquirableMatcher for EpisodeMatcher {
         source: &Path,
         completed: &CompletedDownload,
     ) -> Vec<AcquirableMatch> {
-        self.decide(source, completed).unwrap_or_default()
+        match self.decide(source, completed) {
+            Ok(FileDisposition::Place(m)) => m,
+            _ => Vec::new(),
+        }
     }
 
     fn explain_ignore(
@@ -328,6 +488,16 @@ impl AcquirableMatcher for EpisodeMatcher {
         completed: &CompletedDownload,
     ) -> Option<String> {
         self.decide(source, completed).err()
+    }
+
+    fn disposition(
+        &self,
+        _parsed: &ParsedRelease,
+        source: &Path,
+        completed: &CompletedDownload,
+    ) -> FileDisposition {
+        self.decide(source, completed)
+            .unwrap_or(FileDisposition::Ignore)
     }
 }
 
@@ -738,5 +908,241 @@ mod numbering_tests {
         let s = series(crate::SeriesType::Standard);
         let m = EpisodeMatcher::new(s.clone(), vec![ep(&s, 1, 1)]);
         assert!(match_one(&m, "Game.of.Thrones.S01E07.1080p.WEB-DL.x264-GRP.mkv").is_empty());
+    }
+}
+
+/// SKADI-T-0805: a pack import places the missing episodes and replaces a held
+/// one only when the pack's copy ranks above it under the series' profile.
+#[cfg(test)]
+mod pack_upgrade_tests {
+    use super::tests::{completed, ep, series};
+    use super::*;
+    use chrono::Utc;
+    use skadi_core::{FileRef, RootFolder};
+    use skadi_importer::{DefaultImporter, Importer, PlannedAction};
+    use skadi_quality::{default_definitions, standard_profile};
+
+    fn qid(name: &str) -> QualityId {
+        default_definitions()
+            .into_iter()
+            .find(|d| d.name == name)
+            .unwrap()
+            .id
+    }
+
+    fn rule() -> UpgradeRule {
+        let definitions = default_definitions();
+        UpgradeRule {
+            profile: standard_profile(&definitions),
+            definitions,
+            formats: Vec::new(),
+            exempt: None,
+        }
+    }
+
+    /// `e` holds `path`, recorded at `quality` with `score`.
+    fn hold(e: &mut Episode, path: &Path, quality: QualityId, score: i32) {
+        let file = FileRef {
+            path: path.to_path_buf(),
+        };
+        e.file = Some(file.clone());
+        e.quality = Some(quality);
+        e.format_score = score;
+        e.status = AcquisitionStatus::Imported {
+            file,
+            quality,
+            score,
+            at: Utc::now(),
+        };
+    }
+
+    fn disposition(m: &EpisodeMatcher, file: &str) -> FileDisposition {
+        let src = PathBuf::from(format!("/dl/{file}"));
+        m.disposition(&ParsedRelease::default(), &src, &completed())
+    }
+
+    /// A WEBDL-1080p pack over E01 missing, E02 held at Bluray-1080p (better)
+    /// and E03 held at HDTV-720p (worse): E01 is placed, E02 kept with a
+    /// reason, E03 replaced. The preview says the same before the import.
+    #[tokio::test]
+    async fn a_pack_places_missing_keeps_better_and_replaces_worse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = series(crate::SeriesType::Standard);
+        s.root_folder = RootFolder::new(tmp.path().join("tv").to_string_lossy().as_ref());
+        let lib = tmp.path().join("tv/Game_of_Thrones/Season_01");
+        std::fs::create_dir_all(&lib).unwrap();
+        let old2 = lib.join("held-e02.mkv");
+        let old3 = lib.join("held-e03.mkv");
+        std::fs::write(&old2, b"bluray e02").unwrap();
+        std::fs::write(&old3, b"hdtv e03").unwrap();
+        let (e1, mut e2, mut e3) = (ep(&s, 1, 1), ep(&s, 1, 2), ep(&s, 1, 3));
+        hold(&mut e2, &old2, qid("Bluray-1080p"), 0);
+        hold(&mut e3, &old3, qid("HDTV-720p"), 0);
+
+        let pack = tmp
+            .path()
+            .join("dl/Game.of.Thrones.S01.1080p.WEB-DL.x264-GRP");
+        std::fs::create_dir_all(&pack).unwrap();
+        let files: Vec<PathBuf> = (1..=3)
+            .map(|n| {
+                let f = pack.join(format!(
+                    "Game.of.Thrones.S01E0{n}.1080p.WEB-DL.x264-GRP.mkv"
+                ));
+                std::fs::write(&f, format!("pack e0{n}")).unwrap();
+                f
+            })
+            .collect();
+        let mut c = completed();
+        c.files = files.clone();
+
+        let m = EpisodeMatcher::new(s, vec![e1.clone(), e2.clone(), e3.clone()])
+            .with_upgrade_rule(rule());
+        let importer = DefaultImporter::new(m);
+
+        let plan = importer.preview(c.clone()).await.unwrap();
+        let action = |e: &Episode| {
+            plan.would_import
+                .iter()
+                .find(|p| p.acquirable == e.acquirable_ref())
+                .map(|p| p.action.clone())
+        };
+        assert_eq!(action(&e1), Some(PlannedAction::Place), "{plan:?}");
+        assert_eq!(action(&e2), None, "{plan:?}");
+        assert_eq!(plan.would_import.len(), 2, "{plan:?}");
+        assert!(plan.would_replace.contains(&old3), "{plan:?}");
+        assert!(!plan.would_replace.contains(&old2), "{plan:?}");
+        assert_eq!(plan.would_keep.len(), 1, "{plan:?}");
+        assert_eq!(plan.would_keep[0].0, files[1]);
+        assert_eq!(
+            plan.would_keep[0].1,
+            "kept S01E02: the library copy (Bluray-1080p) is as good as or better than this file (WEBDL-1080p)"
+        );
+
+        let outcome = importer.import(c).await.unwrap();
+        // The import does what the preview said.
+        assert_eq!(outcome.kept, plan.would_keep);
+        let placed: Vec<_> = outcome.imported.iter().map(|f| &f.acquirable).collect();
+        assert_eq!(placed, vec![&e1.acquirable_ref(), &e3.acquirable_ref()]);
+        assert!(!outcome.imported[0].replaced);
+        assert!(outcome.imported[1].replaced);
+        assert_eq!(outcome.replaced, vec![old3.clone()]);
+        assert_eq!(
+            std::fs::read(&old2).unwrap(),
+            b"bluray e02",
+            "kept as it is"
+        );
+        assert!(!old3.exists(), "the worse copy is gone");
+        assert!(outcome.rejected.is_empty(), "{:?}", outcome.rejected);
+    }
+
+    #[test]
+    fn an_equal_copy_keeps_and_a_higher_format_score_replaces() {
+        let s = series(crate::SeriesType::Standard);
+        let mut e = ep(&s, 1, 4);
+        hold(&mut e, Path::new("/tv/held-e04.mkv"), qid("WEBDL-1080p"), 0);
+        let m = EpisodeMatcher::new(s.clone(), vec![e.clone()]).with_upgrade_rule(rule());
+        match disposition(&m, "Game.of.Thrones.S01E04.1080p.WEB-DL.x264-GRP.mkv") {
+            FileDisposition::Keep(why) => assert!(why.starts_with("kept S01E04"), "{why}"),
+            other => panic!("expected keep, got {other:?}"),
+        }
+
+        // The same quality with a better custom-format score is an upgrade.
+        let repack = skadi_quality::default_formats()
+            .into_iter()
+            .find(|f| f.name == "Repack/Proper")
+            .unwrap();
+        let mut r = rule();
+        r.profile.formats = vec![skadi_quality::CustomFormatScore {
+            format: repack.id,
+            score: 10,
+            mode: Default::default(),
+        }];
+        r.formats = vec![repack];
+        let m = EpisodeMatcher::new(s, vec![e]).with_upgrade_rule(r);
+        assert!(
+            matches!(
+                disposition(
+                    &m,
+                    "Game.of.Thrones.S01E04.REPACK.1080p.WEB-DL.x264-GRP.mkv"
+                ),
+                FileDisposition::Place(_)
+            ),
+            "same quality, higher score"
+        );
+    }
+
+    #[test]
+    fn an_episode_with_no_recorded_quality_is_replaceable() {
+        let s = series(crate::SeriesType::Standard);
+        let mut e = ep(&s, 1, 5);
+        hold(
+            &mut e,
+            Path::new("/tv/held-e05.mkv"),
+            skadi_quality::UNKNOWN_QUALITY_ID,
+            0,
+        );
+        let m = EpisodeMatcher::new(s, vec![e]).with_upgrade_rule(rule());
+        // Even a file whose name carries no quality at all.
+        assert!(matches!(
+            disposition(&m, "Game.of.Thrones.S01E05.mkv"),
+            FileDisposition::Place(_)
+        ));
+    }
+
+    /// The file's own name has no quality: the pack folder's name is read.
+    #[test]
+    fn a_file_with_no_quality_in_its_name_takes_the_folders() {
+        let s = series(crate::SeriesType::Standard);
+        let mut e = ep(&s, 1, 6);
+        hold(&mut e, Path::new("/tv/held-e06.mkv"), qid("HDTV-720p"), 0);
+        let m = EpisodeMatcher::new(s, vec![e]).with_upgrade_rule(rule());
+        let folder = "/dl/Game.of.Thrones.S01.2160p.BluRay.x265-GRP";
+        let src = PathBuf::from(format!("{folder}/S01E06.mkv"));
+        let mut c = completed();
+        c.files = vec![src.clone(), PathBuf::from(format!("{folder}/S01E07.mkv"))];
+        assert!(matches!(
+            m.disposition(&ParsedRelease::default(), &src, &c),
+            FileDisposition::Place(_)
+        ));
+    }
+
+    /// The episode a one-episode run is for: the hunter chose its release as
+    /// an upgrade, so the import does not judge it again.
+    #[test]
+    fn the_runs_own_episode_is_not_judged_again() {
+        let s = series(crate::SeriesType::Standard);
+        let mut e = ep(&s, 1, 8);
+        hold(
+            &mut e,
+            Path::new("/tv/held-e08.mkv"),
+            qid("Bluray-1080p"),
+            0,
+        );
+        let mut r = rule();
+        r.exempt = Some(e.id);
+        let m = EpisodeMatcher::new(s, vec![e]).with_upgrade_rule(r);
+        assert!(matches!(
+            disposition(&m, "Game.of.Thrones.S01E08.720p.HDTV.x264-GRP.mkv"),
+            FileDisposition::Place(_)
+        ));
+    }
+
+    /// Without the rule (library import, orphan adoption) a held episode is
+    /// replaced as before.
+    #[test]
+    fn without_the_rule_a_held_episode_is_replaced() {
+        let s = series(crate::SeriesType::Standard);
+        let mut e = ep(&s, 1, 9);
+        hold(
+            &mut e,
+            Path::new("/tv/held-e09.mkv"),
+            qid("Bluray-1080p"),
+            0,
+        );
+        let m = EpisodeMatcher::new(s, vec![e]);
+        assert!(matches!(
+            disposition(&m, "Game.of.Thrones.S01E09.720p.HDTV.x264-GRP.mkv"),
+            FileDisposition::Place(_)
+        ));
     }
 }

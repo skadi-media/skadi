@@ -2975,6 +2975,11 @@ pub struct ImportPlan {
     pub would_reject: Vec<(String, String)>,
     #[serde(default)]
     pub would_replace: Vec<String>,
+    /// `(path, reason)` of files left out because the library already holds
+    /// the item at the same or a better quality (SKADI-T-0805). Absent from an
+    /// older daemon's answer.
+    #[serde(default)]
+    pub would_keep: Vec<(String, String)>,
 }
 
 /// `POST /downloads/import` answer: what the import did. `rejected` and
@@ -2993,6 +2998,11 @@ pub struct ImportOutcome {
     /// (SKADI-T-0782). Absent from an older daemon's answer.
     #[serde(default)]
     pub already_present: Vec<String>,
+    /// `(path, reason)` of files left out because the library already holds
+    /// the item at the same or a better quality (SKADI-T-0805). Absent from an
+    /// older daemon's answer.
+    #[serde(default)]
+    pub kept: Vec<(String, String)>,
 }
 
 /// POST `body` as JSON to `url` and read a `T` back; a refusal becomes the

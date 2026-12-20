@@ -177,6 +177,12 @@ pub struct ImportOutcome {
     /// reason. Distinct from `rejected` (no match / skipped): these were attempted and
     /// failed, so the import is not a silent success — the caller can see what broke.
     pub failed: Vec<(PathBuf, String)>,
+    /// Source files left out because the library already holds the item at the
+    /// same or a better quality (SKADI-T-0805), with the reason. Not a
+    /// rejection: the item is satisfied by the file it has. Absent in a state
+    /// written before the field.
+    #[serde(default)]
+    pub kept: Vec<(PathBuf, String)>,
 }
 
 /// What a [`preview`](Importer::preview) says would happen to one match.
@@ -218,6 +224,11 @@ pub struct ImportPlan {
     /// is simply already correct — and made the preview disagree with the import
     /// it is supposed to predict.
     pub already_present: Vec<PathBuf>,
+    /// Source files the import would leave out because the library already
+    /// holds the item at the same or a better quality (SKADI-T-0805), with the
+    /// reason. `import` reports the same files as `kept`.
+    #[serde(default)]
+    pub would_keep: Vec<(PathBuf, String)>,
 }
 
 /// What a domain's matcher decides for a single source file (SKADI-T-0309).
@@ -238,6 +249,10 @@ pub enum FileDisposition {
     Quarantine(PathBuf),
     /// Not wanted here (non-media, sample/extra, or outside the library) — skip silently.
     Ignore,
+    /// The file is the item's, but the library already holds the item at the
+    /// same or a better quality (SKADI-T-0805): leave the library as it is.
+    /// The string says why, for the per-file report.
+    Keep(String),
 }
 
 impl From<Vec<AcquirableMatch>> for FileDisposition {
@@ -512,6 +527,11 @@ impl<M: AcquirableMatcher> Importer for DefaultImporter<M> {
                     let reason = ignore_reason(&self.matcher, &parsed, source, &completed);
                     tracing::info!(src = ?source, %reason, "import rejected");
                     outcome.rejected.push((source.clone(), reason));
+                    continue;
+                }
+                FileDisposition::Keep(reason) => {
+                    tracing::info!(src = ?source, %reason, "import kept the library file");
+                    outcome.kept.push((source.clone(), reason));
                     continue;
                 }
             };
@@ -804,6 +824,10 @@ impl<M: AcquirableMatcher> Importer for DefaultImporter<M> {
                 FileDisposition::Ignore => {
                     let reason = ignore_reason(&self.matcher, &parsed, source, &completed);
                     plan.would_reject.push((source.clone(), reason));
+                    continue;
+                }
+                FileDisposition::Keep(reason) => {
+                    plan.would_keep.push((source.clone(), reason));
                     continue;
                 }
             };

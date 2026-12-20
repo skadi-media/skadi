@@ -62,6 +62,9 @@ pub struct MoviesHttp {
     store: Store,
     provider: Arc<dyn MetadataProvider>,
     runner: Arc<cloacina::runner::DefaultRunner>,
+    /// Posters served by Skadi (SKADI-T-0809); `None` leaves lists with the
+    /// provider's URL only.
+    posters: Option<Arc<skadi_api::posters::PosterCache>>,
 }
 
 impl MoviesHttp {
@@ -77,7 +80,15 @@ impl MoviesHttp {
             store,
             provider,
             runner,
+            posters: None,
         }
+    }
+
+    /// Serve posters from `cache` and list them as `poster_src` (SKADI-T-0809).
+    #[must_use]
+    pub fn with_posters(mut self, cache: Arc<skadi_api::posters::PosterCache>) -> Self {
+        self.posters = Some(cache);
+        self
     }
 }
 
@@ -94,6 +105,8 @@ impl HttpModule for MoviesHttp {
                 "/movies/{id}",
                 get(get_movie).patch(patch_movie).delete(delete_movie),
             )
+            // The poster, resized and served by Skadi (SKADI-T-0809).
+            .route("/movies/{id}/poster/{hash}", get(movie_poster))
             // Per-item and bulk metadata refresh (SKADI-T-0450) — Radarr's
             // "Refresh & Scan". Both drive the same `refresh_movie_metadata`
             // workflow the scheduled worker uses, so an operator-triggered refresh
@@ -247,7 +260,11 @@ async fn list_movies(
     }
     // Each record carries its sort key, so clients order by the server's rule
     // instead of holding a copy of it (SKADI-T-0737).
-    let movies: Vec<ListedMovie> = movies.into_iter().map(ListedMovie::from).collect();
+    let posters = http.posters.is_some();
+    let movies: Vec<ListedMovie> = movies
+        .into_iter()
+        .map(|m| ListedMovie::from(m).with_poster_src(posters))
+        .collect();
     // ETag + 304 (SKADI-T-0808): the web app revalidates the list it keeps.
     Ok(skadi_api::etag::conditional_json(
         &headers,
@@ -267,6 +284,10 @@ struct ListedMovie {
     sort_title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     sort_collection: Option<String>,
+    /// The poster as Skadi serves it (SKADI-T-0809), when the poster cache is
+    /// on and the film has a poster. `poster_url` stays the provider's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    poster_src: Option<String>,
 }
 
 impl From<Movie> for ListedMovie {
@@ -275,9 +296,57 @@ impl From<Movie> for ListedMovie {
         Self {
             sort_title: title_sort_key(&movie.title),
             sort_collection: movie.collection.as_ref().map(|c| title_sort_key(&c.name)),
+            poster_src: None,
             movie,
         }
     }
+}
+
+impl ListedMovie {
+    fn with_poster_src(mut self, posters: bool) -> Self {
+        if posters {
+            self.poster_src = self
+                .movie
+                .poster_url
+                .as_deref()
+                .filter(|u| !u.is_empty())
+                .map(|u| skadi_api::posters::poster_src("movies", &self.movie.id.to_string(), u));
+        }
+        self
+    }
+}
+
+/// `GET /movies/{id}/poster/{hash}`: the film's poster from the poster cache
+/// (SKADI-T-0809). A film the member may not see is a 404, as on the detail.
+async fn movie_poster(
+    State(http): State<MoviesHttp>,
+    member: Option<axum::extract::Extension<skadi_api::household::Member>>,
+    Path((id, hash)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let member = skadi_api::household::member_or_admin(member);
+    let not_found = || {
+        ApiError(AppError::NotFound(format!(
+            "poster of movie {id} not found"
+        )))
+    };
+    let posters = http.posters.clone().ok_or_else(not_found)?;
+    let movie_id: MovieId = parse_id(&id, "movie")?;
+    let source = repo(&http)
+        .get_movie(movie_id)
+        .await?
+        .filter(|m| {
+            member.policy.permits(
+                member.role,
+                skadi_core::MediaKind::Movie,
+                &m.id.to_string(),
+                m.content_rating.as_deref(),
+                &m.genres,
+            )
+        })
+        .and_then(|m| m.poster_url)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(not_found)?;
+    Ok(posters.respond("movies", &id, &hash, &source).await)
 }
 
 #[derive(Deserialize)]

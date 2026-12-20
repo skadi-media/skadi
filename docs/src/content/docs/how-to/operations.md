@@ -86,6 +86,27 @@ cd deploy && docker compose up -d --force-recreate skadi-downloader-worker
 The worker's session + fastresume files live under the library, so a rollback
 re-attaches seeds without a full re-hash.
 
+## Poster cache
+
+Skadi serves library posters itself (SKADI-T-0809). The first request for a
+poster fetches it once from TheTVDB, TMDB or Audible, through the same client
+as metadata lookups, stores a JPEG 342 px wide, and serves it from
+`/api/v1/{movies|series|books}/{id}/poster/{hash}` with
+`Cache-Control: public, max-age=31536000, immutable`. The hash names the source
+URL, so a new poster gets a new URL. At most four posters are fetched at once.
+A poster that cannot be fetched is answered with a redirect to the provider's
+URL and is not tried again for 15 minutes.
+
+| Setting | Default | Compose |
+|---|---|---|
+| `posters.cache_dir` | `./posters` | `/data/posters`, the `posters` volume |
+| `posters.cache_max_mb` | `1024` | `SKADI_POSTERS_CACHE_MAX_MB` |
+
+The folder is in the daemon's data, never under the library root. About 4,000
+items at 20 to 60 kB each is 80 to 250 MB. Past the cap the oldest files are
+deleted. It is a cache: deleting the folder or the volume only means the
+posters are fetched again, as they are asked for.
+
 ## Stopping containers
 
 Neither binary handles `SIGTERM` yet (the daemon only listens for Ctrl-C), so

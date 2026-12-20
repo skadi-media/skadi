@@ -1184,3 +1184,49 @@ async fn the_book_list_is_revalidated_by_etag_per_member() {
     assert_eq!(s, StatusCode::OK);
     assert_ne!(tag_of(&hm), tag);
 }
+
+// --- posters served by Skadi (SKADI-T-0809) ---
+
+/// The list gives a same-origin `poster_src` for a book's cover, and the
+/// route serves it, fetched once (stub fetcher, no network).
+#[tokio::test]
+async fn the_book_cover_is_listed_and_served_by_skadi() {
+    use skadi_api::posters::{FixedFetch, IMMUTABLE, PosterCache};
+    let h = harness().await;
+    let id = seed_book(
+        &h.store,
+        "B000000001",
+        "/library/audiobook",
+        AcquisitionStatus::Missing,
+    )
+    .await;
+    let book_id: BookId = BookId::from(uuid::Uuid::parse_str(&id).unwrap());
+    let mut book = h.store.get_book(book_id).await.unwrap().unwrap();
+    book.cover_url = Some("https://covers.example.org/images/I/cover.jpg".into());
+    h.store.upsert_book(&book).await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let fetch = Arc::new(FixedFetch::png(500, 500));
+    let cache = Arc::new(PosterCache::new(dir.path(), 1 << 30, fetch.clone()));
+    let http = h.http.clone().with_posters(cache);
+
+    let (s, _, body) = call_raw(http.routes(), "/books", &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let src = list[0]["poster_src"]
+        .as_str()
+        .expect("poster_src")
+        .to_string();
+    assert!(
+        src.starts_with(&format!("/api/v1/books/{id}/poster/")),
+        "{src}"
+    );
+    let route = src.trim_start_matches("/api/v1");
+    let (s, headers, bytes) = call_raw(http.routes(), route, &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(headers["cache-control"], IMMUTABLE);
+    assert!(!bytes.is_empty());
+    let (s, _, _) = call_raw(http.routes(), route, &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(fetch.calls(), 1);
+}

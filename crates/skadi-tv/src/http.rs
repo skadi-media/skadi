@@ -46,6 +46,9 @@ pub struct TelevisionHttp {
     store: Store,
     provider: Arc<dyn SeriesMetadataProvider>,
     runner: Arc<cloacina::runner::DefaultRunner>,
+    /// Posters served by Skadi (SKADI-T-0809); `None` leaves lists with the
+    /// provider's URL only.
+    posters: Option<Arc<skadi_api::posters::PosterCache>>,
 }
 
 impl TelevisionHttp {
@@ -58,7 +61,15 @@ impl TelevisionHttp {
             store,
             provider,
             runner,
+            posters: None,
         }
+    }
+
+    /// Serve posters from `cache` and list them as `poster_src` (SKADI-T-0809).
+    #[must_use]
+    pub fn with_posters(mut self, cache: Arc<skadi_api::posters::PosterCache>) -> Self {
+        self.posters = Some(cache);
+        self
     }
 }
 
@@ -74,6 +85,8 @@ impl HttpModule for TelevisionHttp {
                 "/series/{id}",
                 get(get_series).patch(patch_series).delete(delete_series),
             )
+            // The poster, resized and served by Skadi (SKADI-T-0809).
+            .route("/series/{id}/poster/{hash}", get(series_poster))
             // Per-item and bulk metadata refresh (SKADI-T-0450) — Sonarr's
             // "Refresh & Scan". Both drive the same `refresh_series_metadata`
             // workflow the scheduled worker uses, so an operator-triggered refresh
@@ -204,12 +217,14 @@ async fn list_series(
     }
     if params.view.as_deref() == Some("summary") {
         let slim: Vec<SeriesSummaryDto> = series.iter().map(SeriesSummaryDto::from).collect();
-        // ETag + 304 (SKADI-T-0808): the web app revalidates the list it keeps.
+        let mut body = serde_json::to_value(slim).unwrap_or_default();
+        add_poster_src(&mut body, http.posters.is_some());
+        // ETag + 304 (SKADI-T-0808), over the body with `poster_src`.
         return Ok(skadi_api::etag::conditional_json(
             &headers,
             &member,
             &[("x-total-count", total.to_string())],
-            &serde_json::to_value(slim).unwrap_or_default(),
+            &body,
         ));
     }
     // Each record carries its sort key (SKADI-T-0737).
@@ -220,12 +235,74 @@ async fn list_series(
             skadi_core::sorting::Titled::new(s, &title)
         })
         .collect();
+    let mut body = serde_json::to_value(series).unwrap_or_default();
+    add_poster_src(&mut body, http.posters.is_some());
+    // ETag + 304 (SKADI-T-0808): the web app revalidates the list it keeps.
     Ok(skadi_api::etag::conditional_json(
         &headers,
         &member,
         &[("x-total-count", total.to_string())],
-        &serde_json::to_value(series).unwrap_or_default(),
+        &body,
     ))
+}
+
+/// Add `poster_src`, the poster as Skadi serves it (SKADI-T-0809), to each
+/// listed series that has a poster, when the poster cache is on.
+/// `poster_url` stays the provider's.
+fn add_poster_src(list: &mut serde_json::Value, posters: bool) {
+    if !posters {
+        return;
+    }
+    for item in list.as_array_mut().into_iter().flatten() {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let id = obj.get("id").and_then(|v| v.as_str()).map(str::to_string);
+        let url = obj
+            .get("poster_url")
+            .and_then(|v| v.as_str())
+            .filter(|u| !u.is_empty())
+            .map(str::to_string);
+        if let (Some(id), Some(url)) = (id, url) {
+            obj.insert(
+                "poster_src".into(),
+                skadi_api::posters::poster_src("series", &id, &url).into(),
+            );
+        }
+    }
+}
+
+/// `GET /series/{id}/poster/{hash}`: the series' poster from the poster cache
+/// (SKADI-T-0809). A series the member may not see is a 404, as on the detail.
+async fn series_poster(
+    State(http): State<TelevisionHttp>,
+    member: Option<axum::extract::Extension<skadi_api::household::Member>>,
+    Path((id, hash)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let member = skadi_api::household::member_or_admin(member);
+    let not_found = || {
+        ApiError(AppError::NotFound(format!(
+            "poster of series {id} not found"
+        )))
+    };
+    let posters = http.posters.clone().ok_or_else(not_found)?;
+    let series_id: SeriesId = parse_id(&id, "series")?;
+    let source = repo(&http)
+        .get_series(series_id)
+        .await?
+        .filter(|s| {
+            member.policy.permits(
+                member.role,
+                skadi_core::MediaKind::Series,
+                &s.id.to_string(),
+                s.content_rating.as_deref(),
+                &s.genres,
+            )
+        })
+        .and_then(|s| s.poster_url)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(not_found)?;
+    Ok(posters.respond("series", &id, &hash, &source).await)
 }
 
 /// One episode, reduced to the fields a **library list** reads

@@ -29,7 +29,7 @@ use crate::library_toolbar::{
     stored_sort,
 };
 use crate::loading::{ListLoad, SkeletonKind};
-use crate::ui::{FilterChip, LevelDot, mirror, tone};
+use crate::ui::{FilterChip, LevelDot, PosterImg, mirror, tone};
 
 /// The movie wall's status chips (SKADI-T-0245).
 pub const MOVIE_CHIPS: &[(&str, &str)] = &[
@@ -248,11 +248,11 @@ fn poster_tile(m: api::Movie, sel: Option<Selection>) -> AnyView {
         _ => "wanted",
     };
     let wanted = status == "wanted";
-    let poster = m
-        .poster_url
-        .as_deref()
-        .filter(|u| !u.is_empty())
-        .map(|u| tmdb_img(u, "w342"));
+    // Skadi's poster first, the provider's as the fallback (SKADI-T-0809).
+    let (poster_src, poster_fallback) = crate::ui::poster_sources(
+        m.poster_src.as_deref(),
+        m.poster_url.as_deref().map(|u| tmdb_img(u, "w342")),
+    );
     let title = m.title.clone();
     let label = if year.is_empty() {
         title.clone()
@@ -279,10 +279,7 @@ fn poster_tile(m: api::Movie, sel: Option<Selection>) -> AnyView {
             }
         >
             <div class="poster-img">
-                {match poster {
-                    Some(src) => view! { <img src=src alt=title.clone() loading="lazy"/> }.into_any(),
-                    None => view! { <div class="poster-ph">{title.clone()}</div> }.into_any(),
-                }}
+                <PosterImg src=poster_src fallback=poster_fallback alt=title.clone()/>
                 {check}
                 // Dot only for non-owned states — a wall of identical green
                 // dots on a fully-owned library is pure noise (SKADI-T-0348).

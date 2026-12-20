@@ -170,7 +170,8 @@ COPY apk-dist/ /usr/share/skadi/apk/
 # volume mounted at /data/definitions inherits skadi's ownership (Docker copies
 # the image dir's owner to an empty volume). Without this the volume is root-owned
 # and the daemon (uid 1000) can't seed its bundled definitions.
-RUN mkdir -p /data/definitions && chown -R skadi:skadi /data
+# The same for the poster cache volume at /data/posters (SKADI-T-0809).
+RUN mkdir -p /data/definitions /data/posters && chown -R skadi:skadi /data
 
 USER skadi
 WORKDIR /home/skadi

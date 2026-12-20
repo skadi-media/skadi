@@ -655,6 +655,12 @@ pub const ROUTES: &[(&str, &str, &str, &str)] = &[
     ),
     ("DELETE", "/movies/{id}", "movies", "Delete a movie"),
     (
+        "GET",
+        "/movies/{id}/poster/{hash}",
+        "movies",
+        "A movie's poster, resized and served by Skadi",
+    ),
+    (
         "POST",
         "/movies/bulk",
         "movies",
@@ -791,6 +797,12 @@ pub const ROUTES: &[(&str, &str, &str, &str)] = &[
     ),
     ("DELETE", "/series/{id}", "tv", "Delete a series"),
     (
+        "GET",
+        "/series/{id}/poster/{hash}",
+        "tv",
+        "A series' poster, resized and served by Skadi",
+    ),
+    (
         "POST",
         "/series/bulk",
         "tv",
@@ -860,6 +872,12 @@ pub const ROUTES: &[(&str, &str, &str, &str)] = &[
         "Update a book's monitoring or quality profile",
     ),
     ("DELETE", "/books/{id}", "audiobooks", "Delete a book"),
+    (
+        "GET",
+        "/books/{id}/poster/{hash}",
+        "audiobooks",
+        "A book's cover, resized and served by Skadi",
+    ),
     (
         "POST",
         "/books/bulk",

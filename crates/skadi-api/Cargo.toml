@@ -61,6 +61,8 @@ futures = { workspace = true }
 # Verifying a client-supplied upload checksum (SKADI-T-0628): size alone can
 # not tell a truncated-then-padded file from an intact one.
 sha2 = { workspace = true }
+# Resizing posters for the poster cache (SKADI-T-0809).
+image = { workspace = true }
 # Proving an uploaded file is readable media before it can be adopted
 # (SKADI-T-0629). library-import never probes; an upload must.
 skadi-media-probe = { workspace = true }

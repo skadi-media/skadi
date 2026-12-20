@@ -60,6 +60,7 @@ services:
       SKADI_GLUETUN_CONTROL_URL: ""
     volumes: !override
       - cardigann-defs:/data/definitions
+      - posters:/data/posters
       - ./apk:/apk:ro
       - ./.lab/storage:/mnt/storage
 

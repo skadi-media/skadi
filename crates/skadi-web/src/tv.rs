@@ -22,7 +22,7 @@ use crate::library_toolbar::{
 };
 use crate::loading::{ListLoad, SkeletonKind};
 use crate::movies::{DiagnosticsPanel, HistoryPanel, ReleasesPanel, status_class, tmdb_img};
-use crate::ui::{FilterChip, LevelDot, tone};
+use crate::ui::{FilterChip, LevelDot, PosterImg, tone};
 
 /// The series wall's status chips; a series with every episode is "Complete".
 pub const TV_CHIPS: &[(&str, &str)] = &[
@@ -216,11 +216,11 @@ fn series_tile(s: api::Series, sel: Option<Selection>) -> AnyView {
         _ => "wanted",
     };
     let wanted = status == "wanted";
-    let poster = s
-        .poster_url
-        .as_deref()
-        .filter(|u| !u.is_empty())
-        .map(|u| tmdb_img(u, "w342"));
+    // Skadi's poster first, the provider's as the fallback (SKADI-T-0809).
+    let (poster_src, poster_fallback) = crate::ui::poster_sources(
+        s.poster_src.as_deref(),
+        s.poster_url.as_deref().map(|u| tmdb_img(u, "w342")),
+    );
     let title = s.title.clone();
     let label = if year.is_empty() {
         title.clone()
@@ -247,10 +247,7 @@ fn series_tile(s: api::Series, sel: Option<Selection>) -> AnyView {
             }
         >
             <div class="poster-img">
-                {match poster {
-                    Some(src) => view! { <img src=src alt=title.clone() loading="lazy"/> }.into_any(),
-                    None => view! { <div class="poster-ph">{title.clone()}</div> }.into_any(),
-                }}
+                <PosterImg src=poster_src fallback=poster_fallback alt=title.clone()/>
                 {check}
                 {(status != "owned")
                     .then(|| view! { <LevelDot level=dot class="status-dot" size=11/> })}

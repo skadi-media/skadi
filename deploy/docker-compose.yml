@@ -508,6 +508,11 @@ services:
       #   - searches egress via indexer-proxy, inside the VPN (SKADI-T-0731),
       #   - CloudFlare challenges solved by FlareSolverr (same VPN exit IP).
       SKADI_CARDIGANN_DEFINITIONS_DIR: /data/definitions
+      # Resized posters the daemon serves (SKADI-T-0809), on their own volume
+      # so a redeploy does not fetch them all again. Capped by
+      # SKADI_POSTERS_CACHE_MAX_MB (default 1024); the oldest go first.
+      SKADI_POSTERS_CACHE_DIR: /data/posters
+      SKADI_POSTERS_CACHE_MAX_MB: ${SKADI_POSTERS_CACHE_MAX_MB:-}
       SKADI_CARDIGANN_PROXY_URL: http://gluetun:3128
       SKADI_FLARESOLVERR_URL: http://gluetun:8191
       # gluetun's control server: the VPN panel on Downloads and the `vpn` health
@@ -577,6 +582,8 @@ services:
       # Persistent cardigann definition library (bundled set seeded on first run,
       # then synced from the Prowlarr/Indexers repo via the UI's "Sync catalog").
       - cardigann-defs:/data/definitions
+      # The poster cache (SKADI-T-0809).
+      - posters:/data/posters
       # Published native-app APK + manifest (deploy/publish-apk.sh writes here).
       # Relative to THIS file's dir — run the stack with deploy/ as the project
       # directory (e.g. `docker compose -f deploy/docker-compose.yml …`); a
@@ -807,6 +814,8 @@ volumes:
   # The native cardigann definition library (SKADI-I-0036): bundled defs seeded on
   # first run, plus anything synced from the Prowlarr/Indexers repo.
   cardigann-defs:
+  # Resized posters the daemon serves (SKADI-T-0809). A cache: safe to delete.
+  posters:
   # The central WRITABLE storage on the NAS, mounted at /mnt/storage in skadi +
   # the worker — the single library root. skadi writes movie/, television/,
   # audiobook/, and downloads/complete under one NFS export so the importer

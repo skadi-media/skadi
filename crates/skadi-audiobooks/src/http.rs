@@ -68,6 +68,9 @@ pub struct AudiobooksHttp {
     /// not wired (e.g. the mock-provider e2e harness) — search then 503s.
     catalog: Option<Arc<AudibleCatalogProvider>>,
     runner: Arc<cloacina::runner::DefaultRunner>,
+    /// Covers served by Skadi (SKADI-T-0809); `None` leaves lists with the
+    /// provider's URL only.
+    posters: Option<Arc<skadi_api::posters::PosterCache>>,
 }
 
 impl AudiobooksHttp {
@@ -86,7 +89,15 @@ impl AudiobooksHttp {
             provider,
             catalog,
             runner,
+            posters: None,
         }
+    }
+
+    /// Serve covers from `cache` and list them as `poster_src` (SKADI-T-0809).
+    #[must_use]
+    pub fn with_posters(mut self, cache: Arc<skadi_api::posters::PosterCache>) -> Self {
+        self.posters = Some(cache);
+        self
     }
 }
 
@@ -137,6 +148,8 @@ impl HttpModule for AudiobooksHttp {
                 "/books/{id}",
                 get(get_book).patch(patch_book).delete(delete_book),
             )
+            // The cover, resized and served by Skadi (SKADI-T-0809).
+            .route("/books/{id}/poster/{hash}", get(book_poster))
             // Per-item and bulk metadata refresh (SKADI-T-0450). Both drive the
             // same `refresh_book_metadata` workflow the scheduled worker uses, so
             // an operator-triggered refresh and a stale-sweep refresh cannot drift
@@ -292,6 +305,10 @@ pub struct ListedBook {
     sort_authors: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sort_series: Option<String>,
+    /// The cover as Skadi serves it (SKADI-T-0809), when the poster cache is
+    /// on and the book has a cover. `cover_url` stays the provider's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    poster_src: Option<String>,
 }
 
 impl From<Book> for ListedBook {
@@ -301,9 +318,51 @@ impl From<Book> for ListedBook {
             sort_title: title_sort_key(&book.title),
             sort_authors: book.authors.iter().map(|a| name_sort_key(a)).collect(),
             sort_series: book.series.as_ref().map(|s| title_sort_key(&s.name)),
+            poster_src: None,
             book,
         }
     }
+}
+
+impl ListedBook {
+    fn with_poster_src(mut self, posters: bool) -> Self {
+        if posters {
+            self.poster_src = self
+                .book
+                .cover_url
+                .as_deref()
+                .filter(|u| !u.is_empty())
+                .map(|u| skadi_api::posters::poster_src("books", &self.book.id.to_string(), u));
+        }
+        self
+    }
+}
+
+/// `GET /books/{id}/poster/{hash}`: the book's cover from the poster cache
+/// (SKADI-T-0809). A book the member may not see is a 404, as on the detail.
+async fn book_poster(
+    State(http): State<AudiobooksHttp>,
+    member: Option<axum::extract::Extension<skadi_api::household::Member>>,
+    Path((id, hash)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let member = skadi_api::household::member_or_admin(member);
+    let not_found = || ApiError(AppError::NotFound(format!("cover of book {id} not found")));
+    let posters = http.posters.clone().ok_or_else(not_found)?;
+    let book_id: BookId = parse_id(&id, "book")?;
+    let source = repo(&http)
+        .get_book(book_id)
+        .await?
+        .filter(|b| {
+            member.policy.permits_book(
+                member.role,
+                &b.id.to_string(),
+                b.external_ids.asin.as_ref().map(|a| a.0.as_str()),
+            )
+        })
+        .and_then(|b| b.cover_url)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(not_found)?;
+    Ok(posters.respond("books", &id, &hash, &source).await)
 }
 
 async fn get_author(
@@ -991,7 +1050,11 @@ async fn list_books(
             }
         }
     };
-    let books: Vec<ListedBook> = books.into_iter().map(ListedBook::from).collect();
+    let posters = http.posters.is_some();
+    let books: Vec<ListedBook> = books
+        .into_iter()
+        .map(|b| ListedBook::from(b).with_poster_src(posters))
+        .collect();
     // ETag + 304 (SKADI-T-0808): the web app revalidates the list it keeps.
     Ok(skadi_api::etag::conditional_json(
         &headers,

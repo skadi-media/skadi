@@ -278,6 +278,7 @@ fn movie_counts_rolls_up_editions() {
         year: None,
         overview: None,
         poster_url: None,
+        poster_src: None,
         backdrop_url: None,
         monitored,
         editions: statuses
@@ -330,6 +331,7 @@ fn book_with(statuses: &[serde_json::Value]) -> Book {
         year: None,
         overview: None,
         cover_url: None,
+        poster_src: None,
         monitored: true,
         files: statuses
             .iter()
@@ -803,6 +805,7 @@ fn series_lib_status_ignores_missing_specials() {
         series_type: None,
         monitored: true,
         poster_url: None,
+        poster_src: None,
         backdrop_url: None,
         seasons: vec![],
         episodes,
@@ -3784,4 +3787,35 @@ fn kept_library_lists_belong_to_one_session_and_sign_out_clears_them() {
         library_store::movies().is_none(),
         "sign-out clears the store"
     );
+}
+
+/// A tile loads Skadi's poster (with the token, as an image request cannot
+/// send a header) and keeps the provider's URL as the fallback
+/// (SKADI-T-0809).
+#[wasm_bindgen_test]
+fn a_tile_prefers_the_skadi_poster_and_keeps_the_provider_url() {
+    use skadi_web::ui::poster_sources;
+    skadi_web::api::forget_token();
+    let (src, fallback) = poster_sources(
+        Some("/api/v1/movies/m1/poster/0123456789abcdef"),
+        Some("https://image.example.org/p.jpg".into()),
+    );
+    assert_eq!(
+        src.as_deref(),
+        Some("/api/v1/movies/m1/poster/0123456789abcdef")
+    );
+    assert_eq!(fallback.as_deref(), Some("https://image.example.org/p.jpg"));
+
+    skadi_web::api::store_token("a-device-token");
+    let (src, _) = poster_sources(Some("/api/v1/movies/m1/poster/0123456789abcdef"), None);
+    assert_eq!(
+        src.as_deref(),
+        Some("/api/v1/movies/m1/poster/0123456789abcdef?apikey=a-device-token")
+    );
+    skadi_web::api::forget_token();
+
+    // An older server: no poster_src, the provider's URL only.
+    let (src, fallback) = poster_sources(None, Some("https://image.example.org/p.jpg".into()));
+    assert_eq!(src, None);
+    assert_eq!(fallback.as_deref(), Some("https://image.example.org/p.jpg"));
 }

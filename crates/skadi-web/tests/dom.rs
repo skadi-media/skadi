@@ -2431,3 +2431,30 @@ async fn the_films_page_shows_the_kept_list_at_once() {
     drop(handle);
     library_store::clear();
 }
+
+/// A poster that fails to load falls back to the provider's URL, and when
+/// that fails too, to the title placeholder: never a broken image
+/// (SKADI-T-0809). Both URLs here answer 404 from the test server.
+#[wasm_bindgen_test]
+async fn a_failed_poster_falls_back_and_then_shows_the_placeholder() {
+    use skadi_web::ui::PosterImg;
+    let el = host();
+    let handle = mount_to(el.clone(), || {
+        view! {
+            <PosterImg
+                src=Some("/no-such-poster-a.jpg".to_string())
+                fallback=Some("/no-such-poster-b.jpg".to_string())
+                alt="A Title"/>
+        }
+    });
+    let img = el.query_selector("img").unwrap().expect("an img first");
+    assert_eq!(img.get_attribute("src").unwrap(), "/no-such-poster-a.jpg");
+    assert_eq!(img.get_attribute("loading").unwrap(), "lazy");
+    assert!(
+        wait_until(|| count(&el, ".poster-ph") == 1).await,
+        "both failed: the placeholder shows"
+    );
+    assert_eq!(count(&el, "img"), 0, "no broken image left");
+    assert!(el.text_content().unwrap_or_default().contains("A Title"));
+    drop(handle);
+}

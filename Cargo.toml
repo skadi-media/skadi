@@ -65,6 +65,10 @@ libc = "0.2"
 # Async traits
 async-trait = "0.1"
 
+# Poster resizing (SKADI-T-0809). Pure Rust, so the image builds with no
+# system libraries: JPEG, PNG and WebP in, JPEG out.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
 # Async combinators (bounded-concurrency sweep, SKADI-T-0040)
 futures = "0.3"
 

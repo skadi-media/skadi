@@ -47,6 +47,7 @@ Feature: Settings store — the config key registry and env seeding (C03)
       | worker.up_limit_bps            | 500000                  | u64    |
       | worker.lease_secs              | 120                     | u64    |
       | worker.room_check_secs         | 10                      | u64    |
+      | posters.cache_max_mb           | 1024                    | u64    |
       | worker.slots_movie             | 2                       | u64    |
       | worker.slots_tv                | 4                       | u64    |
       | worker.slots_audiobook         | 2                       | u64    |

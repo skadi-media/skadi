@@ -107,6 +107,25 @@ items at 20 to 60 kB each is 80 to 250 MB. Past the cap the oldest files are
 deleted. It is a cache: deleting the folder or the volume only means the
 posters are fetched again, as they are asked for.
 
+## Tailscale direct connections
+
+With the `tailscale` profile on, the node's WireGuard port, `41641/udp` by
+default, is published on the host, so devices at home connect to the node
+directly instead of through a Tailscale relay. Setup and the reasons are in the
+deploy README, under "Direct connections".
+
+```sh
+# deploy/.env: TAILSCALE_WG_PORT=<port> to move it, TAILSCALE_WG_PUBLISH=false to turn it off
+angreal deploy up
+docker compose --profile tailscale up -d --force-recreate --no-deps tailscale tailscale-http-redirect
+docker compose exec tailscale tailscale serve status    # still "tailnet only"
+```
+
+On a device at home, `tailscale status` must show the node as
+`active; direct <host LAN address>:41641`, not `relay "<region>"`. For direct
+connections from outside, forward the same UDP port on the router to the host.
+Allow the port in the host firewall.
+
 ## Stopping containers
 
 Neither binary handles `SIGTERM` yet (the daemon only listens for Ctrl-C), so

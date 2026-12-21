@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- The Tailscale node has a fixed WireGuard port, published on the host, so devices at home connect to it directly instead of through a relay. A new install now publishes UDP 41641 on the host. `TAILSCALE_WG_PORT` changes the port; `TAILSCALE_WG_PUBLISH=false` turns it off (SKADI-T-0810).
+
 ## [0.2.7] - 2026-12-21
 
 ### Added

@@ -578,6 +578,16 @@ services:
       # model: the UI injects the API token to any visitor — do NOT port-forward
       # this through a router. Set SKADI_BIND=127.0.0.1 to go loopback-only.
       - "${SKADI_BIND:-0.0.0.0}:${SKADI_PORT:-8080}:8080"
+      # The Tailscale node's WireGuard port (SKADI-T-0810). The `tailscale`
+      # sidecar shares this namespace, so its port is published here. With it
+      # published, a device on the LAN (or behind a router forward) reaches the
+      # node directly instead of through a Tailscale relay. Only WireGuard
+      # answers on it, and WireGuard accepts only tailnet peers. On by default;
+      # TAILSCALE_WG_PORT changes it, and docker-compose.no-wg-port.yml turns
+      # it off (`TAILSCALE_WG_PUBLISH=false` makes `angreal deploy` add it).
+      # Host and container port match, so a router forward of the same port
+      # lands on it.
+      - "${TAILSCALE_WG_PORT:-41641}:${TAILSCALE_WG_PORT:-41641}/udp"
     volumes:
       # Persistent cardigann definition library (bundled set seeded on first run,
       # then synced from the Prowlarr/Indexers repo via the UI's "Sync catalog").
@@ -636,6 +646,9 @@ services:
       # shared namespace, so inbound tailnet traffic reaches it directly.
       TS_USERSPACE: "false"
       TS_EXTRA_ARGS: ${TAILSCALE_EXTRA_ARGS:-}
+      # A fixed WireGuard port, the one the `skadi` service publishes on the
+      # host (SKADI-T-0810).
+      TS_TAILSCALED_EXTRA_ARGS: --port=${TAILSCALE_WG_PORT:-41641}
       # Serve skadi on the tailnet name with no port, so
       # `https://<host>.<tailnet>.ts.net/` works instead of needing `:8090`
       # (2026-09-26). tailscaled terminates TLS and proxies to 127.0.0.1:8080,

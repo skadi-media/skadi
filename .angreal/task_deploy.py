@@ -27,12 +27,36 @@ DEP_COMPOSE_FILE = os.path.join(DEP_DEPLOY_DIR, "docker-compose.yml")
 # exactly the compose model it ran before.
 DEP_SECRETS_OVERLAY = os.path.join(DEP_DEPLOY_DIR, "docker-compose.secrets.yml")
 DEP_SECRETS_DIR = os.path.join(DEP_DEPLOY_DIR, "secrets")
+# The Tailscale WireGuard port is published by default (SKADI-T-0810). Compose
+# cannot drop a port from a variable, so `TAILSCALE_WG_PUBLISH=false` in
+# deploy/.env adds this overlay, which removes it.
+DEP_NO_WG_PORT_OVERLAY = os.path.join(DEP_DEPLOY_DIR, "docker-compose.no-wg-port.yml")
 # The READINESS probe, not `/health` (SKADI-T-0475). Bare `/health` is served by
 # the SPA fallback, so it answers 200 the instant the listener binds — before
 # migrations have run or any provider exists — and this gate reported a healthy
 # stack immediately. `/api/v1/health/ready` checks the database and that the
 # supervisor has published providers.
 DEP_HEALTH_URL = "http://127.0.0.1:8090/api/v1/health/ready"
+
+
+def _DEP_env_value(name):
+    """The value of `name` in `deploy/.env`, or None when it is not set there."""
+    env_file = os.path.join(DEP_DEPLOY_DIR, ".env")
+    value = None
+    try:
+        with open(env_file) as fh:
+            for line in fh:
+                line = line.strip()
+                if line.startswith(name + "="):
+                    value = line.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return value
+
+
+def _DEP_wg_port_off():
+    """True when deploy/.env turns off the Tailscale WireGuard port (SKADI-T-0810)."""
+    return (_DEP_env_value("TAILSCALE_WG_PUBLISH") or "").lower() in ("false", "0", "no", "off")
 
 
 def _DEP_subnet():
@@ -239,6 +263,8 @@ def _DEP_compose_argv(args):
     cmd += ["-f", DEP_COMPOSE_FILE]
     if os.path.isdir(DEP_SECRETS_DIR):
         cmd += ["-f", DEP_SECRETS_OVERLAY]
+    if _DEP_wg_port_off():
+        cmd += ["-f", DEP_NO_WG_PORT_OVERLAY]
     return cmd + list(args)
 
 

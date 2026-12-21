@@ -4,7 +4,7 @@ One `docker compose up -d` brings up the whole appliance:
 
 | Service | What | Exposure |
 |---|---|---|
-| `skadi` | the daemon (HTTP API **+ web UI**) | `0.0.0.0:8080` (LAN — see note); `41641/udp` for the Tailscale node — see [Direct connections](#direct-connections) |
+| `skadi` | the daemon (HTTP API **+ web UI**) | `0.0.0.0:8080` (LAN — see note); `41642/udp` for the Tailscale node — see [Direct connections](#direct-connections) |
 | `skadi-downloader-worker` | built-in torrent client (librqbit) | **no port** — lives inside gluetun, driven via the DB |
 | `postgres` | backing store | compose network only |
 | `gluetun` | VPN tunnel + firewall | owns the namespace of the worker, FlareSolverr and indexer-proxy |
@@ -800,13 +800,18 @@ one. The node runs inside Docker, behind the host's NAT, so without help no
 device reaches its WireGuard port, not even one in the same house.
 
 So the stack fixes the node's WireGuard port and publishes it on the host:
-`41641/udp` by default, on the `skadi` service (the `tailscale` sidecar shares
+`41642/udp` by default, on the `skadi` service (the `tailscale` sidecar shares
 its network namespace). Only WireGuard answers on that port, and it accepts
 only peers of your tailnet. No other port is added, and `serve` stays tailnet
 only (no Funnel).
 
-- **Change the port:** set `TAILSCALE_WG_PORT` in `deploy/.env`, for example
-  when the host already runs Tailscale itself on 41641.
+- **The port must differ from the host's own Tailscale port.** A host that
+  runs the Tailscale app itself uses 41641/udp, which is why the default is
+  41642. If the port is taken, Docker cannot publish it and the daemon does not
+  start. `angreal deploy up` checks first and stops, changing nothing, when
+  something other than this stack holds the port. To see what holds it:
+  `lsof -nP -iUDP:41642` (root's sockets need `sudo`).
+- **Change the port:** set `TAILSCALE_WG_PORT` in `deploy/.env`.
 - **Turn it off:** set `TAILSCALE_WG_PUBLISH=false` in `deploy/.env`.
   Compose cannot drop a port from an empty variable, so `angreal deploy` then
   adds `docker-compose.no-wg-port.yml`, which removes it. By hand:
@@ -817,8 +822,8 @@ only (no Funnel).
   `docker compose --profile tailscale up -d --force-recreate --no-deps tailscale tailscale-http-redirect`
   (a pinned stack runs `angreal deploy pull` first, as for any upgrade).
 - **Check it:** on a device at home, `tailscale status` shows the node as
-  `active; direct 192.0.2.10:41641` (the host's LAN address), not
-  `active; relay "<region>"`. `tailscale ping <node>` says `via 192.0.2.10:41641`
+  `active; direct 192.0.2.10:41642` (the host's LAN address), not
+  `active; relay "<region>"`. `tailscale ping <node>` says `via 192.0.2.10:41642`
   once the direct path is up; the first pings may still go through the relay.
   `docker compose exec tailscale tailscale serve status` still says
   "tailnet only".
@@ -835,9 +840,8 @@ only (no Funnel).
   kernel (iptables NAT) and the node sees the peer's real address. On Docker
   Desktop the port goes through Docker's own proxy in the VM. That works for UDP,
   but the node only learns its host-side address from Tailscale's NAT discovery.
-  If a home device still shows `relay` after the change, check that the port is
-  open (`lsof -nP -iUDP:41641` on the host shows Docker's backend) and that the
-  router allows the hairpin to the public address; on a host with two networks,
-  check which one the home devices are on.
+  If a home device still shows `relay` after the change, check that Docker
+  holds the port (`lsof -nP -iUDP:41642` on the host) and, on a host with two
+  networks, which one the home devices are on.
 
 > **After `angreal deploy redeploy -s skadi`:** the `tailscale` sidecar shares the daemon's network namespace and is orphaned when that container is recreated (the node shows *offline* in `tailscale status`, phones on the tailnet see "Skadi offline", the LAN address still works). The redeploy task force-recreates it for you; if you recreate `skadi` any other way, run `docker compose --profile tailscale up -d --force-recreate --no-deps tailscale`. The same applies to `flaresolverr` after recreating `gluetun`.

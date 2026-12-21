@@ -1,6 +1,6 @@
 # Turns off the published Tailscale WireGuard port (SKADI-T-0810).
 #
-# The base file publishes `${TAILSCALE_WG_PORT:-41641}/udp` on the `skadi`
+# The base file publishes `${TAILSCALE_WG_PORT:-41642}/udp` on the `skadi`
 # service so home devices reach the Tailscale node directly. Compose cannot
 # drop a port from an empty variable, so "off" is this overlay: it replaces the
 # daemon's port list with the HTTP port alone, and lets tailscaled pick its own

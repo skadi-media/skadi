@@ -586,8 +586,9 @@ services:
       # TAILSCALE_WG_PORT changes it, and docker-compose.no-wg-port.yml turns
       # it off (`TAILSCALE_WG_PUBLISH=false` makes `angreal deploy` add it).
       # Host and container port match, so a router forward of the same port
-      # lands on it.
-      - "${TAILSCALE_WG_PORT:-41641}:${TAILSCALE_WG_PORT:-41641}/udp"
+      # lands on it. Not 41641: a host that runs Tailscale itself holds that
+      # one, and a taken port keeps the daemon from starting.
+      - "${TAILSCALE_WG_PORT:-41642}:${TAILSCALE_WG_PORT:-41642}/udp"
     volumes:
       # Persistent cardigann definition library (bundled set seeded on first run,
       # then synced from the Prowlarr/Indexers repo via the UI's "Sync catalog").
@@ -648,7 +649,7 @@ services:
       TS_EXTRA_ARGS: ${TAILSCALE_EXTRA_ARGS:-}
       # A fixed WireGuard port, the one the `skadi` service publishes on the
       # host (SKADI-T-0810).
-      TS_TAILSCALED_EXTRA_ARGS: --port=${TAILSCALE_WG_PORT:-41641}
+      TS_TAILSCALED_EXTRA_ARGS: --port=${TAILSCALE_WG_PORT:-41642}
       # Serve skadi on the tailnet name with no port, so
       # `https://<host>.<tailnet>.ts.net/` works instead of needing `:8090`
       # (2026-09-26). tailscaled terminates TLS and proxies to 127.0.0.1:8080,

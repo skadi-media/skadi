@@ -109,7 +109,7 @@ posters are fetched again, as they are asked for.
 
 ## Tailscale direct connections
 
-With the `tailscale` profile on, the node's WireGuard port, `41641/udp` by
+With the `tailscale` profile on, the node's WireGuard port, `41642/udp` by
 default, is published on the host, so devices at home connect to the node
 directly instead of through a Tailscale relay. Setup and the reasons are in the
 deploy README, under "Direct connections".
@@ -122,9 +122,11 @@ docker compose exec tailscale tailscale serve status    # still "tailnet only"
 ```
 
 On a device at home, `tailscale status` must show the node as
-`active; direct <host LAN address>:41641`, not `relay "<region>"`. For direct
+`active; direct <host LAN address>:41642`, not `relay "<region>"`. For direct
 connections from outside, forward the same UDP port on the router to the host.
-Allow the port in the host firewall.
+Allow the port in the host firewall. The port must differ from the host's own
+Tailscale port (41641 on a host that runs Tailscale); `angreal deploy up` stops
+before changing anything when something else holds it.
 
 ## Stopping containers
 

@@ -106,11 +106,11 @@ ts_args() {
 expect() {
   if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "FAIL  $1: expected '$3', got '$2'"; fail=1; fi
 }
-printf 'TAILSCALE_WG_PORT=41642\n' > "$work/.env.wgport"
-expect "wg port default: 41641/udp published" "$(udp_ports "$work/.env.example" -f docker-compose.yml)" "41641"
-expect "wg port default: tailscaled --port=41641" "$(ts_args "$work/.env.example" -f docker-compose.yml)" "--port=41641"
-expect "wg port set: 41642/udp published" "$(udp_ports "$work/.env.example $work/.env.wgport" -f docker-compose.yml)" "41642"
-expect "wg port set: tailscaled --port=41642" "$(ts_args "$work/.env.example $work/.env.wgport" -f docker-compose.yml)" "--port=41642"
+printf 'TAILSCALE_WG_PORT=41643\n' > "$work/.env.wgport"
+expect "wg port default: 41642/udp published" "$(udp_ports "$work/.env.example" -f docker-compose.yml)" "41642"
+expect "wg port default: tailscaled --port=41642" "$(ts_args "$work/.env.example" -f docker-compose.yml)" "--port=41642"
+expect "wg port set: 41643/udp published" "$(udp_ports "$work/.env.example $work/.env.wgport" -f docker-compose.yml)" "41643"
+expect "wg port set: tailscaled --port=41643" "$(ts_args "$work/.env.example $work/.env.wgport" -f docker-compose.yml)" "--port=41643"
 expect "wg port off: no UDP port" "$(udp_ports "$work/.env.example" -f docker-compose.yml -f docker-compose.no-wg-port.yml)" ""
 expect "wg port off: tailscaled picks its port" "$(ts_args "$work/.env.example" -f docker-compose.yml -f docker-compose.no-wg-port.yml)" ""
 expect "lab: no UDP port" "$(udp_ports "$work/.env.example $work/.env.lab" -f docker-compose.yml -f docker-compose.lab.yml)" ""

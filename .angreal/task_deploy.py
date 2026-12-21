@@ -1,6 +1,7 @@
 import angreal
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -27,12 +28,89 @@ DEP_COMPOSE_FILE = os.path.join(DEP_DEPLOY_DIR, "docker-compose.yml")
 # exactly the compose model it ran before.
 DEP_SECRETS_OVERLAY = os.path.join(DEP_DEPLOY_DIR, "docker-compose.secrets.yml")
 DEP_SECRETS_DIR = os.path.join(DEP_DEPLOY_DIR, "secrets")
+# The Tailscale WireGuard port is published by default (SKADI-T-0810). Compose
+# cannot drop a port from a variable, so `TAILSCALE_WG_PUBLISH=false` in
+# deploy/.env adds this overlay, which removes it.
+DEP_NO_WG_PORT_OVERLAY = os.path.join(DEP_DEPLOY_DIR, "docker-compose.no-wg-port.yml")
 # The READINESS probe, not `/health` (SKADI-T-0475). Bare `/health` is served by
 # the SPA fallback, so it answers 200 the instant the listener binds — before
 # migrations have run or any provider exists — and this gate reported a healthy
 # stack immediately. `/api/v1/health/ready` checks the database and that the
 # supervisor has published providers.
 DEP_HEALTH_URL = "http://127.0.0.1:8090/api/v1/health/ready"
+
+
+def _DEP_env_value(name):
+    """The value of `name` in `deploy/.env`, or None when it is not set there."""
+    env_file = os.path.join(DEP_DEPLOY_DIR, ".env")
+    value = None
+    try:
+        with open(env_file) as fh:
+            for line in fh:
+                line = line.strip()
+                if line.startswith(name + "="):
+                    value = line.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return value
+
+
+def _DEP_wg_port_off():
+    """True when deploy/.env turns off the Tailscale WireGuard port (SKADI-T-0810)."""
+    return (_DEP_env_value("TAILSCALE_WG_PUBLISH") or "").lower() in ("false", "0", "no", "off")
+
+
+DEP_WG_PORT_DEFAULT = 41642  # docker-compose.yml's `${TAILSCALE_WG_PORT:-41642}`
+
+
+def _DEP_wg_port():
+    """The Tailscale WireGuard port the stack publishes, or None when off."""
+    if _DEP_wg_port_off():
+        return None
+    value = _DEP_env_value("TAILSCALE_WG_PORT")
+    try:
+        return int(value) if value else DEP_WG_PORT_DEFAULT
+    except ValueError:
+        return None  # compose reports a bad value itself
+
+
+def _DEP_udp_port_taken(port):
+    """True when a UDP socket cannot bind `port` on all host addresses."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind(("0.0.0.0", port))
+        return False
+    except OSError:
+        return True
+    finally:
+        s.close()
+
+
+def _DEP_wg_port_conflict():
+    """A message when the WireGuard port is held by something other than this
+    stack's `skadi` container (SKADI-T-0810), else None.
+
+    Docker cannot publish a taken port, so `up` would stop the old daemon and
+    fail to start the new one: on 2026-12-21 publishing 41641 on a host that
+    runs Tailscale itself kept the daemon down until the port was moved.
+    """
+    port = _DEP_wg_port()
+    if port is None or not _DEP_udp_port_taken(port):
+        return None
+    ours = subprocess.run(
+        _DEP_compose_argv(["port", "--protocol", "udp", "skadi", str(port)]),
+        cwd=DEP_DEPLOY_DIR, capture_output=True, text=True,
+    )
+    if ours.returncode == 0 and ours.stdout.strip():
+        return None
+    return (
+        f"preflight: UDP port {port} (the Tailscale WireGuard port) is already in "
+        f"use on this host, not by this stack.\n"
+        f"  Docker cannot publish it, so the daemon would not start. Nothing was changed.\n"
+        f"  A host that runs Tailscale itself uses 41641. Set another port in deploy/.env\n"
+        f"  (TAILSCALE_WG_PORT=<port>) or TAILSCALE_WG_PUBLISH=false, then run this again.\n"
+        f"  What holds it: sudo lsof -nP -iUDP:{port}\n"
+    )
 
 
 def _DEP_subnet():
@@ -239,6 +317,8 @@ def _DEP_compose_argv(args):
     cmd += ["-f", DEP_COMPOSE_FILE]
     if os.path.isdir(DEP_SECRETS_DIR):
         cmd += ["-f", DEP_SECRETS_OVERLAY]
+    if _DEP_wg_port_off():
+        cmd += ["-f", DEP_NO_WG_PORT_OVERLAY]
     return cmd + list(args)
 
 
@@ -496,6 +576,10 @@ def up(build=False):
     # Named before the failure rather than after it (SKADI-T-0478): the compose
     # error names neither the subnet nor the squatting network.
     _DEP_preflight()
+    conflict = _DEP_wg_port_conflict()
+    if conflict:
+        print(conflict, file=sys.stderr)
+        raise SystemExit(1)
     if not _DEP_stop_worker_first():
         raise SystemExit(1)
     args = ["up", "-d"]
@@ -641,6 +725,11 @@ def redeploy(service=None):
         print(f"deploy/.env pins {pinned}; building this checkout as {started} instead", flush=True)
     if _DEP_compose(["build", svc], env=env).returncode != 0:
         raise SystemExit(1)
+    if svc == "skadi":
+        conflict = _DEP_wg_port_conflict()
+        if conflict:
+            print(conflict, file=sys.stderr)
+            raise SystemExit(1)
     if svc == WORKER_SERVICE and not _DEP_stop_worker_first():
         raise SystemExit(1)
     # --no-deps with the local tag: the override renames every image of ours,

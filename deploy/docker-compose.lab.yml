@@ -26,6 +26,7 @@
 #     containers are (re)created from (`:local` or a pinned release).
 #   - own subnet / postgres IP / host port (deploy/.env.lab): 172.29.0.0/16,
 #     172.29.0.5, http://127.0.0.1:8091.
+#   - no Tailscale WireGuard port published (SKADI-T-0810).
 
 name: skadi-lab
 
@@ -49,6 +50,11 @@ services:
 
   skadi:
     image: skadi:${LAB_IMAGE_TAG:-lab}
+    # The HTTP port alone: no Tailscale WireGuard port (SKADI-T-0810). The lab
+    # runs no Tailscale node, and production holds that port on the same host.
+    # Same line as the base file and docker-compose.no-wg-port.yml.
+    ports: !override
+      - "${SKADI_BIND:-0.0.0.0}:${SKADI_PORT:-8080}:8080"
     depends_on: !override
       postgres:
         condition: service_healthy

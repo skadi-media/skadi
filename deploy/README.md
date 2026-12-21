@@ -4,7 +4,7 @@ One `docker compose up -d` brings up the whole appliance:
 
 | Service | What | Exposure |
 |---|---|---|
-| `skadi` | the daemon (HTTP API **+ web UI**) | `0.0.0.0:8080` (LAN — see note) |
+| `skadi` | the daemon (HTTP API **+ web UI**) | `0.0.0.0:8080` (LAN — see note); `41642/udp` for the Tailscale node — see [Direct connections](#direct-connections) |
 | `skadi-downloader-worker` | built-in torrent client (librqbit) | **no port** — lives inside gluetun, driven via the DB |
 | `postgres` | backing store | compose network only |
 | `gluetun` | VPN tunnel + firewall | owns the namespace of the worker, FlareSolverr and indexer-proxy |
@@ -790,5 +790,58 @@ a relay when it cannot.
 
 Check the node with `docker compose logs tailscale` (look for "Success") and
 `docker compose exec tailscale tailscale status`.
+
+### Direct connections
+
+Tailscale connects two devices directly when one can reach the other's
+WireGuard port, and through a relay (DERP) when neither can. A relay is slow
+for video: a film that plays smoothly from the LAN address can stutter through
+one. The node runs inside Docker, behind the host's NAT, so without help no
+device reaches its WireGuard port, not even one in the same house.
+
+So the stack fixes the node's WireGuard port and publishes it on the host:
+`41642/udp` by default, on the `skadi` service (the `tailscale` sidecar shares
+its network namespace). Only WireGuard answers on that port, and it accepts
+only peers of your tailnet. No other port is added, and `serve` stays tailnet
+only (no Funnel).
+
+- **The port must differ from the host's own Tailscale port.** A host that
+  runs the Tailscale app itself uses 41641/udp, which is why the default is
+  41642. If the port is taken, Docker cannot publish it and the daemon does not
+  start. `angreal deploy up` checks first and stops, changing nothing, when
+  something other than this stack holds the port. To see what holds it:
+  `lsof -nP -iUDP:41642` (root's sockets need `sudo`).
+- **Change the port:** set `TAILSCALE_WG_PORT` in `deploy/.env`.
+- **Turn it off:** set `TAILSCALE_WG_PUBLISH=false` in `deploy/.env`.
+  Compose cannot drop a port from an empty variable, so `angreal deploy` then
+  adds `docker-compose.no-wg-port.yml`, which removes it. By hand:
+  `docker compose -f docker-compose.yml -f docker-compose.no-wg-port.yml …`.
+  The lab stack never publishes it.
+- **Apply a change:** `angreal deploy up` recreates `skadi` and `tailscale`.
+  Then re-attach the other sidecar of the namespace:
+  `docker compose --profile tailscale up -d --force-recreate --no-deps tailscale tailscale-http-redirect`
+  (a pinned stack runs `angreal deploy pull` first, as for any upgrade).
+- **Check it:** on a device at home, `tailscale status` shows the node as
+  `active; direct 192.0.2.10:41642` (the host's LAN address), not
+  `active; relay "<region>"`. `tailscale ping <node>` says `via 192.0.2.10:41642`
+  once the direct path is up; the first pings may still go through the relay.
+  `docker compose exec tailscale tailscale serve status` still says
+  "tailnet only".
+- **From outside (optional):** forward the same UDP port on the router to the
+  host's LAN address. Devices away from home can then connect directly too.
+  The host needs a fixed LAN address (a DHCP reservation) for the forward to
+  stay right.
+- **Host firewall:** allow the UDP port in. On macOS, the application firewall
+  may ask once to allow Docker to accept incoming connections: allow it. On
+  Linux, Docker writes its own iptables rules for a published port, so `ufw`
+  does not block it; a firewall in front of the host (or nftables rules outside
+  Docker's chains) must allow it.
+- **Docker Desktop (macOS) vs Linux:** on Linux the port is published by the
+  kernel (iptables NAT) and the node sees the peer's real address. On Docker
+  Desktop the port goes through Docker's own proxy in the VM. That works for UDP,
+  but the node only learns its host-side address from Tailscale's NAT discovery.
+  If a home device still shows `relay` after the change, check that Docker
+  holds the port (`lsof -nP -iUDP:41642` on the host) and, on a host with two
+  networks, which one the home devices are on.
 
 > **After `angreal deploy redeploy -s skadi`:** the `tailscale` sidecar shares the daemon's network namespace and is orphaned when that container is recreated (the node shows *offline* in `tailscale status`, phones on the tailnet see "Skadi offline", the LAN address still works). The redeploy task force-recreates it for you; if you recreate `skadi` any other way, run `docker compose --profile tailscale up -d --force-recreate --no-deps tailscale`. The same applies to `flaresolverr` after recreating `gluetun`.

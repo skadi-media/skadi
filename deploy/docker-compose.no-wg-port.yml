@@ -1,0 +1,26 @@
+# Turns off the published Tailscale WireGuard port (SKADI-T-0810).
+#
+# The base file publishes `${TAILSCALE_WG_PORT:-41642}/udp` on the `skadi`
+# service so home devices reach the Tailscale node directly. Compose cannot
+# drop a port from an empty variable, so "off" is this overlay: it replaces the
+# daemon's port list with the HTTP port alone, and lets tailscaled pick its own
+# port again.
+#
+#   angreal deploy: set TAILSCALE_WG_PUBLISH=false in deploy/.env; the task
+#   adds this file after the base file (and the secrets overlay).
+#   by hand: docker compose -f docker-compose.yml -f docker-compose.no-wg-port.yml …
+#
+# The lab overlay drops the port the same way, so the lab and production can
+# run on one host.
+#
+# Keep the port line below equal to the base file's HTTP port line;
+# deploy/compose-check.sh checks it.
+
+services:
+  skadi:
+    ports: !override
+      - "${SKADI_BIND:-0.0.0.0}:${SKADI_PORT:-8080}:8080"
+
+  tailscale:
+    environment:
+      TS_TAILSCALED_EXTRA_ARGS: ""

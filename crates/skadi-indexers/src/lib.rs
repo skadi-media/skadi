@@ -285,6 +285,11 @@ pub trait SearchQuery: Send + Sync {
 #[async_trait]
 pub trait Indexer: Send + Sync {
     fn id(&self) -> IndexerId;
+    /// A name for logs and search traces (SKADI-T-0830). Defaults to the id; a
+    /// cardigann indexer gives its definition's name.
+    fn name(&self) -> String {
+        self.id().to_string()
+    }
     fn protocol(&self) -> Protocol;
     /// Whether this indexer can serve the given media kind.
     fn supports(&self, kind: MediaKind) -> bool;

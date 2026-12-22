@@ -64,7 +64,11 @@ proxy is needed. Skadi searches audiobooks as Torznab **category 3030**
 2. Test it: `skadi settings test indexers <id>` (or the **Test** button in the
    UI). Skadi only sends audiobook searches (category 3030) to indexers that
    advertise audiobook support, so a movies-only indexer is never queried for
-   books and vice-versa.
+   books and vice-versa. A native tracker serves the media types in its
+   definition's category map (ABB maps only Audio/Audiobook, so it is never
+   asked for TV or films); a definition with no map serves every type. The
+   search trace in Activity lists the indexers asked and those skipped, with
+   the reason.
 
 Notes on ABB:
 

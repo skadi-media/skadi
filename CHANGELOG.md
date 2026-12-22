@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- A search asks only the indexers that carry the media type. A cardigann tracker with a category map serves only the kinds in it (AudioBook Bay is no longer asked for TV or films); one with no map serves all. The search trace lists the indexers asked and those skipped, with the reason (SKADI-T-0830).
+
 ## [0.2.8] - 2026-12-21
 
 ### Added

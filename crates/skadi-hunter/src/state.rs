@@ -292,6 +292,22 @@ pub struct AcquireState {
     /// blocklist and trace (SKADI-T-0589).
     #[serde(default)]
     pub snatch_failures: Vec<SnatchFailure>,
+    /// The indexers `search` asked, by name (SKADI-T-0830).
+    #[serde(default)]
+    pub indexers_asked: Vec<String>,
+    /// The indexers `search` did not ask, and why (SKADI-T-0830).
+    #[serde(default)]
+    pub indexers_skipped: Vec<SkippedIndexer>,
+}
+
+/// An indexer `search` left out of the fan-out, and why (SKADI-T-0830).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SkippedIndexer {
+    /// The indexer's name.
+    pub indexer: String,
+    /// Why: `category` (it carries no category for the media kind),
+    /// `automatic search off`, `tags`, or `circuit open`.
+    pub reason: String,
 }
 
 /// A release `snatch` gave up on before a transfer existed (SKADI-T-0589).
@@ -335,6 +351,8 @@ impl AcquireState {
             run_id: None,
             ranked: Vec::new(),
             snatch_failures: Vec::new(),
+            indexers_asked: Vec::new(),
+            indexers_skipped: Vec::new(),
         }
     }
 

@@ -3862,3 +3862,58 @@ fn the_sidebar_word_is_the_page_word() {
         assert_eq!(route_title(href), Some(label), "{href}");
     }
 }
+
+// ---- a wall's state in the page address (SKADI-T-0819) ---------------------------
+
+#[wasm_bindgen_test]
+fn a_wall_query_round_trips() {
+    use skadi_web::library_toolbar::{SortKey, SortState};
+    use skadi_web::library_url::{build_query, parse_query, wall_pairs};
+    // The default wall has no query at all.
+    let default = wall_pairs("all", None, String::new(), SortState::default(), "none");
+    assert_eq!(build_query(&default), "");
+
+    let sort = SortState {
+        key: SortKey::Added,
+        asc: false,
+    };
+    let q = build_query(&wall_pairs(
+        "owned",
+        Some("Science Fiction".into()),
+        " rock & roll ".into(),
+        sort,
+        "author",
+    ));
+    assert!(q.starts_with('?'), "{q}");
+    let pairs = parse_query(&q);
+    let get = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    assert_eq!(get("status"), Some("owned"));
+    assert_eq!(get("genre"), Some("Science Fiction"));
+    // Trimmed, and the `&` does not split the value.
+    assert_eq!(get("q"), Some("rock & roll"));
+    assert_eq!(get("sort"), Some(sort.encode().as_str()));
+    assert_eq!(get("by"), Some("author"));
+}
+
+#[wasm_bindgen_test]
+fn a_query_is_read_leniently() {
+    use skadi_web::library_url::{parse_query, pick};
+    assert_eq!(parse_query(""), vec![]);
+    assert_eq!(
+        parse_query("?genre=Science+Fiction&flag"),
+        vec![
+            ("genre".to_string(), "Science Fiction".to_string()),
+            ("flag".to_string(), String::new()),
+        ]
+    );
+    // A bad escape keeps its text and does not panic.
+    assert_eq!(
+        parse_query("q=%E0%A4%A"),
+        vec![("q".to_string(), "%E0%A4%A".to_string())]
+    );
+
+    // Only a value the wall offers is taken.
+    assert_eq!(pick(Some("owned"), ["all", "owned"], "all"), "owned");
+    assert_eq!(pick(Some("nonsense"), ["all", "owned"], "all"), "all");
+    assert_eq!(pick(None, ["all", "owned"], "all"), "all");
+}

@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
-- An HLS stream of an episode or film edition for browsers that cannot play its audio: the video is copied, one audio track (`?audio=N`) is converted to stereo AAC, and segments are made on demand, from the asked segment on, in `.skadi-hls` on the download buffer's disk (setting `playback.hls_dir`; temporary folder without a buffer). Segments go when the last viewer ends the session, by a sweep after `playback.hls_idle_mins` (15), and at start; `playback.hls_max_gb`, `playback.hls_min_free_gb` and `playback.hls_max_streams` cap them. Routes: `…/stream.m3u8`, `…/stream/{session}/{n}.ts`, `POST …/stream/{session}/end`, open to every role under the household policy (SKADI-T-0811).
+- An HLS stream of an episode or film edition for browsers that cannot play its audio: the video is copied, one audio track (`?audio=N`) is converted to stereo AAC, and segments are made on demand, from the asked segment on, in `.skadi-hls` on the download buffer's disk (setting `playback.hls_dir`; temporary folder without a buffer). Segments go when the last viewer ends the session, by a sweep after `playback.hls_idle_mins` (15), and at start; `playback.hls_max_gb`, `playback.hls_min_free_gb` and `playback.hls_max_streams` cap them. Routes: `…/stream.m3u8`, `…/stream/{session}/{n}.ts`, `POST …/stream/{session}/end`, open to every role under the household policy. The image's ffmpeg now has the film containers, the AC-3, E-AC-3, DTS, TrueHD, PCM and WMA decoders, and the segment and MPEG-TS muxers it needs (SKADI-T-0811).
 
 ## [0.2.8] - 2026-12-21
 

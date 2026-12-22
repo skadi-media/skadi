@@ -55,7 +55,8 @@ fn fake_ffmpeg(dir: &Path, last: usize, pause: &str, linger: u32) -> PathBuf {
     script(
         &p,
         &format!(
-            r#"start=0
+            r#"if [ "$1" = "-version" ]; then echo "ffmpeg version 7.1.1 stand-in"; exit 0; fi
+start=0
 prev=""
 for a in "$@"; do
   if [ "$prev" = "-segment_start_number" ]; then start="$a"; fi
@@ -132,29 +133,78 @@ fn ffmpeg_copies_the_video_and_starts_on_the_asked_segment() {
         cuts: vec![0.0, 6.0, 12.0, 18.0],
         audio: vec![],
     };
+    // ffmpeg 6 and after: cut times count from the run's first keyframe.
     let a = ffmpeg_args(
         &probe,
         Path::new("/lib/film.mkv"),
         1,
-        2,
+        1,
         Path::new("/s/run1"),
+        CutTimes::FromStart,
     );
     let s = a.join(" ");
-    assert!(s.contains("-ss 12.000000 -copyts -i /lib/film.mkv"), "{s}");
+    assert!(s.contains("-ss 6.150000 -copyts -i /lib/film.mkv"), "{s}");
     assert!(
         s.contains("-map 0:V:0 -map 0:a:1 -c:v copy -c:a aac -ac 2"),
         "{s}"
     );
-    assert!(s.contains("-segment_times 18.000000"), "{s}");
+    assert!(s.contains("-segment_times 6.000000,12.000000"), "{s}");
     assert!(
-        s.contains("-segment_start_number 2 /s/run1/seg_%05d.ts"),
+        s.contains("-segment_start_number 1 /s/run1/seg_%05d.ts"),
         "{s}"
     );
+    // ffmpeg 5 and before: timestamps.
+    let a = ffmpeg_args(
+        &probe,
+        Path::new("/f"),
+        0,
+        1,
+        Path::new("/r"),
+        CutTimes::Absolute,
+    )
+    .join(" ");
+    assert!(a.contains("-segment_times 12.000000,18.000000"), "{a}");
     // From the start there is no seek; the last segment runs to the end.
-    let a = ffmpeg_args(&probe, Path::new("/f"), 0, 0, Path::new("/r")).join(" ");
+    let a = ffmpeg_args(
+        &probe,
+        Path::new("/f"),
+        0,
+        0,
+        Path::new("/r"),
+        CutTimes::FromStart,
+    )
+    .join(" ");
     assert!(!a.contains("-ss"), "{a}");
-    let a = ffmpeg_args(&probe, Path::new("/f"), 0, 3, Path::new("/r")).join(" ");
+    assert!(
+        a.contains("-segment_times 6.000000,12.000000,18.000000"),
+        "{a}"
+    );
+    let a = ffmpeg_args(
+        &probe,
+        Path::new("/f"),
+        0,
+        3,
+        Path::new("/r"),
+        CutTimes::FromStart,
+    )
+    .join(" ");
     assert!(a.contains("-segment_time 1000000"), "{a}");
+}
+
+#[test]
+fn the_ffmpeg_version_decides_how_cut_times_are_read() {
+    let major = |l: &str| ffmpeg_major(l);
+    assert_eq!(
+        major("ffmpeg version 4.4.6 Copyright (c) 2000-2025"),
+        Some(4)
+    );
+    assert_eq!(major("ffmpeg version 7.1.1 Copyright"), Some(7));
+    assert_eq!(major("ffmpeg version n7.1 Copyright"), Some(7));
+    assert_eq!(major("ffmpeg version 8.0.1-3ubuntu2 Copyright"), Some(8));
+    assert_eq!(major("ffmpeg version N-112345-gabcdef Copyright"), None);
+    assert_eq!(CutTimes::for_major(Some(5)), CutTimes::Absolute);
+    assert_eq!(CutTimes::for_major(Some(6)), CutTimes::FromStart);
+    assert_eq!(CutTimes::for_major(None), CutTimes::FromStart);
 }
 
 #[test]
@@ -479,6 +529,30 @@ fn streams_of(ffprobe: &Path, seg: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// Where the video of a segment starts.
+fn video_start(ffprobe: &Path, seg: &Path) -> f64 {
+    let out = std::process::Command::new(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=start_time",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(seg)
+        .output()
+        .unwrap();
+    // ffprobe repeats the stream under the TS program: the first line is it.
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| l.trim().parse().ok())
+        .expect("a start time")
+}
+
 #[tokio::test]
 async fn real_ffmpeg_turns_ac3_into_stereo_aac_and_copies_the_video() {
     let ffmpeg = tool("SKADI_TEST_FFMPEG", "ffmpeg");
@@ -494,7 +568,10 @@ async fn real_ffmpeg_turns_ac3_into_stereo_aac_and_copies_the_video() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("clip.mkv");
     // 30 s, a keyframe every 2 s, 5.1 AC3.
-    let made = std::process::Command::new(&ffmpeg)
+    // The clip needs lavfi, libx264 and the AC-3 encoder, which a minimal
+    // ffmpeg (the image's) lacks: SKADI_TEST_FFMPEG_MAKE names another.
+    let maker = tool("SKADI_TEST_FFMPEG_MAKE", &ffmpeg.to_string_lossy());
+    let made = std::process::Command::new(&maker)
         .args([
             "-hide_banner",
             "-loglevel",
@@ -514,6 +591,10 @@ async fn real_ffmpeg_turns_ac3_into_stereo_aac_and_copies_the_video() {
             "libx264",
             "-preset",
             "ultrafast",
+            // B-frames, as most films have: ffmpeg then seeks before the
+            // time asked, which the seek pad has to undo.
+            "-bf",
+            "2",
             "-g",
             "50",
             "-keyint_min",
@@ -547,40 +628,34 @@ async fn real_ffmpeg_turns_ac3_into_stereo_aac_and_copies_the_video() {
         .sum();
     assert!((total - 30.0).abs() < 0.5, "{total}");
 
+    // A minimal ffprobe (the image's) has no decoders and reports no
+    // channel count: SKADI_TEST_FFPROBE_CHECK names one to inspect with.
+    let ffprobe = tool("SKADI_TEST_FFPROBE_CHECK", &ffprobe.to_string_lossy());
     let sid = Uuid::new_v4();
     let first = svc.segment_path(&file, 0, sid, 0).await.unwrap();
     let streams = streams_of(&ffprobe, &first);
     assert!(streams.contains("h264"), "{streams}");
     assert!(streams.contains("aac,2"), "stereo AAC: {streams}");
-    // A seek: a later segment, its timestamps the file's own.
+    // Each segment starts at its cut, in the file's own time: the first two
+    // of the run from the start, then a seek's segment and the next one of
+    // that run. The second of a run checks how this ffmpeg reads the cut
+    // times; the seek's checks the seek pad.
     let n = probe.segments() - 2;
-    let later = svc.segment_path(&file, 0, sid, n).await.unwrap();
-    let start = std::process::Command::new(&ffprobe)
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=start_time",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(&later)
-        .output()
-        .unwrap();
-    // ffprobe repeats the stream under the TS program: the first line is it.
-    let start: f64 = String::from_utf8_lossy(&start.stdout)
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .and_then(|l| l.trim().parse().ok())
-        .expect("a start time");
+    for i in [0, 1, n, n + 1] {
+        let seg = svc.segment_path(&file, 0, sid, i).await.unwrap();
+        let start = video_start(&ffprobe, &seg);
+        assert!(
+            (start - probe.cuts[i]).abs() < 0.1,
+            "segment {i} starts at {start}, its cut is {} (cuts {:?})",
+            probe.cuts[i],
+            probe.cuts
+        );
+        assert!(streams_of(&ffprobe, &seg).contains("aac,2"));
+    }
     assert!(
-        (start - probe.cuts[n]).abs() < 0.1,
-        "segment {n} starts at {start}, its cut is {}",
-        probe.cuts[n]
+        svc.running_encoders() <= PER_STREAM_ENCODERS,
+        "the start's run and the seek's"
     );
-    assert!(streams_of(&ffprobe, &later).contains("aac,2"));
     svc.end(sid);
     assert_eq!(
         std::fs::read(&file).unwrap(),

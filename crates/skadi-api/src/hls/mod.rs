@@ -66,6 +66,43 @@ const BUSY_GRACE: Duration = Duration::from_secs(10);
 const PROBE_CACHE: usize = 32;
 /// The sweep runs every this many ticks of the one-second loop.
 const SWEEP_EVERY_TICKS: u32 = 30;
+/// Seek this far past a segment's keyframe. ffmpeg seeks a stream with
+/// B-frames about 0.13 s before the time asked, which would land on the
+/// keyframe before; past it by this, the seek lands on the segment's own.
+const SEEK_PAD: f64 = 0.15;
+
+/// How the `segment` muxer reads `-segment_times` (SKADI-T-0811). Up to
+/// ffmpeg 5 they are timestamps; from ffmpeg 6 (commit 01f46f18db, January
+/// 2023) they are durations from the first video packet. The image's ffmpeg
+/// is 7.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutTimes {
+    /// ffmpeg 5 and before.
+    Absolute,
+    /// ffmpeg 6 and after (and a build that does not name a release).
+    FromStart,
+}
+
+/// The major version in `ffmpeg -version`'s first line (`ffmpeg version
+/// 7.1.1 …`, `n7.1`, `8.0.1-3ubuntu2`); `None` for a git build (`N-…`).
+#[must_use]
+pub fn ffmpeg_major(version_line: &str) -> Option<u32> {
+    let v = version_line.split_whitespace().nth(2)?;
+    let v = v.strip_prefix('n').unwrap_or(v);
+    let digits: String = v.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+impl CutTimes {
+    /// From the major version of the ffmpeg in use.
+    #[must_use]
+    pub fn for_major(major: Option<u32>) -> Self {
+        match major {
+            Some(m) if m < 6 => CutTimes::Absolute,
+            _ => CutTimes::FromStart,
+        }
+    }
+}
 
 /// Where and how the stream works.
 #[derive(Clone, Debug)]
@@ -254,6 +291,8 @@ struct State {
 pub struct HlsService {
     settings: Arc<HlsSettings>,
     state: Arc<Mutex<State>>,
+    /// Asked of the ffmpeg once, before its first run.
+    cut_times: Arc<tokio::sync::OnceCell<CutTimes>>,
 }
 
 /// Why a stream request failed.
@@ -306,7 +345,38 @@ impl HlsService {
         Self {
             settings: Arc::new(settings),
             state: Arc::new(Mutex::new(State::default())),
+            cut_times: Arc::new(tokio::sync::OnceCell::new()),
         }
+    }
+
+    /// How this ffmpeg reads `-segment_times`, from its version.
+    async fn cut_times(&self) -> CutTimes {
+        *self
+            .cut_times
+            .get_or_init(|| async {
+                let out = tokio::process::Command::new(&self.settings.ffmpeg)
+                    .arg("-version")
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .output()
+                    .await;
+                let line = out
+                    .ok()
+                    .map(|o| {
+                        String::from_utf8_lossy(&o.stdout)
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let major = ffmpeg_major(&line);
+                let times = CutTimes::for_major(major);
+                tracing::info!(version = %line, ?times, "stream ffmpeg");
+                times
+            })
+            .await
     }
 
     /// The settings in use.
@@ -460,6 +530,7 @@ impl HlsService {
             file: file.to_path_buf(),
             audio,
         };
+        let cut_times = self.cut_times().await;
         let deadline = Instant::now() + SEGMENT_WAIT;
         let mut started: Option<u64> = None;
         loop {
@@ -472,7 +543,7 @@ impl HlsService {
                 let path = s.dir.join(segment_name(n));
                 note_wanted(s, n);
                 if path.exists() {
-                    self.prefetch(&mut st, &key, n);
+                    self.prefetch(&mut st, &key, n, cut_times);
                     return Ok(path);
                 }
                 let s = st.streams.get_mut(&key).expect("bound above");
@@ -489,7 +560,7 @@ impl HlsService {
                             .unwrap_or_else(|| format!("ffmpeg {id} stopped before segment {n}"));
                         return Err(HlsError::Failed(why));
                     }
-                    started = Some(self.start_encoder(&mut st, &key, n)?);
+                    started = Some(self.start_encoder(&mut st, &key, n, cut_times)?);
                 }
             }
             if Instant::now() >= deadline {
@@ -553,7 +624,7 @@ impl HlsService {
 
     /// After serving `n`, start an `ffmpeg` for the first of the next
     /// [`PREFETCH`] segments that is neither made nor on its way.
-    fn prefetch(&self, st: &mut State, key: &StreamKey, n: usize) {
+    fn prefetch(&self, st: &mut State, key: &StreamKey, n: usize, cut_times: CutTimes) {
         let Some(s) = st.streams.get(key) else { return };
         let last = (n + PREFETCH).min(s.probe.segments().saturating_sub(1));
         let missing = (n + 1..=last).find(|m| {
@@ -565,7 +636,7 @@ impl HlsService {
                     .any(|e| e.start <= *m && *m <= e.produced + PREFETCH + NEAR)
         });
         if let Some(m) = missing
-            && let Err(e) = self.start_encoder(st, key, m)
+            && let Err(e) = self.start_encoder(st, key, m, cut_times)
         {
             tracing::debug!(segment = m, error = ?e, "no prefetch");
         }
@@ -574,7 +645,13 @@ impl HlsService {
     /// Start an `ffmpeg` making segments from `n` on. Makes room under the
     /// per-file and overall caps by stopping the `ffmpeg` asked for least
     /// recently.
-    fn start_encoder(&self, st: &mut State, key: &StreamKey, n: usize) -> Result<u64, HlsError> {
+    fn start_encoder(
+        &self,
+        st: &mut State,
+        key: &StreamKey,
+        n: usize,
+        cut_times: CutTimes,
+    ) -> Result<u64, HlsError> {
         let set = &self.settings;
         if set.min_free_bytes > 0
             && let Some(free) = skadi_importer::available_space(&set.dir)
@@ -649,7 +726,7 @@ impl HlsService {
         })?;
         let log = std::fs::File::create(run_dir.join("ffmpeg.log"))
             .map_err(|e| HlsError::Failed(format!("could not create the ffmpeg log: {e}")))?;
-        let args = ffmpeg_args(&s.probe, &key.file, key.audio, n, &run_dir);
+        let args = ffmpeg_args(&s.probe, &key.file, key.audio, n, &run_dir, cut_times);
         let child = tokio::process::Command::new(&set.ffmpeg)
             .args(&args)
             .stdin(Stdio::null())
@@ -921,50 +998,64 @@ fn stop(mut e: Encoder) {
 
 /// The `ffmpeg` arguments that make segments `n…` of `file` with audio track
 /// `audio`: the video copied, the audio as stereo AAC, the file's own
-/// timestamps kept so every run's segments line up.
-fn ffmpeg_args(probe: &Probe, file: &Path, audio: usize, n: usize, run_dir: &Path) -> Vec<String> {
+/// timestamps kept so every run's segments line up. The run seeks just past
+/// segment `n`'s keyframe ([`SEEK_PAD`]) so it starts on it, and cuts at the
+/// later keyframes, given as `cut_times` says this ffmpeg reads them.
+fn ffmpeg_args(
+    probe: &Probe,
+    file: &Path,
+    audio: usize,
+    n: usize,
+    run_dir: &Path,
+    cut_times: CutTimes,
+) -> Vec<String> {
     let mut a: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]
         .iter()
         .map(|s| (*s).to_string())
         .collect();
     if n > 0 {
         a.push("-ss".into());
-        a.push(format!("{:.6}", probe.cuts[n]));
+        a.push(format!("{:.6}", probe.cuts[n] + SEEK_PAD));
     }
     a.push("-copyts".into());
     a.push("-i".into());
     a.push(file.to_string_lossy().into_owned());
-    for s in [
-        "-map".to_string(),
-        "0:V:0".to_string(),
-        "-map".to_string(),
-        format!("0:a:{audio}"),
-        "-c:v".to_string(),
-        "copy".to_string(),
-        "-c:a".to_string(),
-        "aac".to_string(),
-        "-ac".to_string(),
-        "2".to_string(),
-        "-b:a".to_string(),
-        "192k".to_string(),
-        "-sn".to_string(),
-        "-dn".to_string(),
-        "-max_muxing_queue_size".to_string(),
-        "4096".to_string(),
-        "-muxdelay".to_string(),
-        "0".to_string(),
-        "-muxpreload".to_string(),
-        "0".to_string(),
-        "-f".to_string(),
-        "segment".to_string(),
-        "-segment_format".to_string(),
-        "mpegts".to_string(),
-    ] {
-        a.push(s);
+    for s in ["-map", "0:V:0", "-map"] {
+        a.push(s.to_string());
     }
+    a.push(format!("0:a:{audio}"));
+    for s in [
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-ac",
+        "2",
+        "-b:a",
+        "192k",
+        "-sn",
+        "-dn",
+        "-max_muxing_queue_size",
+        "4096",
+        "-muxdelay",
+        "0",
+        "-muxpreload",
+        "0",
+        "-f",
+        "segment",
+        "-segment_format",
+        "mpegts",
+    ] {
+        a.push(s.to_string());
+    }
+    // The run's first video packet is segment `n`'s keyframe.
+    let base = match cut_times {
+        CutTimes::Absolute => 0.0,
+        CutTimes::FromStart => probe.cuts[n],
+    };
     let rest: Vec<String> = probe.cuts[n + 1..]
         .iter()
-        .map(|t| format!("{t:.6}"))
+        .map(|t| format!("{:.6}", t - base))
         .collect();
     if rest.is_empty() {
         a.push("-segment_time".into());

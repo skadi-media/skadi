@@ -125,6 +125,12 @@ only read.
 `/api/v1/series/{id}/episodes/{eid}`. Every role may use them; the household
 policy hides a title as it does for `…/video`.
 
+The image's ffmpeg is a minimal static build; it has the demuxers, audio
+decoders and muxers the stream needs (see the Dockerfile's ffmpeg stage).
+ffmpeg 6 and later read `-segment_times` as durations from the first video
+packet, earlier versions as timestamps; the daemon asks `ffmpeg -version` once
+and writes them the way it reads them.
+
 Segments are made by ffmpeg on demand, from the asked segment on, so a seek
 does not wait for the segments before it. One ffmpeg runs per file and track
 for all its viewers (two when viewers are far apart). It stops when it is 10

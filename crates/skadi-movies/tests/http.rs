@@ -1301,7 +1301,7 @@ fn fake_stream_tools(dir: &std::path::Path) -> (std::path::PathBuf, std::path::P
     .unwrap();
     std::fs::write(
         &ff,
-        "#!/bin/sh\nfor a in \"$@\"; do if [ \"$p\" = -segment_start_number ]; then s=$a; fi; p=$a; out=$a; done\ni=$s\nwhile [ $i -le 4 ]; do printf 'seg %s' $i > \"$(printf \"$out\" $i)\"; i=$((i+1)); done\n",
+        "#!/bin/sh\nif [ \"$1\" = -version ]; then echo 'ffmpeg version 7.1.1 stand-in'; exit 0; fi\nfor a in \"$@\"; do if [ \"$p\" = -segment_start_number ]; then s=$a; fi; p=$a; out=$a; done\ni=$s\nwhile [ $i -le 4 ]; do printf 'seg %s' $i > \"$(printf \"$out\" $i)\"; i=$((i+1)); done\n",
     )
     .unwrap();
     for p in [&probe, &ff] {

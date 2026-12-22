@@ -2017,7 +2017,11 @@ async fn slash_focuses_the_search_field_but_not_while_typing_or_with_ctrl() {
     // The search of the top bar takes `/` (SKADI-T-0823); before it, the
     // page's own filter did.
     let filter = find(&host, "#global-search");
-    assert_eq!(count(&host, ".lib-filter-input"), 1, "the page has a filter too");
+    assert_eq!(
+        count(&host, ".lib-filter-input"),
+        1,
+        "the page has a filter too"
+    );
     let opener = find(&host, "button.opener");
     opener.focus().unwrap();
     // Ctrl+/ is not the shortcut.
@@ -2027,7 +2031,10 @@ async fn slash_focuses_the_search_field_but_not_while_typing_or_with_ctrl() {
         key_mod(opener.as_ref(), "/", false),
         "the shortcut takes the key"
     );
-    assert!(is_active(&filter), "/ moved the focus to the search of the top bar");
+    assert!(
+        is_active(&filter),
+        "/ moved the focus to the search of the top bar"
+    );
     // In a text field `/` and `?` are text.
     assert!(!key_mod(filter.as_ref(), "/", false));
     assert!(!key_mod(filter.as_ref(), "?", false));

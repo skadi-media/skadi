@@ -166,7 +166,8 @@ impl HlsSettings {
 /// The query of the stream routes.
 #[derive(Debug, Default, serde::Deserialize)]
 pub struct StreamQuery {
-    /// The audio track, in the file's order (`0:a:N`); default the first.
+    /// The audio track, in the file's order (`0:a:N`); default the one the
+    /// file flags as default, else the first.
     pub audio: Option<usize>,
     /// The playlist's session; a new one when absent. A player that names
     /// its own can end it later without reading a header.
@@ -198,8 +199,36 @@ pub async fn serve_playlist(hls: Option<&HlsService>, file: &Path, q: &StreamQue
         Ok(s) => s,
         Err(e) => return e.into_response(),
     };
-    hls.playlist(file, q.audio.unwrap_or(0), session, q.apikey.as_deref())
+    hls.playlist(file, q.audio, session, q.apikey.as_deref())
         .await
+}
+
+/// The audio-tracks route of a domain (`…/audio-tracks`), after its
+/// member-aware lookup of `file`: each track with its codec, channels,
+/// language, title and default flag, in the file's order (the `audio`
+/// index of the stream), so a player can name a commentary and knows which
+/// track the file means to be played (SKADI-T-0811).
+pub async fn serve_tracks(hls: Option<&HlsService>, file: &Path) -> Response {
+    let Some(hls) = hls else { return off() };
+    match probe::audio_tracks(&hls.settings.ffprobe, file).await {
+        Ok(tracks) => Json(
+            tracks
+                .into_iter()
+                .enumerate()
+                .map(|(index, t)| TrackDto { index, track: t })
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        Err(e) => HlsError::Failed(e).into_response(),
+    }
+}
+
+/// One audio track as `…/audio-tracks` lists it.
+#[derive(serde::Serialize)]
+struct TrackDto {
+    index: usize,
+    #[serde(flatten)]
+    track: AudioTrack,
 }
 
 /// The segment route of a domain (`{session}/{segment}`), after its
@@ -215,10 +244,7 @@ pub async fn serve_segment(
     let Some(hls) = hls else { return off() };
     let parsed = parse_session(session).and_then(|s| Ok((s, parse_segment(segment)?)));
     match parsed {
-        Ok((session, n)) => {
-            hls.segment(file, q.audio.unwrap_or(0), session, n, headers)
-                .await
-        }
+        Ok((session, n)) => hls.segment(file, q.audio, session, n, headers).await,
         Err(e) => e.into_response(),
     }
 }
@@ -440,7 +466,7 @@ impl HlsService {
     pub async fn playlist(
         &self,
         file: &Path,
-        audio: usize,
+        audio: Option<usize>,
         session: Option<Uuid>,
         apikey: Option<&str>,
     ) -> Response {
@@ -448,6 +474,9 @@ impl HlsService {
             Ok(p) => p,
             Err(e) => return e.into_response(),
         };
+        // Unasked, the file's default track: never the first one a browser
+        // could decode, which can be a commentary.
+        let audio = audio.unwrap_or_else(|| probe::default_audio(&probe.audio));
         if audio >= probe.audio.len() {
             return HlsError::NotFound(format!(
                 "no audio track {audio}: the file has {}",
@@ -490,11 +519,18 @@ impl HlsService {
     pub async fn segment(
         &self,
         file: &Path,
-        audio: usize,
+        audio: Option<usize>,
         session: Uuid,
         n: usize,
         headers: &HeaderMap,
     ) -> Response {
+        let audio = match audio {
+            Some(a) => a,
+            None => match self.probe(file).await {
+                Ok(p) => probe::default_audio(&p.audio),
+                Err(e) => return e.into_response(),
+            },
+        };
         match self.segment_path(file, audio, session, n).await {
             Ok(path) => match crate::ranged::serve_file_range(&path, headers, "segment").await {
                 Ok(r) => r,

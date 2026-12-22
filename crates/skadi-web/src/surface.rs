@@ -105,6 +105,8 @@ pub fn allowed(role: Role, method: &str, path: &str) -> bool {
         | ["series", _, "episodes", _, "markers"] => true,
         // The browser audio stream (SKADI-T-0811).
         ["movies", _, "editions", _, "stream.m3u8"]
+        | ["movies", _, "editions", _, "audio-tracks"]
+        | ["series", _, "episodes", _, "audio-tracks"]
         | ["movies", _, "editions", _, "stream", _, _]
         | ["series", _, "episodes", _, "stream.m3u8"]
         | ["series", _, "episodes", _, "stream", _, _] => true,

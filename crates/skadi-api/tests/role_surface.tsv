@@ -30,6 +30,8 @@ admin	GET	/series/s1/episodes/e1/subtitles	allow
 admin	GET	/series/s1/episodes/e1/subtitles/0	allow
 admin	GET	/series/s1/episodes/e1/markers	allow
 admin	GET	/movies/m1/editions/e1/stream.m3u8	allow
+admin	GET	/movies/m1/editions/e1/audio-tracks	allow
+admin	GET	/series/s1/episodes/e1/audio-tracks	allow
 admin	GET	/movies/m1/editions/e1/stream/x1/0.ts	allow
 admin	POST	/movies/m1/editions/e1/stream/x1/end	allow
 admin	POST	/movies/m1/editions/e1/stream/x1/0.ts	allow
@@ -121,6 +123,8 @@ member	GET	/series/s1/episodes/e1/subtitles	allow
 member	GET	/series/s1/episodes/e1/subtitles/0	allow
 member	GET	/series/s1/episodes/e1/markers	allow
 member	GET	/movies/m1/editions/e1/stream.m3u8	allow
+member	GET	/movies/m1/editions/e1/audio-tracks	allow
+member	GET	/series/s1/episodes/e1/audio-tracks	allow
 member	GET	/movies/m1/editions/e1/stream/x1/0.ts	allow
 member	POST	/movies/m1/editions/e1/stream/x1/end	allow
 member	POST	/movies/m1/editions/e1/stream/x1/0.ts	deny
@@ -212,6 +216,8 @@ contributor	GET	/series/s1/episodes/e1/subtitles	allow
 contributor	GET	/series/s1/episodes/e1/subtitles/0	allow
 contributor	GET	/series/s1/episodes/e1/markers	allow
 contributor	GET	/movies/m1/editions/e1/stream.m3u8	allow
+contributor	GET	/movies/m1/editions/e1/audio-tracks	allow
+contributor	GET	/series/s1/episodes/e1/audio-tracks	allow
 contributor	GET	/movies/m1/editions/e1/stream/x1/0.ts	allow
 contributor	POST	/movies/m1/editions/e1/stream/x1/end	allow
 contributor	POST	/movies/m1/editions/e1/stream/x1/0.ts	deny
@@ -303,6 +309,8 @@ kid	GET	/series/s1/episodes/e1/subtitles	allow
 kid	GET	/series/s1/episodes/e1/subtitles/0	allow
 kid	GET	/series/s1/episodes/e1/markers	allow
 kid	GET	/movies/m1/editions/e1/stream.m3u8	allow
+kid	GET	/movies/m1/editions/e1/audio-tracks	allow
+kid	GET	/series/s1/episodes/e1/audio-tracks	allow
 kid	GET	/movies/m1/editions/e1/stream/x1/0.ts	allow
 kid	POST	/movies/m1/editions/e1/stream/x1/end	allow
 kid	POST	/movies/m1/editions/e1/stream/x1/0.ts	deny

@@ -131,6 +131,7 @@ async fn subtitles_and_markers_follow_the_member_policy() {
         ("GET", "subtitles/0"),
         ("GET", "markers"),
         ("GET", "stream.m3u8"),
+        ("GET", "audio-tracks"),
         ("GET", seg.as_str()),
         ("POST", end.as_str()),
     ] {

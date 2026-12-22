@@ -709,6 +709,8 @@ pub fn path_allowed(role: Role, method: &axum::http::Method, path: &str) -> bool
         // segments. The handlers find the file through the same member-aware
         // lookup as the video.
         ["movies", _, "editions", _, "stream.m3u8"]
+        | ["movies", _, "editions", _, "audio-tracks"]
+        | ["series", _, "episodes", _, "audio-tracks"]
         | ["movies", _, "editions", _, "stream", _, _]
         | ["series", _, "episodes", _, "stream.m3u8"]
         | ["series", _, "episodes", _, "stream", _, _] => true,

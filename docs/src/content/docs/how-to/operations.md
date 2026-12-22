@@ -117,7 +117,8 @@ only read.
 
 | Route | |
 |---|---|
-| `GET …/stream.m3u8?audio=N&session=ID` | The playlist, every segment from the start. `audio` picks the track (default 0); `session` is optional, else one is made and named in `X-Skadi-Stream-Session`. |
+| `GET …/audio-tracks` | The file's audio tracks in stream order: `index`, `codec`, `channels`, `language`, `title`, `default`. |
+| `GET …/stream.m3u8?audio=N&session=ID` | The playlist, every segment from the start. `audio` picks the track; without it, the track the file flags as default, else the first (never the first one a browser could decode: in a film with DTS first and commentaries after, that is a commentary). `session` is optional, else one is made and named in `X-Skadi-Stream-Session`. |
 | `GET …/stream/{session}/{n}.ts` | Segment `n`, made on demand. |
 | `POST …/stream/{session}/end` | The viewer stopped. |
 

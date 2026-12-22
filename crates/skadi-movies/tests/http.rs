@@ -297,6 +297,7 @@ async fn household_policy_hides_titles_over_the_ceiling() {
         "subtitles",
         "subtitles/0",
         "stream.m3u8",
+        "audio-tracks",
         stream_seg.as_str(),
     ] {
         let (s, _) = call(
@@ -1372,6 +1373,11 @@ async fn the_aac_stream_serves_a_playlist_and_segments_and_ends() {
         m3u8.contains(&format!("stream/{sid}/4.ts?audio=0&apikey=k")),
         "{m3u8}"
     );
+
+    let (s, _, tracks) = get(format!("{base}/audio-tracks")).await;
+    assert_eq!(s, StatusCode::OK, "{tracks}");
+    assert!(tracks.contains("\"codec\":\"ac3\""), "{tracks}");
+    assert!(tracks.contains("\"index\":0"), "{tracks}");
 
     let (s, ct, seg) = get(format!("{base}/stream/{sid}/2.ts?audio=0")).await;
     assert_eq!(s, StatusCode::OK, "{seg}");

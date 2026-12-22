@@ -23,12 +23,25 @@ pub const SEGMENT_SECS: f64 = 6.0;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// One audio track of the file, in the file's order (`0:a:N` in ffmpeg).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct AudioTrack {
     /// Lowercased codec name (`ac3`, `dts`, `truehd`, `aac`).
     pub codec: String,
     pub channels: Option<u32>,
     pub language: Option<String>,
+    /// The track's title, when the file names it ("Director's commentary").
+    pub title: Option<String>,
+    /// The file flags it as the default track.
+    pub default: bool,
+}
+
+/// The track a player plays unless told otherwise: the one the file flags
+/// as default, else the first. Never "the first one the browser can
+/// decode": in a film with DTS first and commentaries after, that would be
+/// a commentary (SKADI-T-0811).
+#[must_use]
+pub fn default_audio(tracks: &[AudioTrack]) -> usize {
+    tracks.iter().position(|t| t.default).unwrap_or(0)
 }
 
 /// The file as the stream sees it.
@@ -66,19 +79,7 @@ impl Probe {
 /// A message when ffprobe cannot be run, times out, or finds no video or no
 /// length.
 pub async fn probe(ffprobe: &Path, file: &Path) -> Result<Probe, String> {
-    let info = run(
-        ffprobe,
-        &[
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration:stream=codec_type,codec_name,channels:stream_tags=language:stream_disposition=attached_pic",
-            "-of",
-            "json",
-        ],
-        file,
-    )
-    .await?;
+    let info = run(ffprobe, STREAMS_ARGS, file).await?;
     let (duration, audio, has_video) = parse_streams(&info)?;
     if !has_video {
         return Err("the file has no video stream".into());
@@ -111,6 +112,24 @@ pub async fn probe(ffprobe: &Path, file: &Path) -> Result<Probe, String> {
         cuts: cut_points(&keyframes(&packets), duration),
         audio,
     })
+}
+
+const STREAMS_ARGS: &[&str] = &[
+    "-v",
+    "error",
+    "-show_entries",
+    "format=duration:stream=codec_type,codec_name,channels:stream_tags=language,title:stream_disposition=attached_pic,default",
+    "-of",
+    "json",
+];
+
+/// The audio tracks of `file` alone: one header read, no keyframe probe.
+///
+/// # Errors
+/// A message when ffprobe cannot be run or finds no length.
+pub async fn audio_tracks(ffprobe: &Path, file: &Path) -> Result<Vec<AudioTrack>, String> {
+    let info = run(ffprobe, STREAMS_ARGS, file).await?;
+    parse_streams(&info).map(|(_, audio, _)| audio)
 }
 
 async fn run(ffprobe: &Path, args: &[&str], file: &Path) -> Result<String, String> {
@@ -166,12 +185,16 @@ struct Stream {
 struct Tags {
     #[serde(default)]
     language: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Disposition {
     #[serde(default)]
     attached_pic: u8,
+    #[serde(default)]
+    default: u8,
 }
 
 /// The length, the audio tracks, and whether there is a real video stream
@@ -189,14 +212,16 @@ fn parse_streams(json: &str) -> Result<(f64, Vec<AudioTrack>, bool), String> {
     let mut has_video = false;
     for s in out.streams {
         match s.codec_type.as_deref() {
-            Some("audio") => audio.push(AudioTrack {
-                codec: s.codec_name.unwrap_or_default().to_ascii_lowercase(),
-                channels: s.channels,
-                language: s
-                    .tags
-                    .and_then(|t| t.language)
-                    .filter(|l| !l.is_empty() && l != "und"),
-            }),
+            Some("audio") => {
+                let (language, title) = s.tags.map_or((None, None), |t| (t.language, t.title));
+                audio.push(AudioTrack {
+                    codec: s.codec_name.unwrap_or_default().to_ascii_lowercase(),
+                    channels: s.channels,
+                    language: language.filter(|l| !l.is_empty() && l != "und"),
+                    title: title.filter(|t| !t.trim().is_empty()),
+                    default: s.disposition.as_ref().is_some_and(|d| d.default == 1),
+                });
+            }
             Some("video") if s.disposition.is_none_or(|d| d.attached_pic == 0) => {
                 has_video = true;
             }
@@ -278,6 +303,31 @@ mod tests {
         assert!((p.segment_duration(0) - 6.04).abs() < 1e-9);
         assert!((p.segment_duration(1) - 6.0).abs() < 1e-9);
         assert!((p.segment_duration(2) - 7.96).abs() < 1e-9);
+    }
+
+    /// Serenity's case (Dylan, 2026-12-22): DTS 5.1 first (the film), two
+    /// AC-3 stereo commentaries after, no titles. The default is the film,
+    /// never the first track a browser could decode.
+    #[test]
+    fn the_default_track_is_the_flagged_one_else_the_first() {
+        let json = r#"{"streams":[
+            {"codec_type":"video","codec_name":"h264"},
+            {"codec_type":"audio","codec_name":"dts","channels":6,"disposition":{"default":0}},
+            {"codec_type":"audio","codec_name":"ac3","channels":2,"disposition":{"default":0}},
+            {"codec_type":"audio","codec_name":"ac3","channels":2,"disposition":{"default":0}}
+        ],"format":{"duration":"7000"}}"#;
+        let (_, audio, _) = parse_streams(json).unwrap();
+        assert_eq!(default_audio(&audio), 0);
+        let json = r#"{"streams":[
+            {"codec_type":"video","codec_name":"h264"},
+            {"codec_type":"audio","codec_name":"ac3","channels":2,"tags":{"title":"Commentary"}},
+            {"codec_type":"audio","codec_name":"dts","channels":6,"disposition":{"default":1},"tags":{"title":"Main"}}
+        ],"format":{"duration":"7000"}}"#;
+        let (_, audio, _) = parse_streams(json).unwrap();
+        assert_eq!(default_audio(&audio), 1);
+        assert_eq!(audio[0].title.as_deref(), Some("Commentary"));
+        assert!(audio[1].default);
+        assert_eq!(default_audio(&[]), 0);
     }
 
     #[test]

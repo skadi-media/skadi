@@ -946,6 +946,18 @@ pub const ROUTES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "GET",
+        "/movies/{id}/editions/{eid}/audio-tracks",
+        "movies",
+        "The edition's audio tracks: codec, channels, language, title, default",
+    ),
+    (
+        "GET",
+        "/series/{id}/episodes/{eid}/audio-tracks",
+        "tv",
+        "The episode's audio tracks: codec, channels, language, title, default",
+    ),
+    (
+        "GET",
         "/movies/{id}/editions/{eid}/stream.m3u8",
         "movies",
         "HLS playlist of the edition with its audio as stereo AAC (?audio=N, ?session=)",

@@ -399,8 +399,15 @@ async fn ffmpeg_stops_when_far_ahead_of_the_viewer() {
         &fake_ffprobe(tmp.path(), 40),
     ));
     svc.segment_path(&file, 0, Uuid::new_v4(), 0).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    svc.tick();
+    // Tick as the daemon does until the stand-in is far enough ahead (a
+    // loaded machine writes its 40 files slowly).
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        svc.tick();
+        if svc.running_encoders() == 0 {
+            break;
+        }
+    }
     assert_eq!(
         svc.running_encoders(),
         0,
@@ -474,7 +481,7 @@ async fn the_playlist_names_its_session_and_carries_the_key() {
         &fake_ffprobe(tmp.path(), 5),
     ));
     let sid = Uuid::new_v4();
-    let res = svc.playlist(&file, 1, Some(sid), Some("tok")).await;
+    let res = svc.playlist(&file, Some(1), Some(sid), Some("tok")).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(
         res.headers()["content-type"],
@@ -491,7 +498,7 @@ async fn the_playlist_names_its_session_and_carries_the_key() {
     );
     assert_eq!(svc.sessions(), 1);
     // A track the file does not have.
-    let res = svc.playlist(&file, 5, None, None).await;
+    let res = svc.playlist(&file, Some(5), None, None).await;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
     // Nothing is made until a segment is asked for.
     assert!(starts(tmp.path()).is_empty());
@@ -668,4 +675,70 @@ async fn real_ffmpeg_turns_ac3_into_stereo_aac_and_copies_the_video() {
             .count(),
         0
     );
+}
+
+/// A stand-in `ffprobe` for a 30 s file with these audio streams (JSON
+/// objects, without the braces' outer list).
+#[cfg(unix)]
+fn fake_ffprobe_audio(dir: &Path, audio: &str) -> PathBuf {
+    let p = dir.join("fake-ffprobe-audio");
+    script(
+        &p,
+        &format!(
+            r#"case "$*" in
+*-read_intervals*) printf '0.0,K_\n6.0,K_\n12.0,K_\n18.0,K_\n24.0,K_\n' ;;
+*) printf '%s' '{{"streams":[{{"codec_type":"video","codec_name":"h264"}},{audio}],"format":{{"duration":"30.0"}}}}' ;;
+esac"#
+        ),
+    );
+    p
+}
+
+/// Serenity's case (Dylan, 2026-12-22): DTS 5.1 first (the film), two AC-3
+/// stereo commentaries after, none titled or flagged. A playlist asked with
+/// no track streams the film's track, not a commentary the browser could
+/// play; a file that flags another track gets that one.
+#[cfg(unix)]
+#[tokio::test]
+async fn unasked_the_stream_plays_the_default_track_not_a_playable_commentary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = media(tmp.path());
+    let serenity = r#"{"codec_type":"audio","codec_name":"dts","channels":6},{"codec_type":"audio","codec_name":"ac3","channels":2},{"codec_type":"audio","codec_name":"ac3","channels":2}"#;
+    let svc = HlsService::new(settings(
+        tmp.path(),
+        &fake_ffmpeg(tmp.path(), 4, "0.01", 0),
+        &fake_ffprobe_audio(tmp.path(), serenity),
+    ));
+    let body = |res: Response| async move {
+        let b = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        String::from_utf8(b.to_vec()).unwrap()
+    };
+    let text = body(svc.playlist(&file, None, None, None).await).await;
+    assert!(
+        text.contains("0.ts?audio=0"),
+        "the film's DTS track: {text}"
+    );
+    let tracks = body(serve_tracks(Some(&svc), &file).await).await;
+    let tracks: serde_json::Value = serde_json::from_str(&tracks).unwrap();
+    assert_eq!(tracks.as_array().unwrap().len(), 3);
+    assert_eq!(tracks[0]["codec"], "dts");
+    assert_eq!(tracks[1]["channels"], 2);
+    assert_eq!(tracks[0]["default"], false);
+    assert_eq!(tracks[2]["index"], 2);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let file = media(tmp.path());
+    let flagged = r#"{"codec_type":"audio","codec_name":"ac3","channels":2,"tags":{"title":"Commentary"}},{"codec_type":"audio","codec_name":"dts","channels":6,"disposition":{"default":1}}"#;
+    let svc = HlsService::new(settings(
+        tmp.path(),
+        &fake_ffmpeg(tmp.path(), 4, "0.01", 0),
+        &fake_ffprobe_audio(tmp.path(), flagged),
+    ));
+    let text = body(svc.playlist(&file, None, None, None).await).await;
+    assert!(text.contains("0.ts?audio=1"), "the flagged track: {text}");
+    let tracks = body(serve_tracks(Some(&svc), &file).await).await;
+    assert!(tracks.contains("\"title\":\"Commentary\""), "{tracks}");
+    assert!(tracks.contains("\"default\":true"), "{tracks}");
 }

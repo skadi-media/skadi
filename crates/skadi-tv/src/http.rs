@@ -130,6 +130,7 @@ impl HttpModule for TelevisionHttp {
             .route("/series/{id}/episodes/{eid}/subtitles/{n}", get(episode_subtitle))
             // The video with its audio as stereo AAC, for browsers (SKADI-T-0811).
             .route("/series/{id}/episodes/{eid}/stream.m3u8", get(episode_stream))
+            .route("/series/{id}/episodes/{eid}/audio-tracks", get(episode_audio_tracks))
             .route(
                 "/series/{id}/episodes/{eid}/stream/{session}/{segment}",
                 get(episode_stream_segment),
@@ -2195,6 +2196,18 @@ async fn episode_video(
 ) -> Result<Response, ApiError> {
     let path = episode_video_path(&http, member, &id, &eid).await?;
     skadi_api::ranged::serve_file_range(&path, &headers, "video").await
+}
+
+/// `GET /series/{id}/episodes/{eid}/audio-tracks` — the file's audio tracks, with
+/// codec, channels, language, title and default flag, in the order the
+/// stream's `audio` index uses (SKADI-T-0811).
+async fn episode_audio_tracks(
+    State(http): State<TelevisionHttp>,
+    member: Option<axum::extract::Extension<skadi_api::household::Member>>,
+    Path((id, eid)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let path = episode_video_path(&http, member, &id, &eid).await?;
+    Ok(skadi_api::hls::serve_tracks(http.hls.as_ref(), &path).await)
 }
 
 /// `GET /series/{id}/episodes/{eid}/stream.m3u8` — an HLS playlist of the

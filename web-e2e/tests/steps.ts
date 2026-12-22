@@ -436,3 +436,14 @@ export async function givenNoLibrary(request: APIRequestContext) {
   const off = await request.put(`${API}/domains/television`, { data: { enabled: false } });
   expect(off.ok(), `disable television: ${off.status()}`).toBeTruthy();
 }
+
+/** When the person picks <genre> from a library's Genre menu (SKADI-T-0820). */
+export async function whenPicksGenre(page: Page, genre: string) {
+  await page.getByRole("button", { name: "Genre", exact: true }).click();
+  await page.getByRole("menuitem", { name: new RegExp(`^${genre}`) }).click();
+}
+
+/** The chip of the picked genre; a click on it removes the genre filter. */
+export function genreChip(page: Page, genre: string) {
+  return page.getByRole("button", { name: new RegExp(`^${genre}: remove`) });
+}

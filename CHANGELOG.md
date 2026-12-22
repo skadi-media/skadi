@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 - An HLS stream of an episode or film edition for browsers that cannot play its audio: the video is copied, one audio track (`?audio=N`) is converted to stereo AAC, and segments are made on demand, from the asked segment on, in `.skadi-hls` on the download buffer's disk (setting `playback.hls_dir`; temporary folder without a buffer). Segments go when the last viewer ends the session, by a sweep after `playback.hls_idle_mins` (15), and at start; `playback.hls_max_gb`, `playback.hls_min_free_gb` and `playback.hls_max_streams` cap them. Without `?audio` the stream plays the file's default-flagged track, else the first. Routes: `…/audio-tracks` (codec, channels, language, title, default), `…/stream.m3u8`, `…/stream/{session}/{n}.ts`, `POST …/stream/{session}/end`, open to every role under the household policy. The image's ffmpeg now has the film containers, the AC-3, E-AC-3, DTS, TrueHD, PCM and WMA decoders, and the segment and MPEG-TS muxers it needs (SKADI-T-0811).
+- The web player plays a file whose audio the browser cannot decode (AC3, E-AC3, DTS, TrueHD and others, by the browser's own `canPlayType`) from that AAC stream, with hls.js 1.7.5 (Apache-2.0, vendored) where the browser has no native HLS. Other files play from the file as before. A file with several audio tracks offers them, and a choice restarts the video on that track at the same time. Leaving the player ends the stream session (SKADI-T-0812).
 
 ## [0.2.8] - 2026-12-21
 

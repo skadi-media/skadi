@@ -13,6 +13,14 @@
 //! simply goes black, or plays picture with no sound, is worse than a
 //! sentence.
 //!
+//! Since SKADI-T-0812 a file whose first audio track this browser cannot
+//! decode (AC3, DTS, TrueHD in Chrome and Firefox) plays from the server's
+//! HLS stream instead (SKADI-T-0811): the video copied, the audio converted
+//! to stereo AAC. hls.js plays it where the browser has no native HLS; it is
+//! vendored and loaded only then. The verdict for the stream checks the
+//! video codec only. Another audio track is played through the stream too,
+//! and leaving the player ends the stream session so its segments go.
+//!
 //! Resume position is kept in `localStorage` under the same key scheme the
 //! phone uses (`movie:<id>:<edition>`, `episode:<series>:<episode>`), with
 //! the same two refusals: nothing under fifteen seconds is worth restoring,
@@ -132,6 +140,116 @@ pub fn playability(mi: Option<&api::MediaInfo>, can: impl Fn(&str) -> bool) -> P
     Playability::Ok
 }
 
+/// Where the player gets the video (SKADI-T-0812).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The file as it is, from `…/video`.
+    Direct,
+    /// The server's HLS stream: the video copied, the audio as stereo AAC.
+    Stream,
+}
+
+/// `canPlayType` of an HLS playlist: Safari plays one natively.
+pub const HLS_MIME: &str = "application/vnd.apple.mpegurl";
+
+/// Whether this browser decodes audio track `track` of the file itself. A
+/// file not scanned, or a track the scan did not list, is taken to: the
+/// player then plays it as it always did.
+pub fn track_decodes(
+    mi: Option<&api::MediaInfo>,
+    track: usize,
+    can: impl Fn(&str) -> bool,
+) -> bool {
+    let Some(mi) = mi else { return true };
+    match mi.audio_codecs().get(track) {
+        Some(codec) => audio_mime(codec).is_some_and(can),
+        None => true,
+    }
+}
+
+/// How to play audio track `track` (SKADI-T-0812): the file as it is when the
+/// browser decodes that track, else the AAC stream when the browser can play
+/// one (`stream_ok`). The first track is the one the browser plays from the
+/// file; any other track needs the stream, since browsers do not switch the
+/// tracks of a file.
+pub fn choose_source(
+    mi: Option<&api::MediaInfo>,
+    track: usize,
+    can: impl Fn(&str) -> bool,
+    stream_ok: bool,
+) -> Source {
+    if !stream_ok {
+        return Source::Direct;
+    }
+    if track == 0 && track_decodes(mi, 0, can) {
+        Source::Direct
+    } else {
+        Source::Stream
+    }
+}
+
+/// The verdict for the stream: its segments are MPEG-TS with AAC audio, so
+/// only the video codec can stop it.
+pub fn stream_playability(mi: Option<&api::MediaInfo>, can: impl Fn(&str) -> bool) -> Playability {
+    if let Some(v) = mi
+        .and_then(|m| m.video.as_ref())
+        .and_then(|v| v.codec.as_deref())
+    {
+        match video_mime(v) {
+            None => {
+                return Playability::Blocked(format!(
+                    "{v} video isn't decodable in a browser. The Android app plays this file."
+                ));
+            }
+            Some(m) if !can(m) => {
+                return Playability::Blocked(format!(
+                    "This browser can't decode {v} video. The Android app plays this file."
+                ));
+            }
+            _ => {}
+        }
+    }
+    Playability::Ok
+}
+
+/// A label per audio track, for the audio choice: number, language when
+/// stated, codec and channels (`2 · fre · ac3 5.1`).
+pub fn audio_track_labels(mi: &api::MediaInfo) -> Vec<String> {
+    let channels = |n: Option<u32>| match n {
+        Some(1) => " mono".to_string(),
+        Some(2) => " stereo".to_string(),
+        Some(6) => " 5.1".to_string(),
+        Some(8) => " 7.1".to_string(),
+        Some(n) => format!(" {n}ch"),
+        None => String::new(),
+    };
+    let tracks: Vec<(String, Option<u32>)> = if mi.audio_tracks.is_empty() {
+        mi.audio
+            .iter()
+            .map(|a| (a.codec.clone().unwrap_or_default(), a.channels))
+            .collect()
+    } else {
+        mi.audio_tracks
+            .iter()
+            .map(|a| (a.codec.clone().unwrap_or_default(), a.channels))
+            .collect()
+    };
+    tracks
+        .into_iter()
+        .enumerate()
+        .map(|(i, (codec, ch))| {
+            let mut l = format!("{}", i + 1);
+            if let Some(lang) = mi.audio_languages.get(i).filter(|l| !l.is_empty()) {
+                l.push_str(&format!(" · {lang}"));
+            }
+            if !codec.is_empty() {
+                l.push_str(&format!(" · {codec}{}", channels(ch)));
+            }
+            l
+        })
+        .collect()
+}
+
 /// Whether an episode has bytes to play.
 fn playable(e: &api::Episode) -> bool {
     matches!(api::status_label(&e.status).as_str(), "imported" | "cutoff")
@@ -243,6 +361,157 @@ fn browser_can_play(mime: &str) -> bool {
 
 use wasm_bindgen::JsCast;
 
+/// Whether this browser can play the AAC stream at all: with hls.js on Media
+/// Source Extensions, or natively (Safari).
+fn stream_supported() -> bool {
+    let Some(w) = web_sys::window() else {
+        return false;
+    };
+    let has = |name: &str| {
+        js_sys::Reflect::get(&w, &name.into()).is_ok_and(|v| !v.is_undefined() && !v.is_null())
+    };
+    has("MediaSource") || has("ManagedMediaSource") || browser_can_play(HLS_MIME)
+}
+
+/// A stream session id: 16 random bytes as a v4 UUID. `crypto.randomUUID`
+/// needs a secure context, which a LAN address over HTTP is not;
+/// `getRandomValues` does not.
+fn new_session_id() -> String {
+    let mut b = [0u8; 16];
+    let filled = web_sys::window()
+        .and_then(|w| js_sys::Reflect::get(&w, &"crypto".into()).ok())
+        .and_then(|c| {
+            let arr = js_sys::Uint8Array::new_with_length(16);
+            let f = js_sys::Reflect::get(&c, &"getRandomValues".into())
+                .ok()?
+                .dyn_into::<js_sys::Function>()
+                .ok()?;
+            f.call1(&c, &arr).ok()?;
+            arr.copy_to(&mut b);
+            Some(())
+        });
+    if filled.is_none() {
+        for x in &mut b {
+            *x = (js_sys::Math::random() * 256.0) as u8;
+        }
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+/// hls.js, the vendored copy (`vendor/`), driven through `js_sys` (SKADI-T-0812).
+mod hlsjs {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::prelude::*;
+
+    /// Where trunk copies it (index.html).
+    pub const SCRIPT: &str = "/hls-1.7.5.light.min.js";
+
+    fn ctor() -> Option<js_sys::Function> {
+        let w = web_sys::window()?;
+        js_sys::Reflect::get(&w, &"Hls".into())
+            .ok()?
+            .dyn_into::<js_sys::Function>()
+            .ok()
+    }
+
+    /// The `Hls` class, loading the script the first time.
+    pub async fn load() -> Option<js_sys::Function> {
+        if let Some(c) = ctor() {
+            return Some(c);
+        }
+        let doc = web_sys::window()?.document()?;
+        let script = doc.create_element("script").ok()?;
+        script.set_attribute("src", SCRIPT).ok()?;
+        let target: web_sys::EventTarget = script.clone().unchecked_into();
+        let done = js_sys::Promise::new(&mut |resolve, reject| {
+            let _ = target.add_event_listener_with_callback("load", &resolve);
+            let _ = target.add_event_listener_with_callback("error", &reject);
+        });
+        doc.body()?.append_child(&script).ok()?;
+        wasm_bindgen_futures::JsFuture::from(done).await.ok()?;
+        ctor()
+    }
+
+    /// `Hls.isSupported()`.
+    pub fn supported(ctor: &js_sys::Function) -> bool {
+        js_sys::Reflect::get(ctor, &"isSupported".into())
+            .ok()
+            .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+            .and_then(|f| f.call0(ctor).ok())
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    /// A running hls.js player.
+    pub struct Player {
+        hls: JsValue,
+        _on_error: Closure<dyn FnMut(JsValue, JsValue)>,
+    }
+
+    fn call(obj: &JsValue, name: &str, args: &[&JsValue]) -> Result<JsValue, JsValue> {
+        let f: js_sys::Function = js_sys::Reflect::get(obj, &name.into())?.dyn_into()?;
+        let a = js_sys::Array::new();
+        for x in args {
+            a.push(x);
+        }
+        f.apply(obj, &a)
+    }
+
+    /// Play `url` in `video`, from `start_at` seconds when given. `on_fatal`
+    /// hears a fatal error's details.
+    pub fn start(
+        ctor: &js_sys::Function,
+        url: &str,
+        start_at: Option<f64>,
+        video: &web_sys::HtmlVideoElement,
+        on_fatal: impl Fn(String) + 'static,
+    ) -> Result<Player, JsValue> {
+        let config = js_sys::Object::new();
+        if let Some(t) = start_at {
+            js_sys::Reflect::set(&config, &"startPosition".into(), &t.into())?;
+        }
+        let hls = js_sys::Reflect::construct(ctor, &js_sys::Array::of1(&config))?;
+        let on_error =
+            Closure::<dyn FnMut(JsValue, JsValue)>::new(move |_ev: JsValue, data: JsValue| {
+                let fatal = js_sys::Reflect::get(&data, &"fatal".into())
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if fatal {
+                    let details = js_sys::Reflect::get(&data, &"details".into())
+                        .ok()
+                        .and_then(|v| v.as_string())
+                        .unwrap_or_default();
+                    on_fatal(details);
+                }
+            });
+        call(&hls, "on", &[&"hlsError".into(), on_error.as_ref()])?;
+        call(&hls, "loadSource", &[&url.into()])?;
+        call(&hls, "attachMedia", &[video.as_ref()])?;
+        Ok(Player {
+            hls,
+            _on_error: on_error,
+        })
+    }
+
+    impl Player {
+        /// Stop loading and detach from the element.
+        pub fn destroy(&self) {
+            let _ = call(&self.hls, "destroy", &[]);
+        }
+    }
+}
+
 /// What the player needs, resolved by the movie/episode wrappers below.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WatchItem {
@@ -276,13 +545,125 @@ fn Watch(item: WatchItem) -> impl IntoView {
         let vp = item.video_path.clone();
         spawn_local(async move { subs.set(api::video_subtitles(&vp).await) });
     }
-    let verdict = playability(item.media_info.as_ref(), browser_can_play);
+    // The file as it is, or the AAC stream when this browser cannot play
+    // its audio (SKADI-T-0812). Decided from the recorded codec and the
+    // browser's own answers, never its name.
+    let stream_ok = stream_supported();
+    let first = choose_source(item.media_info.as_ref(), 0, browser_can_play, stream_ok);
+    let verdict = match first {
+        Source::Direct => playability(item.media_info.as_ref(), browser_can_play),
+        Source::Stream => stream_playability(item.media_info.as_ref(), browser_can_play),
+    };
     let note = match &verdict {
         Playability::Ok => None,
         Playability::Warn(m) => Some((token::GOLD, m.clone())),
         Playability::Blocked(m) => Some((token::BAD, m.clone())),
     };
     let video = NodeRef::<leptos::html::Video>::new();
+    // The stream's state: one session per player, the running hls.js, the
+    // chosen track, whether a stream was ever asked for (so leaving ends it),
+    // and a seek to make once a new source has loaded.
+    let session = StoredValue::new(new_session_id());
+    let hls = StoredValue::new_local(None::<hlsjs::Player>);
+    let streamed = StoredValue::new(false);
+    let pending_seek = StoredValue::new(None::<f64>);
+    let restored = StoredValue::new(false);
+    let stream_error = RwSignal::new(None::<String>);
+    let track = RwSignal::new("0".to_string());
+    let direct_src = StoredValue::new(item.src.clone());
+    let media_info = StoredValue::new(item.media_info.clone());
+    let vpath = StoredValue::new(item.video_path.clone());
+    let resume_key = StoredValue::new(key.clone());
+    // Which source plays now, for the page (and its tests) to read.
+    let is_stream = RwSignal::new(false);
+    // Load audio track `t` from `at` seconds (None: from the saved position
+    // once the length is known).
+    let start = move |t: usize, at: Option<f64>| {
+        let Some(v) = video.get_untracked() else {
+            return;
+        };
+        if let Some(p) = hls.try_update_value(Option::take).flatten() {
+            p.destroy();
+        }
+        pending_seek.set_value(at);
+        stream_error.set(None);
+        let src =
+            media_info.with_value(|mi| choose_source(mi.as_ref(), t, browser_can_play, stream_ok));
+        is_stream.set(src == Source::Stream);
+        if src == Source::Direct {
+            v.set_src(&direct_src.get_value());
+            return;
+        }
+        streamed.set_value(true);
+        let url = api::stream_playlist_url(&vpath.get_value(), t, &session.get_value());
+        let start_at = at.or_else(|| {
+            let total = media_info.with_value(|mi| mi.as_ref().and_then(|m| m.duration_secs));
+            resume_at(load_position(&resume_key.get_value()), total.unwrap_or(0.0))
+        });
+        spawn_local(async move {
+            match hlsjs::load().await {
+                Some(ctor) if hlsjs::supported(&ctor) => {
+                    let on_fatal = move |d: String| {
+                        stream_error.try_set(Some(format!(
+                            "The converted stream stopped ({d}). Reload the page to try again."
+                        )));
+                    };
+                    match hlsjs::start(&ctor, &url, start_at, &v, on_fatal) {
+                        Ok(p) => {
+                            // hls.js starts at `start_at`: nothing to seek.
+                            pending_seek.set_value(None);
+                            restored.set_value(true);
+                            let _ = hls.try_set_value(Some(p));
+                        }
+                        Err(_) => {
+                            stream_error
+                                .try_set(Some("The converted stream could not start.".into()));
+                        }
+                    }
+                }
+                // Native HLS (Safari), or hls.js missing: the element plays
+                // the playlist itself.
+                _ if browser_can_play(HLS_MIME) => v.set_src(&url),
+                _ => {
+                    stream_error.try_set(Some(
+                        "This browser cannot play the converted stream.".into(),
+                    ));
+                }
+            }
+        });
+    };
+    // Start once the element exists.
+    let started = StoredValue::new(false);
+    Effect::new(move |_| {
+        if video.get().is_some() && !started.get_value() {
+            started.set_value(true);
+            start(0, None);
+        }
+    });
+    // Leaving the player (another page, the next episode) ends the stream
+    // session, so the server deletes its segments now rather than at its
+    // sweep. Closing the tab sends the same as a beacon.
+    let beacon = window_event_listener(leptos::ev::pagehide, move |_| {
+        if streamed.get_value()
+            && let Some(nav) = web_sys::window().map(|w| w.navigator())
+        {
+            let _ = nav.send_beacon(&api::stream_end_beacon_url(
+                &vpath.get_value(),
+                &session.get_value(),
+            ));
+        }
+    });
+    on_cleanup(move || {
+        beacon.remove();
+        if let Some(p) = hls.try_update_value(Option::take).flatten() {
+            p.destroy();
+        }
+        if streamed.try_get_value().unwrap_or(false)
+            && let (Some(vp), Some(sid)) = (vpath.try_get_value(), session.try_get_value())
+        {
+            spawn_local(async move { api::end_stream(&vp, &sid).await });
+        }
+    });
     // Restore once the duration is known, so the end-of-file refusal has
     // something to compare against.
     let restore_key = key.clone();
@@ -310,12 +691,34 @@ fn Watch(item: WatchItem) -> impl IntoView {
     });
     let on_loaded = move |_| {
         apply_subs();
-        if let Some(v) = video.get()
-            && let Some(at) = resume_at(load_position(&restore_key), v.duration())
-        {
+        let Some(v) = video.get() else { return };
+        // A track change carries its position over; otherwise the saved
+        // position, once.
+        if let Some(at) = pending_seek.try_update_value(Option::take).flatten() {
+            v.set_current_time(at);
+            restored.set_value(true);
+            return;
+        }
+        if restored.get_value() {
+            return;
+        }
+        restored.set_value(true);
+        if let Some(at) = resume_at(load_position(&restore_key), v.duration()) {
             v.set_current_time(at);
         }
     };
+    // The audio choice: shown when the file has more than one track. A
+    // change restarts the video on that track at the current time.
+    let track_labels = item
+        .media_info
+        .as_ref()
+        .map(audio_track_labels)
+        .unwrap_or_default();
+    let on_track = Callback::new(move |v: String| {
+        let t: usize = v.parse().unwrap_or(0);
+        let at = video.get_untracked().map(|el| el.current_time());
+        start(t, at);
+    });
     // Save on a coarse cadence: `timeupdate` fires several times a second and
     // localStorage writes are synchronous.
     let last_saved = RwSignal::new(0.0_f64);
@@ -411,10 +814,12 @@ fn Watch(item: WatchItem) -> impl IntoView {
                 </span>
             </div>
             {note.map(|(color, m)| view! { <Alert color=color class:watch-note=true>{m}</Alert> })}
+            {move || stream_error.get().map(|m| view! { <Alert color=token::BAD class:watch-note=true>{m}</Alert> })}
+            // `src` is set by `start`: the file, or the stream (SKADI-T-0812).
             <video
                 class="watch-video"
                 node_ref=video
-                src=item.src.clone()
+                data-source=move || if is_stream.get() { "stream" } else { "file" }
                 controls=true
                 autoplay=true
                 playsinline=true
@@ -461,6 +866,18 @@ fn Watch(item: WatchItem) -> impl IntoView {
                                     let _ = s.set_item(SUB_PREF_KEY, &v);
                                 }
                             })/>
+                    </div>
+                }
+            })}
+            {(track_labels.len() > 1).then(|| {
+                let pairs: Vec<(String, String)> = track_labels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| (i.to_string(), l.clone()))
+                    .collect();
+                view! {
+                    <div class="watch-subs watch-audio">
+                        <Select label="Audio" option_pairs=pairs value=track on_change=on_track/>
                     </div>
                 }
             })}

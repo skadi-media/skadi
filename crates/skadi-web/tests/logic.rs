@@ -41,8 +41,9 @@ use skadi_web::wanted::{
     ordered_editions, series_with_specials,
 };
 use skadi_web::watch::{
-    Playability, audio_mime, container_mime, episode_code, next_episode, playability, prev_episode,
-    resume_at, video_mime,
+    Playability, Source, audio_mime, audio_track_labels, choose_source, container_mime,
+    episode_code, next_episode, playability, prev_episode, resume_at, stream_playability,
+    track_decodes, video_mime,
 };
 
 wasm_bindgen_test_configure!(run_in_browser);
@@ -1586,6 +1587,7 @@ fn run_progress_reads_the_server_merged_transfer() {
 fn media(container: &str, video: &str, audio: &[&str]) -> MediaInfo {
     MediaInfo {
         container: Some(container.into()),
+        audio_languages: Vec::new(),
         video: Some(MediaVideo {
             codec: Some(video.into()),
             width: Some(1920),
@@ -1652,6 +1654,102 @@ fn dts_only_audio_warns_and_an_unscanned_file_warns() {
         Playability::Warn(_)
     ));
     assert!(matches!(playability(None, |_| true), Playability::Warn(_)));
+}
+
+// ---------------------------------------------------------------------------
+// Watch: the AAC stream for audio the browser cannot play (SKADI-T-0812)
+// ---------------------------------------------------------------------------
+
+/// Chrome and Firefox: no AC-3, E-AC-3, DTS or TrueHD.
+fn chrome(m: &str) -> bool {
+    !m.contains("ac-3") && !m.contains("ec-3")
+}
+
+#[wasm_bindgen_test]
+fn audio_the_browser_plays_stays_on_the_file() {
+    for codec in ["aac", "mp3", "opus", "vorbis", "flac"] {
+        let mi = media("mkv", "h264", &[codec]);
+        assert_eq!(
+            choose_source(Some(&mi), 0, chrome, true),
+            Source::Direct,
+            "{codec}"
+        );
+    }
+    // Not scanned, or no audio listed: as today.
+    assert_eq!(choose_source(None, 0, chrome, true), Source::Direct);
+    let mi = media("mkv", "h264", &[]);
+    assert_eq!(choose_source(Some(&mi), 0, chrome, true), Source::Direct);
+}
+
+#[wasm_bindgen_test]
+fn audio_the_browser_cannot_play_goes_to_the_stream() {
+    for codec in ["ac3", "eac3", "dts", "truehd", "pcm_s16le", "wmav2"] {
+        let mi = media("mkv", "h264", &[codec]);
+        assert_eq!(
+            choose_source(Some(&mi), 0, chrome, true),
+            Source::Stream,
+            "{codec}"
+        );
+    }
+    // The browser's own answer decides, not its name: Safari plays AC-3.
+    let mi = media("mp4", "h264", &["ac3"]);
+    assert_eq!(choose_source(Some(&mi), 0, |_| true, true), Source::Direct);
+    // The first track is what a browser plays from the file: AC-3 first
+    // with AAC second still needs the stream.
+    let mi = media("mkv", "h264", &["ac3", "aac"]);
+    assert_eq!(choose_source(Some(&mi), 0, chrome, true), Source::Stream);
+    assert!(!track_decodes(Some(&mi), 0, chrome));
+    assert!(track_decodes(Some(&mi), 1, chrome));
+    // Any other track is the stream: a browser does not switch a file's
+    // tracks.
+    let mi = media("mkv", "h264", &["aac", "aac"]);
+    assert_eq!(choose_source(Some(&mi), 1, chrome, true), Source::Stream);
+    // Without stream support the file plays as before.
+    let mi = media("mkv", "h264", &["dts"]);
+    assert_eq!(choose_source(Some(&mi), 0, chrome, false), Source::Direct);
+}
+
+#[wasm_bindgen_test]
+fn the_stream_verdict_ignores_the_container_and_the_audio() {
+    // Safari will not open Matroska; the stream is MPEG-TS.
+    let mi = media("mkv", "h264", &["dts"]);
+    let safari = |m: &str| !m.starts_with("video/webm");
+    assert_eq!(stream_playability(Some(&mi), safari), Playability::Ok);
+    // The video codec still decides.
+    let mi = media("mkv", "hevc", &["ac3"]);
+    let no_hevc = |m: &str| !m.contains("hvc1");
+    assert!(matches!(
+        stream_playability(Some(&mi), no_hevc),
+        Playability::Blocked(_)
+    ));
+}
+
+#[wasm_bindgen_test]
+fn audio_tracks_are_labelled_by_number_language_codec_and_channels() {
+    let mut mi = media("mkv", "h264", &["ac3", "aac"]);
+    mi.audio_tracks[0].channels = Some(6);
+    mi.audio_languages = vec!["eng".into()];
+    assert_eq!(
+        audio_track_labels(&mi),
+        vec![
+            "1 · eng · ac3 5.1".to_string(),
+            "2 · aac stereo".to_string()
+        ]
+    );
+}
+
+#[wasm_bindgen_test]
+fn the_stream_urls_carry_track_session_and_end() {
+    let vp = "/api/v1/series/s1/episodes/e1/video";
+    let url = skadi_web::api::stream_playlist_url(vp, 1, "abc");
+    assert!(
+        url.starts_with("/api/v1/series/s1/episodes/e1/stream.m3u8?audio=1&session=abc"),
+        "{url}"
+    );
+    assert_eq!(
+        skadi_web::api::stream_end_path(vp, "abc"),
+        "/api/v1/series/s1/episodes/e1/stream/abc/end"
+    );
 }
 
 #[wasm_bindgen_test]

@@ -615,6 +615,10 @@ pub struct MovieEdition {
 pub struct MediaInfo {
     #[serde(default)]
     pub container: Option<String>,
+    /// Audio track languages, in track order, when the file states them
+    /// (labels for the audio choice, SKADI-T-0812).
+    #[serde(default)]
+    pub audio_languages: Vec<String>,
     #[serde(default)]
     pub video: Option<MediaVideo>,
     #[serde(default)]
@@ -3752,6 +3756,44 @@ fn with_api_key(url: String) -> String {
         Some(t) => format!("{url}?apikey={t}"),
         None => url,
     }
+}
+
+/// The AAC stream of the video at `video_path` (`…/video`, without the key),
+/// for a browser that cannot play the file's audio (SKADI-T-0812): the HLS
+/// playlist of audio track `audio`, for stream session `session`. The key
+/// rides in the query, which the server copies into each segment's address,
+/// since a media element cannot send a header.
+pub fn stream_playlist_url(video_path: &str, audio: usize, session: &str) -> String {
+    let base = format!(
+        "{}/stream.m3u8?audio={audio}&session={session}",
+        video_path.trim_end_matches("/video")
+    );
+    match api_token() {
+        Some(t) => format!("{base}&apikey={t}"),
+        None => base,
+    }
+}
+
+/// `POST …/stream/{session}/end` for that video, without the key.
+pub fn stream_end_path(video_path: &str, session: &str) -> String {
+    format!(
+        "{}/stream/{session}/end",
+        video_path.trim_end_matches("/video")
+    )
+}
+
+/// Tell the server the stream session ended, so its segments go
+/// (SKADI-T-0812). Best effort: the server's sweep deletes them anyway.
+pub async fn end_stream(video_path: &str, session: &str) {
+    if let Ok(req) = post(&stream_end_path(video_path, session)) {
+        let _ = req.send().await;
+    }
+}
+
+/// The same end as a URL with the key in the query, for
+/// `navigator.sendBeacon` when the page goes away (it cannot send a header).
+pub fn stream_end_beacon_url(video_path: &str, session: &str) -> String {
+    with_api_key(stream_end_path(video_path, session))
 }
 
 /// A subtitle file beside a video (SKADI-T-0663), as `GET …/subtitles` lists it.

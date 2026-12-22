@@ -145,6 +145,12 @@ segments past what was asked of it, or when no one has asked for 45 seconds.
 | `playback.hls_min_free_gb` | `20` | Under this free space on the folder's disk no segment is made, and the request answers 503 with the reason. |
 | `playback.hls_max_streams` | `4` | ffmpeg processes at once. |
 
+The web player uses the stream only for a file whose first audio track the
+browser cannot decode, by the browser's own `canPlayType` (SKADI-T-0812), or
+for another audio track chosen in the player. Other files play from `…/video`
+as before. It plays the stream with hls.js (vendored, Apache-2.0) where the
+browser has no native HLS, and ends the session when the viewer leaves.
+
 Nothing lingers: a session's segments are deleted when its viewer ends it and
 no one else watches the same file and track; a sweep every 30 seconds deletes
 segments and sessions past the idle limit; startup and shutdown clear

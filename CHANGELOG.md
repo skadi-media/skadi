@@ -12,8 +12,10 @@ All notable changes to this project will be documented in this file.
 - Web: a library tile is a real link. It opens in a new tab, shows its address on hover, and its link can be copied. Each page has its own browser title ("Movies – Skadi", or the name of the film, show, book or author). The Activity page's heading is "Running" and the New page's heading is "New", so a page's name shows once and matches the sidebar (SKADI-T-0818).
 - Web: a library comes back as you left it. The status, genre, text filter, sort and the audiobook "Organize by" mode are in the page address (`/movies?genre=Horror&sort=added:desc`), so a link opens the same list. Back from a film, show or book returns to the same filter and the same scroll position, and "← Library" goes back in history when a tile opened the page (SKADI-T-0819).
 - Web: each library has one toolbar row, in the same order: status, genre, sort, filter, Select. Genres are a menu, and the picked genre is one chip that removes it. The toolbar stays under the header while the library scrolls. On a phone it is two rows, and the first posters start in the top third of the screen (SKADI-T-0820).
+- Web: a film, show or book page leads with its title, one line of facts and one action: Play or Listen when the title is on disk ("Resume at 41:10" when this browser holds a place in it), "Get it" when it is not. The rest is in tabs: About, Files, History and Manage. Monitor, exclude, delete, the release search and the manual grab are under Manage, which a member and a kid do not have. The backdrop shows at full strength (SKADI-T-0821).
 
 ### Fixed
+- Web: a library reached from inside the app (a click in the sidebar) keeps its filter in the address, so Back returns to it. It did so only when the library was opened by its address (SKADI-T-0821).
 - Web: the film and book pages fit a phone. At phone width the text beside the poster was as wide as its longest line, so the synopsis and the file row were cut off at the right edge (SKADI-T-0814).
 
 ## [0.2.8] - 2026-12-21

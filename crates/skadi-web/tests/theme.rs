@@ -31,6 +31,7 @@ const SOURCES: &[(&str, &str)] = sources![
     "config",
     "confirm",
     "dashboard",
+    "detail",
     "downloads",
     "household",
     "import",

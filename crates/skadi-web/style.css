@@ -243,10 +243,15 @@ a { color: var(--ice); text-decoration: none; }
 .detail { position: relative; }
 .detail-hero {
   height: 260px;
-  margin: -1.5rem -2rem 0;
+  /* Under the page head, not over it: at full strength the banner covered
+     the "← Library" link (SKADI-T-0821). */
+  margin: 0.4rem -2rem 0;
   background-size: cover;
   background-position: center 20%;
-  opacity: 0.35;
+  /* At full strength, fading into the page (SKADI-T-0821): at 35% it read
+     as a grey band, and the page had no image to hold it. */
+  -webkit-mask-image: linear-gradient(to bottom, var(--fg) 35%, transparent);
+  mask-image: linear-gradient(to bottom, var(--fg) 35%, transparent);
   /* Purely decorative — its negative margins pull it OVER the page head, and it
      was swallowing clicks on "← Library" (SKADI-T-0329). */
   pointer-events: none;
@@ -280,7 +285,17 @@ details.manual-grab > summary::before { content: "▸ "; }
 details.manual-grab[open] > summary::before { content: "▾ "; }
 details.manual-grab > summary:hover { color: var(--fg); }
 details.manual-grab .releases-magnet { margin-top: 0.4rem; }
-.detail-info h2 { margin: 0 0 0.5rem; }
+.detail-info h2 { margin: 0 0 0.3rem; font-size: 1.6rem; line-height: 1.2; }
+/* A detail page is for watching first (SKADI-T-0821): the title, one line of
+   facts, one primary action, then tabs. */
+.detail-meta { margin: 0 0 0.9rem; color: var(--fg-2); }
+.detail-subtitle { margin: 0 0 0.3rem; }
+.detail-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin-bottom: 1.1rem; }
+.detail-state { font-size: 0.9rem; }
+.detail-tabs { margin-bottom: 0.9rem; }
+.detail-panel[hidden] { display: none; }
+.detail-panel .card-actions { margin-bottom: 0.9rem; }
+.detail-panel .overview:first-child { margin-top: 0; }
 .detail-info h2 .muted { font-weight: 400; }
 .detail-info .overview { max-width: 60ch; margin: 0.75rem 0; line-height: 1.5; }
 
@@ -1230,7 +1245,7 @@ a.health-rollup:hover { border-color: var(--ice); }
   .filter-bar:not(.lib-toolbar) { flex-direction: column; align-items: stretch; }
   .filter-bar:not(.lib-toolbar) .lib-filter { width: 100%; }
   .poster-grid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 12px 10px; }
-  .detail-hero { height: 150px; margin: -14px -12px 0; }
+  .detail-hero { height: 150px; margin: 4px -12px 0; }
   .detail-body { flex-direction: column; margin-top: -60px; gap: 0.8rem; }
   .detail-poster { width: 120px; }
   /* The body is a column here, and its `align-items: flex-start` sized the

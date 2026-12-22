@@ -345,6 +345,9 @@ pub fn MovieDetailPage() -> impl IntoView {
             crate::ui::set_page_title(&title);
         }
     });
+    // The tab on show, kept outside the body: the body is rebuilt when the
+    // film changes (SKADI-T-0821).
+    let tab = crate::detail::tab_state();
     let kinds = RwSignal::new(HashMap::<String, String>::new());
     let acquire_status = RwSignal::new(HashMap::<String, Result<String, String>>::new());
     let busy = RwSignal::new(false);
@@ -429,7 +432,6 @@ pub fn MovieDetailPage() -> impl IntoView {
         let item = format!("/movies/{}", m.id);
         let may_monitor = crate::surface::offered(role.as_deref(), "PATCH", &item);
         let may_delete = crate::surface::offered(role.as_deref(), "DELETE", &item);
-        let year = m.year.map(|y| format!(" ({y})")).unwrap_or_default();
         let monitored = m.monitored;
         let overview = m.overview.clone().filter(|o| !o.is_empty());
         let genres = Some(m.genres.join(", ")).filter(|g| !g.is_empty());
@@ -476,125 +478,178 @@ pub fn MovieDetailPage() -> impl IntoView {
             });
         };
 
-        let edition_rows = m
-            .editions
-            .iter()
-            .map(|e| {
-                let label = api::status_label(&e.status);
-                let cls = status_class(&label);
-                // Asking why an imported edition was not grabbed answers itself.
-                let show_diag = !matches!(label.as_str(), "imported" | "cutoff");
-                // Live download progress, when the edition is mid-transfer.
-                let progress = api::download_progress(&e.status)
-                    .map(|p| format!(" {:.0}%", (p * 100.0).clamp(0.0, 100.0)));
-                let kind_name = kmap
-                    .get(&e.kind)
-                    .cloned()
-                    .unwrap_or_else(|| "edition".into());
-                let movie_id = m.id.clone();
-                let edition_id = e.id.clone();
-                let acq_mid = movie_id.clone();
-                let acq_eid = edition_id.clone();
-                let on_acquire = Callback::new(move |()| {
-                    let movie_id = acq_mid.clone();
-                    let edition_id = acq_eid.clone();
+        // One pass over the editions gives each tab its rows (SKADI-T-0821):
+        // Files (what is on disk, and Watch / Save), History, and Manage
+        // (Acquire, Reset, the release search, why it was not grabbed).
+        let mut file_rows = Vec::new();
+        let mut history_rows = Vec::new();
+        let mut manage_rows = Vec::new();
+        // The page's primary action: the first edition on disk plays; with
+        // none on disk, the first edition this role may acquire is "Get it".
+        let mut play: Option<(String, String)> = None;
+        let mut save_first: Option<(String, String)> = None;
+        let mut get_it: Option<Callback<()>> = None;
+        let mut may_manage = may_monitor || may_delete;
+        let mut in_flight: Option<String> = None;
+        for e in &m.editions {
+            let label = api::status_label(&e.status);
+            let cls = status_class(&label);
+            let on_disk = matches!(label.as_str(), "imported" | "cutoff");
+            // Live download progress, when the edition is mid-transfer.
+            let progress = api::download_progress(&e.status)
+                .map(|p| format!(" {:.0}%", (p * 100.0).clamp(0.0, 100.0)));
+            if in_flight.is_none()
+                && matches!(label.as_str(), "searching" | "snatched" | "downloading")
+            {
+                in_flight = Some(format!("{label}{}", progress.clone().unwrap_or_default()));
+            }
+            let kind_name = kmap
+                .get(&e.kind)
+                .cloned()
+                .unwrap_or_else(|| "edition".into());
+            let movie_id = m.id.clone();
+            let edition_id = e.id.clone();
+            let acq_mid = movie_id.clone();
+            let acq_eid = edition_id.clone();
+            let on_acquire = Callback::new(move |()| {
+                let movie_id = acq_mid.clone();
+                let edition_id = acq_eid.clone();
+                acquire_status.update(|x| {
+                    x.insert(edition_id.clone(), Ok("…".into()));
+                });
+                spawn_local(async move {
+                    let r = api::acquire_edition(&api::AcquirablePath::movie_edition(
+                        &movie_id,
+                        &edition_id,
+                    ))
+                    .await;
                     acquire_status.update(|x| {
-                        x.insert(edition_id.clone(), Ok("…".into()));
-                    });
-                    spawn_local(async move {
-                        let r = api::acquire_edition(&api::AcquirablePath::movie_edition(&movie_id, &edition_id)).await;
-                        acquire_status.update(|x| {
-                            x.insert(
-                                edition_id.clone(),
-                                r.map(|()| "acquire started".into())
-                                    .map_err(|e| e.to_string()),
-                            );
-                        });
+                        x.insert(
+                            edition_id.clone(),
+                            r.map(|()| "acquire started".into())
+                                .map_err(|e| e.to_string()),
+                        );
                     });
                 });
-                // Reset (unwedge) — only meaningful for an in-flight/failed edition.
-                let rst_mid = movie_id.clone();
-                let rst_eid = edition_id.clone();
-                let resettable = edition_resettable(&label);
-                let at = api::AcquirablePath::movie_edition(&movie_id, &edition_id);
-                let may_acquire = at.offered(role.as_deref(), "POST", "acquire");
-                let may_reset = at.offered(role.as_deref(), "POST", "reset");
-                let on_reset = Callback::new(move |()| {
-                    let movie_id = rst_mid.clone();
-                    let edition_id = rst_eid.clone();
-                    acquire_status.update(|x| {
-                        x.insert(edition_id.clone(), Ok("resetting…".into()));
-                    });
-                    spawn_local(async move {
-                        let r = api::reset_edition(&api::AcquirablePath::movie_edition(&movie_id, &edition_id)).await;
-                        acquire_status.update(|x| {
-                            x.insert(
-                                edition_id.clone(),
-                                r.map(|()| "reset to Missing".into())
-                                    .map_err(|e| e.to_string()),
-                            );
-                        });
-                        reload.run(());
-                    });
+            });
+            // Reset (unwedge) — only meaningful for an in-flight/failed edition.
+            let rst_mid = movie_id.clone();
+            let rst_eid = edition_id.clone();
+            let resettable = edition_resettable(&label);
+            let at = api::AcquirablePath::movie_edition(&movie_id, &edition_id);
+            let may_acquire = at.offered(role.as_deref(), "POST", "acquire");
+            let may_reset = at.offered(role.as_deref(), "POST", "reset");
+            may_manage |= may_acquire || may_reset;
+            let on_reset = Callback::new(move |()| {
+                let movie_id = rst_mid.clone();
+                let edition_id = rst_eid.clone();
+                acquire_status.update(|x| {
+                    x.insert(edition_id.clone(), Ok("resetting…".into()));
                 });
-                let eid_for_view = e.id.clone();
-                let acq_view = move || {
-                    acquire_status.with(|x| match x.get(&eid_for_view) {
+                spawn_local(async move {
+                    let r = api::reset_edition(&api::AcquirablePath::movie_edition(
+                        &movie_id,
+                        &edition_id,
+                    ))
+                    .await;
+                    acquire_status.update(|x| {
+                        x.insert(
+                            edition_id.clone(),
+                            r.map(|()| "reset to Missing".into())
+                                .map_err(|e| e.to_string()),
+                        );
+                    });
+                    reload.run(());
+                });
+            });
+            let acq_view = {
+                let eid = e.id.clone();
+                move || {
+                    acquire_status.with(|x| match x.get(&eid) {
                         Some(Ok(msg)) => view! { <span class="ok">{msg.clone()}</span> }.into_any(),
                         Some(Err(msg)) => {
                             view! { <span class="bad">{msg.clone()}</span> }.into_any()
                         }
                         None => ().into_any(),
                     })
-                };
-                let watch_href = (!show_diag).then(|| format!("/watch/movie/{movie_id}/{edition_id}"));
-                // Save the file itself (SKADI-T-0635). A plain anchor, not an
-                // XHR into a blob: the video route already takes `apikey` in
-                // the query (that is how `<video>` authenticates) and already
-                // answers Range, so the browser streams straight to disk and
-                // can resume. Fetching a 40 GB film into memory to hand it
-                // back would be the obvious implementation and a terrible one.
-                let save = (!show_diag).then(|| {
-                    let stem = match m.year {
-                        Some(y) => format!("{} ({y})", m.title),
-                        None => m.title.clone(),
-                    };
-                    let container = e
-                        .media_info
-                        .as_ref()
-                        .and_then(|mi| mi.container.clone());
-                    let name = api::download_filename(&stem, container.as_deref());
-                    (api::movie_video_url(&movie_id, &edition_id), name)
-                });
-                view! {
-                    <div class="edition-block">
-                        <div class="edition-row">
-                            <span class="muted">{kind_name}</span>
-                            <Pill color=tone(cls)>{label}{progress}</Pill>
-                            {watch_href.map(|h| view! {
-                                <Button variant="light" size="xs" href=h class:listen-link=true
-                                    title="Play in this browser">"▶ Watch"</Button>
-                            })}
-                            {save.map(|(href, name)| view! {
-                                <Button variant="default" size="xs" href=href attr:download=name
-                                    title="Save this file to your computer">"⇩ Save"</Button>
-                            })}
-                            <EditionActions resettable=resettable may_acquire=may_acquire may_reset=may_reset
-                                on_acquire=on_acquire on_reset=on_reset/>
-                            {acq_view}
-                        </div>
-                        <ReleasesPanel
-                            at=api::AcquirablePath::movie_edition(&movie_id, &edition_id)
-                            acquirable=edition_id.clone()
-                            reload=reload
-                        />
-                        <HistoryPanel acquirable=edition_id.clone()/>
-                        {show_diag.then(|| view! { <DiagnosticsPanel acquirable=edition_id.clone()/> })}
-                    </div>
                 }
-            })
-            .collect_view();
+            };
+            let watch_href = on_disk.then(|| format!("/watch/movie/{movie_id}/{edition_id}"));
+            // Save the file itself (SKADI-T-0635). A plain anchor, not an
+            // XHR into a blob: the video route already takes `apikey` in
+            // the query (that is how `<video>` authenticates) and already
+            // answers Range, so the browser streams straight to disk and
+            // can resume. Fetching a 40 GB film into memory to hand it
+            // back would be the obvious implementation and a terrible one.
+            let save = on_disk.then(|| {
+                let stem = match m.year {
+                    Some(y) => format!("{} ({y})", m.title),
+                    None => m.title.clone(),
+                };
+                let container = e.media_info.as_ref().and_then(|mi| mi.container.clone());
+                let name = api::download_filename(&stem, container.as_deref());
+                (api::movie_video_url(&movie_id, &edition_id), name)
+            });
+            if play.is_none()
+                && let Some(href) = &watch_href
+            {
+                let saved = crate::watch::saved_position(&format!("movie:{movie_id}:{edition_id}"));
+                play = Some((href.clone(), crate::detail::play_label("Play", saved)));
+                save_first = save.clone();
+            }
+            if get_it.is_none() && !on_disk && may_acquire {
+                get_it = Some(on_acquire);
+            }
+            let (file_kind, file_label, file_progress) =
+                (kind_name.clone(), label.clone(), progress.clone());
+            file_rows.push(view! {
+                <div class="edition-row">
+                    <span class="muted">{file_kind}</span>
+                    <Pill color=tone(cls)>{file_label}{file_progress}</Pill>
+                    {watch_href.map(|h| view! {
+                        <Button variant="light" size="xs" href=h class:listen-link=true
+                            title="Play in this browser">"▶ Watch"</Button>
+                    })}
+                    {save.map(|(href, name)| view! {
+                        <Button variant="default" size="xs" href=href attr:download=name
+                            title="Save this file to your computer">"⇩ Save"</Button>
+                    })}
+                </div>
+            });
+            history_rows.push(view! { <HistoryPanel acquirable=edition_id.clone()/> });
+            manage_rows.push(view! {
+                <div class="edition-block">
+                    <div class="edition-row">
+                        <span class="muted">{kind_name}</span>
+                        <Pill color=tone(cls)>{label}{progress}</Pill>
+                        <EditionActions resettable=resettable may_acquire=may_acquire may_reset=may_reset
+                            on_acquire=on_acquire on_reset=on_reset/>
+                        {acq_view}
+                    </div>
+                    <ReleasesPanel
+                        at=api::AcquirablePath::movie_edition(&movie_id, &edition_id)
+                        acquirable=edition_id.clone()
+                        reload=reload
+                    />
+                    {(!on_disk).then(|| view! { <DiagnosticsPanel acquirable=edition_id.clone()/> })}
+                </div>
+            });
+        }
 
+        let meta = crate::detail::meta_line([
+            m.year.map(|y| y.to_string()),
+            rating,
+            m.runtime_minutes
+                .filter(|r| *r > 0)
+                .map(crate::detail::runtime_label),
+            genres,
+        ]);
+        let tabs = crate::detail::tab_list(Some("Files"), true, may_manage);
+        crate::detail::settle_tab(tab, &tabs, role.is_some());
+        let shown = {
+            let tabs = tabs.clone();
+            Signal::derive(move || crate::detail::shown_tab(&tab.get(), &tabs))
+        };
         let no_hero = backdrop.is_none();
         view! {
             <div class="detail" class:no-hero=no_hero>
@@ -607,25 +662,62 @@ pub fn MovieDetailPage() -> impl IntoView {
                         None => view! { <div class="detail-poster poster-ph">{m.title.clone()}</div> }.into_any(),
                     }}
                     <div class="detail-info">
-                        <h2>{m.title.clone()}<span class="muted">{year}</span></h2>
-                        <div class="card-actions">
-                            {may_monitor.then(|| view! {
-                                <Button variant="default" size="xs" disabled=busy
-                                    on_click=Callback::new(toggle_monitor)>
-                                    {if monitored { "Unmonitor" } else { "Monitor" }}
-                                </Button>
-                            })}
-                            {may_delete.then(|| view! {
-                                <Button variant="default" size="xs" bad=true disabled=busy
-                                    on_click=Callback::new(on_delete)>"Delete"</Button>
-                            })}
-                            <crate::import_lists::ExcludeFromListsButton exclusion=crate::import_lists::exclusion_for(
-                                "movie", "tmdb", m.external_ids.tmdb.map(|t| t.to_string()), &m.title)/>
+                        <h2>{m.title.clone()}</h2>
+                        <p class="detail-meta">{meta}</p>
+                        <div class="detail-actions">
+                            {match (play, get_it) {
+                                (Some((href, label)), _) => view! {
+                                    <Button href=href class:detail-primary=true>{label}</Button>
+                                    {save_first.map(|(href, name)| view! {
+                                        <Button variant="default" href=href attr:download=name
+                                            title="Save this file to your computer">"⇩ Save"</Button>
+                                    })}
+                                }.into_any(),
+                                (None, _) if in_flight.is_some() => view! {
+                                    <span class="detail-state muted">
+                                        "On its way: "{in_flight.clone().unwrap_or_default()}
+                                    </span>
+                                }.into_any(),
+                                (None, Some(get)) => view! {
+                                    <Button on_click=get class:detail-primary=true>"Get it"</Button>
+                                }.into_any(),
+                                (None, None) => view! {
+                                    <span class="detail-state muted">"Not in the library yet."</span>
+                                }.into_any(),
+                            }}
                         </div>
-                        {rating.map(|r| view! { <span class="rating-chip">{r}</span> })}
-                        {genres.map(|g| view! { <p class="genres muted">{g}</p> })}
-                        {overview.map(|o| view! { <p class="overview">{o}</p> })}
-                        <div class="card-editions">{edition_rows}</div>
+                        <crate::detail::DetailTabs tabs=tabs value=tab/>
+                        <crate::detail::DetailPanel tab=crate::detail::ABOUT label="About" shown=shown>
+                            {match overview {
+                                Some(o) => view! { <p class="overview">{o}</p> }.into_any(),
+                                None => view! { <p class="muted">"No synopsis."</p> }.into_any(),
+                            }}
+                        </crate::detail::DetailPanel>
+                        <crate::detail::DetailPanel tab=crate::detail::FILES label="Files" shown=shown>
+                            <div class="card-editions">{file_rows}</div>
+                        </crate::detail::DetailPanel>
+                        <crate::detail::DetailPanel tab=crate::detail::HISTORY label="History" shown=shown>
+                            {history_rows}
+                        </crate::detail::DetailPanel>
+                        {may_manage.then(|| view! {
+                            <crate::detail::DetailPanel tab=crate::detail::MANAGE label="Manage" shown=shown>
+                                <div class="card-actions">
+                                    {may_monitor.then(|| view! {
+                                        <Button variant="default" size="xs" disabled=busy
+                                            on_click=Callback::new(toggle_monitor)>
+                                            {if monitored { "Unmonitor" } else { "Monitor" }}
+                                        </Button>
+                                    })}
+                                    <crate::import_lists::ExcludeFromListsButton exclusion=crate::import_lists::exclusion_for(
+                                        "movie", "tmdb", m.external_ids.tmdb.map(|t| t.to_string()), &m.title)/>
+                                    {may_delete.then(|| view! {
+                                        <Button variant="default" size="xs" bad=true disabled=busy
+                                            on_click=Callback::new(on_delete)>"Delete"</Button>
+                                    })}
+                                </div>
+                                <div class="card-editions">{manage_rows}</div>
+                            </crate::detail::DetailPanel>
+                        })}
                     </div>
                 </div>
             </div>

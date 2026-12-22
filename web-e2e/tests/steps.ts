@@ -230,6 +230,7 @@ export async function whenOpensFirstTile(page: Page, title: string) {
 /** When the person searches releases on a detail page and grabs the first
  * result whose title contains <release>. */
 export async function whenGrabsFirstRelease(page: Page, release: string) {
+  await whenOpensTab(page, "Manage");
   await page.getByRole("button", { name: /Search releases/ }).click();
   const row = page.locator(".releases-table tbody tr").first();
   await expect(row.locator(".release-title")).toContainText(release);
@@ -446,4 +447,11 @@ export async function whenPicksGenre(page: Page, genre: string) {
 /** The chip of the picked genre; a click on it removes the genre filter. */
 export function genreChip(page: Page, genre: string) {
   return page.getByRole("button", { name: new RegExp(`^${genre}: remove`) });
+}
+
+/** When the person opens the <name> tab of a detail page (SKADI-T-0821):
+ * About, Files, History or Manage. */
+export async function whenOpensTab(page: Page, name: string) {
+  await page.getByRole("tab", { name, exact: true }).click();
+  await expect(page.getByRole("tab", { name, exact: true })).toHaveAttribute("aria-selected", "true");
 }

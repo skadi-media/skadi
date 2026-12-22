@@ -249,6 +249,7 @@ test("a destructive action asks first, and Cancel keeps the item", async ({ page
   await steps.givenMovieAdded(request, 603, LIBRARY);
   await steps.whenOpens(page, "/movies");
   await steps.whenOpensFirstTile(page, "The Matrix");
+  await steps.whenOpensTab(page, "Manage");
   await page.getByRole("button", { name: "Delete" }).first().click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("Delete the movie?");
@@ -383,7 +384,11 @@ const scrollY = (page: Page) => page.evaluate(() => Math.round(window.scrollY));
 test("Back returns a library to its filter and its scroll position", async ({ page, request }) => {
   await givenSixtyFilms(page, request);
   await page.setViewportSize({ width: 900, height: 500 });
-  await page.goto("/movies");
+  // Reach the wall inside the app, not by its address: the router draws a
+  // page before it writes the address, and the wall must not read the
+  // address of the page before (SKADI-T-0821).
+  await page.goto("/");
+  await steps.sidebarLink(page, "Movies").click();
   await expect(page.locator(".poster-tile")).toHaveCount(60);
 
   // The genre goes into the address, and replaces the history entry.
@@ -544,6 +549,7 @@ test("a movie page excludes the movie from import lists; a member is not offered
   await steps.givenMovieAdded(request, 603, LIBRARY);
   await steps.whenOpens(page, "/movies");
   await steps.whenOpensFirstTile(page, "The Matrix");
+  await steps.whenOpensTab(page, "Manage");
   await page.getByRole("button", { name: "Exclude from lists" }).click();
   await expect(page.getByRole("button", { name: "Excluded from lists" })).toBeDisabled();
   const all = (await (await request.get(`${steps.API}/importlists/exclusions`)).json()) as {
@@ -558,6 +564,9 @@ test("a movie page excludes the movie from import lists; a member is not offered
   try {
     await steps.whenOpens(page, "/movies");
     await steps.whenOpensFirstTile(page, "The Matrix");
+    // A member has no Manage tab at all (SKADI-T-0821).
+    await expect(page.getByRole("tab", { name: "About" })).toBeVisible();
+    await expect(page.getByRole("tab", { name: "Manage" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Exclude from lists" })).toHaveCount(0);
   } finally {
     await restore();

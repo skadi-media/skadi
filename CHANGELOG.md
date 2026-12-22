@@ -7,6 +7,10 @@ All notable changes to this project will be documented in this file.
 ### Added
 - An HLS stream of an episode or film edition for browsers that cannot play its audio: the video is copied, one audio track (`?audio=N`) is converted to stereo AAC, and segments are made on demand, from the asked segment on, in `.skadi-hls` on the download buffer's disk (setting `playback.hls_dir`; temporary folder without a buffer). Segments go when the last viewer ends the session, by a sweep after `playback.hls_idle_mins` (15), and at start; `playback.hls_max_gb`, `playback.hls_min_free_gb` and `playback.hls_max_streams` cap them. Without `?audio` the stream plays the file's default-flagged track, else the first. Routes: `…/audio-tracks` (codec, channels, language, title, default), `…/stream.m3u8`, `…/stream/{session}/{n}.ts`, `POST …/stream/{session}/end`, open to every role under the household policy. The image's ffmpeg now has the film containers, the AC-3, E-AC-3, DTS, TrueHD, PCM and WMA decoders, and the segment and MPEG-TS muxers it needs (SKADI-T-0811).
 
+### Changed
+- Web: a library tile is a real link. It opens in a new tab, shows its address on hover, and its link can be copied. Each page has its own browser title ("Movies – Skadi", or the name of the film, show, book or author). The Activity page's heading is "Running" and the New page's heading is "New", so a page's name shows once and matches the sidebar (SKADI-T-0818).
+- Web: a library comes back as you left it. The status, genre, text filter, sort and the audiobook "Organize by" mode are in the page address (`/movies?genre=Horror&sort=added:desc`), so a link opens the same list. Back from a film, show or book returns to the same filter and the same scroll position, and "← Library" goes back in history when a tile opened the page (SKADI-T-0819).
+
 ## [0.2.8] - 2026-12-21
 
 ### Added

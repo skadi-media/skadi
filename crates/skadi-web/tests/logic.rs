@@ -3819,3 +3819,101 @@ fn a_tile_prefers_the_skadi_poster_and_keeps_the_provider_url() {
     assert_eq!(src, None);
     assert_eq!(fallback.as_deref(), Some("https://image.example.org/p.jpg"));
 }
+
+// ---- page titles (SKADI-T-0818) ------------------------------------------------
+
+#[wasm_bindgen_test]
+fn each_page_has_its_own_title() {
+    use skadi_web::ui::{document_title, route_title};
+    assert_eq!(route_title("/"), Some("Overview"));
+    assert_eq!(route_title("/movies"), Some("Movies"));
+    assert_eq!(route_title("/movies/"), Some("Movies"));
+    // A detail page starts with the name of its library.
+    assert_eq!(route_title("/movies/3e943105"), Some("Movies"));
+    assert_eq!(route_title("/tv/3e943105"), Some("TV"));
+    assert_eq!(
+        route_title("/audiobooks/authors/3e943105"),
+        Some("Audiobooks")
+    );
+    // A static page under a library is not the library.
+    assert_eq!(route_title("/movies/config"), Some("Movies settings"));
+    assert_eq!(route_title("/audiobooks/discover"), Some("Discover"));
+    // "/moviesx" is not under "/movies".
+    assert_eq!(route_title("/moviesx"), None);
+    assert_eq!(route_title("/nowhere"), None);
+
+    assert_eq!(document_title("Movies"), "Movies \u{2013} Skadi");
+    assert_eq!(document_title("  "), "Skadi");
+}
+
+#[wasm_bindgen_test]
+fn the_sidebar_word_is_the_page_word() {
+    use skadi_web::ui::route_title;
+    // The sidebar links (app.rs) and the name of the page each opens.
+    for (href, label) in [
+        ("/", "Overview"),
+        ("/new", "New"),
+        ("/activity", "Activity"),
+        ("/wanted", "Wanted"),
+        ("/movies", "Movies"),
+        ("/tv", "TV"),
+        ("/audiobooks", "Audiobooks"),
+    ] {
+        assert_eq!(route_title(href), Some(label), "{href}");
+    }
+}
+
+// ---- a wall's state in the page address (SKADI-T-0819) ---------------------------
+
+#[wasm_bindgen_test]
+fn a_wall_query_round_trips() {
+    use skadi_web::library_toolbar::{SortKey, SortState};
+    use skadi_web::library_url::{build_query, parse_query, wall_pairs};
+    // The default wall has no query at all.
+    let default = wall_pairs("all", None, String::new(), SortState::default(), "none");
+    assert_eq!(build_query(&default), "");
+
+    let sort = SortState {
+        key: SortKey::Added,
+        asc: false,
+    };
+    let q = build_query(&wall_pairs(
+        "owned",
+        Some("Science Fiction".into()),
+        " rock & roll ".into(),
+        sort,
+        "author",
+    ));
+    assert!(q.starts_with('?'), "{q}");
+    let pairs = parse_query(&q);
+    let get = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    assert_eq!(get("status"), Some("owned"));
+    assert_eq!(get("genre"), Some("Science Fiction"));
+    // Trimmed, and the `&` does not split the value.
+    assert_eq!(get("q"), Some("rock & roll"));
+    assert_eq!(get("sort"), Some(sort.encode().as_str()));
+    assert_eq!(get("by"), Some("author"));
+}
+
+#[wasm_bindgen_test]
+fn a_query_is_read_leniently() {
+    use skadi_web::library_url::{parse_query, pick};
+    assert_eq!(parse_query(""), vec![]);
+    assert_eq!(
+        parse_query("?genre=Science+Fiction&flag"),
+        vec![
+            ("genre".to_string(), "Science Fiction".to_string()),
+            ("flag".to_string(), String::new()),
+        ]
+    );
+    // A bad escape keeps its text and does not panic.
+    assert_eq!(
+        parse_query("q=%E0%A4%A"),
+        vec![("q".to_string(), "%E0%A4%A".to_string())]
+    );
+
+    // Only a value the wall offers is taken.
+    assert_eq!(pick(Some("owned"), ["all", "owned"], "all"), "owned");
+    assert_eq!(pick(Some("nonsense"), ["all", "owned"], "all"), "all");
+    assert_eq!(pick(None, ["all", "owned"], "all"), "all");
+}

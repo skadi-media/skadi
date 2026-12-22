@@ -5050,6 +5050,7 @@ dependencies = [
  "skadi-notify",
  "skadi-quality",
  "skadi-store",
+ "skadi-tv",
  "tokio",
  "tracing-subscriber",
  "uuid",

@@ -41,9 +41,9 @@ use skadi_web::wanted::{
     ordered_editions, series_with_specials,
 };
 use skadi_web::watch::{
-    Playability, Source, audio_mime, audio_track_labels, choose_source, container_mime,
-    episode_code, next_episode, playability, prev_episode, resume_at, stream_playability,
-    track_decodes, video_mime,
+    Playability, Source, Track, audio_mime, audio_track_labels, choose_source, container_mime,
+    default_track, episode_code, next_episode, playability, prev_episode, resume_at,
+    stream_playability, tracks_from_media_info, video_mime,
 };
 
 wasm_bindgen_test_configure!(run_in_browser);
@@ -1665,48 +1665,89 @@ fn chrome(m: &str) -> bool {
     !m.contains("ac-3") && !m.contains("ec-3")
 }
 
+fn tracks(codecs: &[&str]) -> Vec<Track> {
+    tracks_from_media_info(Some(&media("mkv", "h264", codecs)))
+}
+
 #[wasm_bindgen_test]
 fn audio_the_browser_plays_stays_on_the_file() {
     for codec in ["aac", "mp3", "opus", "vorbis", "flac"] {
-        let mi = media("mkv", "h264", &[codec]);
         assert_eq!(
-            choose_source(Some(&mi), 0, chrome, true),
+            choose_source(&tracks(&[codec]), 0, chrome, true),
             Source::Direct,
             "{codec}"
         );
     }
     // Not scanned, or no audio listed: as today.
-    assert_eq!(choose_source(None, 0, chrome, true), Source::Direct);
-    let mi = media("mkv", "h264", &[]);
-    assert_eq!(choose_source(Some(&mi), 0, chrome, true), Source::Direct);
+    assert_eq!(choose_source(&[], 0, chrome, true), Source::Direct);
+    assert_eq!(
+        choose_source(&tracks_from_media_info(None), 0, chrome, true),
+        Source::Direct
+    );
 }
 
 #[wasm_bindgen_test]
 fn audio_the_browser_cannot_play_goes_to_the_stream() {
     for codec in ["ac3", "eac3", "dts", "truehd", "pcm_s16le", "wmav2"] {
-        let mi = media("mkv", "h264", &[codec]);
         assert_eq!(
-            choose_source(Some(&mi), 0, chrome, true),
+            choose_source(&tracks(&[codec]), 0, chrome, true),
             Source::Stream,
             "{codec}"
         );
     }
     // The browser's own answer decides, not its name: Safari plays AC-3.
-    let mi = media("mp4", "h264", &["ac3"]);
-    assert_eq!(choose_source(Some(&mi), 0, |_| true, true), Source::Direct);
-    // The first track is what a browser plays from the file: AC-3 first
-    // with AAC second still needs the stream.
-    let mi = media("mkv", "h264", &["ac3", "aac"]);
-    assert_eq!(choose_source(Some(&mi), 0, chrome, true), Source::Stream);
-    assert!(!track_decodes(Some(&mi), 0, chrome));
-    assert!(track_decodes(Some(&mi), 1, chrome));
-    // Any other track is the stream: a browser does not switch a file's
-    // tracks.
-    let mi = media("mkv", "h264", &["aac", "aac"]);
-    assert_eq!(choose_source(Some(&mi), 1, chrome, true), Source::Stream);
+    assert_eq!(
+        choose_source(&tracks(&["ac3"]), 0, |_| true, true),
+        Source::Direct
+    );
+    // Any track but the default is the stream: a browser does not switch a
+    // file's tracks.
+    assert_eq!(
+        choose_source(&tracks(&["aac", "aac"]), 1, chrome, true),
+        Source::Stream
+    );
     // Without stream support the file plays as before.
-    let mi = media("mkv", "h264", &["dts"]);
-    assert_eq!(choose_source(Some(&mi), 0, chrome, false), Source::Direct);
+    assert_eq!(
+        choose_source(&tracks(&["dts"]), 0, chrome, false),
+        Source::Direct
+    );
+}
+
+/// Serenity (Dylan, 2026-12-22): DTS 5.1 first (the film), two AC-3 stereo
+/// director commentaries after, none titled or flagged. A player that skips
+/// to the first track it can play gives the commentary. The default track
+/// is the film's; it is not playable here, so the stream plays it, even
+/// though a later track is.
+#[wasm_bindgen_test]
+fn a_dts_film_with_playable_commentaries_streams_its_own_track() {
+    let serenity = vec![
+        Track {
+            codec: "dts".into(),
+            channels: Some(6),
+            ..Track::default()
+        },
+        Track {
+            codec: "ac3".into(),
+            channels: Some(2),
+            ..Track::default()
+        },
+        Track {
+            codec: "ac3".into(),
+            channels: Some(2),
+            ..Track::default()
+        },
+    ];
+    assert_eq!(default_track(&serenity), 0);
+    assert_eq!(choose_source(&serenity, 0, chrome, true), Source::Stream);
+    // Even where AC-3 plays (Safari), the film's DTS does not: stream.
+    let safari = |m: &str| !m.contains("dts");
+    assert_eq!(choose_source(&serenity, 0, safari, true), Source::Stream);
+    // A file that flags its second track plays that one.
+    let mut flagged = serenity.clone();
+    flagged[1].default = true;
+    assert_eq!(default_track(&flagged), 1);
+    assert_eq!(choose_source(&flagged, 1, safari, true), Source::Direct);
+    assert_eq!(choose_source(&flagged, 0, safari, true), Source::Stream);
 }
 
 #[wasm_bindgen_test]
@@ -1724,18 +1765,38 @@ fn the_stream_verdict_ignores_the_container_and_the_audio() {
     ));
 }
 
+/// The picker names a commentary: title and language when stated, the
+/// codec and channel layout, and which track is the default.
 #[wasm_bindgen_test]
-fn audio_tracks_are_labelled_by_number_language_codec_and_channels() {
-    let mut mi = media("mkv", "h264", &["ac3", "aac"]);
-    mi.audio_tracks[0].channels = Some(6);
-    mi.audio_languages = vec!["eng".into()];
+fn audio_tracks_are_labelled_so_a_commentary_is_recognisable() {
+    let list = vec![
+        Track {
+            codec: "dts".into(),
+            channels: Some(6),
+            language: Some("eng".into()),
+            ..Track::default()
+        },
+        Track {
+            codec: "ac3".into(),
+            channels: Some(2),
+            language: Some("eng".into()),
+            title: Some("Commentary by the director".into()),
+            ..Track::default()
+        },
+    ];
     assert_eq!(
-        audio_track_labels(&mi),
+        audio_track_labels(&list),
         vec![
-            "1 · eng · ac3 5.1".to_string(),
-            "2 · aac stereo".to_string()
+            "1 · eng · dts 5.1 · default".to_string(),
+            "2 · Commentary by the director · eng · ac3 stereo".to_string()
         ]
     );
+    // From the scan: languages by position, no titles.
+    let mut mi = media("mkv", "h264", &["ac3", "aac"]);
+    mi.audio_languages = vec!["fre".into()];
+    let t = tracks_from_media_info(Some(&mi));
+    assert_eq!(t[0].language.as_deref(), Some("fre"));
+    assert_eq!(audio_track_labels(&t)[1], "2 · aac stereo");
 }
 
 #[wasm_bindgen_test]

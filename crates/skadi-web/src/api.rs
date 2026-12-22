@@ -3774,6 +3774,35 @@ pub fn stream_playlist_url(video_path: &str, audio: usize, session: &str) -> Str
     }
 }
 
+/// One audio track as `GET …/audio-tracks` lists it (SKADI-T-0811).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct AudioTrackInfo {
+    pub index: usize,
+    #[serde(default)]
+    pub codec: String,
+    #[serde(default)]
+    pub channels: Option<u32>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub default: bool,
+}
+
+/// The audio tracks of the video at `video_path`, from the file itself:
+/// with titles and the default flag, which the scan does not record. `None`
+/// on any failure (an older server, the stream off): the player then uses
+/// the scan's list.
+pub async fn audio_tracks(video_path: &str) -> Option<Vec<AudioTrackInfo>> {
+    let url = format!("{}/audio-tracks", video_path.trim_end_matches("/video"));
+    let resp = get(&url).ok()?.send().await.ok()?;
+    if !resp.ok() {
+        return None;
+    }
+    resp.json().await.ok()
+}
+
 /// `POST …/stream/{session}/end` for that video, without the key.
 pub fn stream_end_path(video_path: &str, session: &str) -> String {
     format!(

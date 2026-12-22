@@ -13,8 +13,10 @@
 //! simply goes black, or plays picture with no sound, is worse than a
 //! sentence.
 //!
-//! Since SKADI-T-0812 a file whose first audio track this browser cannot
-//! decode (AC3, DTS, TrueHD in Chrome and Firefox) plays from the server's
+//! Since SKADI-T-0812 a file whose default audio track (flagged, else the
+//! first; never the first one the browser could decode, which can be a
+//! commentary) this browser cannot decode (AC3, DTS, TrueHD in Chrome and
+//! Firefox) plays from the server's
 //! HLS stream instead (SKADI-T-0811): the video copied, the audio converted
 //! to stereo AAC. hls.js plays it where the browser has no native HLS; it is
 //! vendored and loaded only then. The verdict for the stream checks the
@@ -152,28 +154,63 @@ pub enum Source {
 /// `canPlayType` of an HLS playlist: Safari plays one natively.
 pub const HLS_MIME: &str = "application/vnd.apple.mpegurl";
 
-/// Whether this browser decodes audio track `track` of the file itself. A
-/// file not scanned, or a track the scan did not list, is taken to: the
-/// player then plays it as it always did.
-pub fn track_decodes(
-    mi: Option<&api::MediaInfo>,
-    track: usize,
-    can: impl Fn(&str) -> bool,
-) -> bool {
-    let Some(mi) = mi else { return true };
-    match mi.audio_codecs().get(track) {
-        Some(codec) => audio_mime(codec).is_some_and(can),
-        None => true,
+/// One audio track as the player sees it (SKADI-T-0812): from the server's
+/// `…/audio-tracks` (with title and default flag), or else from the scanned
+/// media info (codec and channels only).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Track {
+    pub codec: String,
+    pub channels: Option<u32>,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    /// The file flags it as the default track.
+    pub default: bool,
+}
+
+/// The tracks the scan recorded, for a server that does not list them.
+pub fn tracks_from_media_info(mi: Option<&api::MediaInfo>) -> Vec<Track> {
+    let Some(mi) = mi else { return Vec::new() };
+    let src: Vec<&api::MediaAudio> = if mi.audio_tracks.is_empty() {
+        mi.audio.iter().collect()
+    } else {
+        mi.audio_tracks.iter().collect()
+    };
+    src.into_iter()
+        .enumerate()
+        .map(|(i, a)| Track {
+            codec: a.codec.clone().unwrap_or_default().to_ascii_lowercase(),
+            channels: a.channels,
+            language: mi.audio_languages.get(i).filter(|l| !l.is_empty()).cloned(),
+            title: None,
+            default: false,
+        })
+        .collect()
+}
+
+/// The track the file means to be played: the one it flags as default, else
+/// the first. Never the first one the browser could decode: in a film with
+/// DTS first and commentaries after, that is a commentary (Serenity,
+/// 2026-12-22).
+pub fn default_track(tracks: &[Track]) -> usize {
+    tracks.iter().position(|t| t.default).unwrap_or(0)
+}
+
+/// Whether this browser decodes `track` itself. A track not listed (no scan,
+/// no audio) is taken to: the player then plays the file as it always did.
+pub fn track_decodes(tracks: &[Track], track: usize, can: impl Fn(&str) -> bool) -> bool {
+    match tracks.get(track) {
+        Some(t) if !t.codec.is_empty() => audio_mime(&t.codec).is_some_and(can),
+        _ => true,
     }
 }
 
-/// How to play audio track `track` (SKADI-T-0812): the file as it is when the
-/// browser decodes that track, else the AAC stream when the browser can play
-/// one (`stream_ok`). The first track is the one the browser plays from the
-/// file; any other track needs the stream, since browsers do not switch the
-/// tracks of a file.
+/// How to play audio track `track` (SKADI-T-0812): the file as it is only
+/// when `track` is the file's default track and the browser decodes it,
+/// since that is the track a browser plays from the file. Any other case is
+/// the AAC stream, when the browser can play one (`stream_ok`). A playable
+/// later track does not count: it can be a commentary.
 pub fn choose_source(
-    mi: Option<&api::MediaInfo>,
+    tracks: &[Track],
     track: usize,
     can: impl Fn(&str) -> bool,
     stream_ok: bool,
@@ -181,7 +218,7 @@ pub fn choose_source(
     if !stream_ok {
         return Source::Direct;
     }
-    if track == 0 && track_decodes(mi, 0, can) {
+    if track == default_track(tracks) && track_decodes(tracks, track, can) {
         Source::Direct
     } else {
         Source::Stream
@@ -212,10 +249,12 @@ pub fn stream_playability(mi: Option<&api::MediaInfo>, can: impl Fn(&str) -> boo
     Playability::Ok
 }
 
-/// A label per audio track, for the audio choice: number, language when
-/// stated, codec and channels (`2 · fre · ac3 5.1`).
-pub fn audio_track_labels(mi: &api::MediaInfo) -> Vec<String> {
-    let channels = |n: Option<u32>| match n {
+/// A label per audio track, for the audio choice: number, title and
+/// language when the file states them, codec and channel layout, and
+/// "default" for the file's default (`1 · eng · dts 5.1 · default`,
+/// `2 · Commentary · ac3 stereo`), so a commentary is recognisable.
+pub fn audio_track_labels(tracks: &[Track]) -> Vec<String> {
+    let layout = |n: Option<u32>| match n {
         Some(1) => " mono".to_string(),
         Some(2) => " stereo".to_string(),
         Some(6) => " 5.1".to_string(),
@@ -223,29 +262,21 @@ pub fn audio_track_labels(mi: &api::MediaInfo) -> Vec<String> {
         Some(n) => format!(" {n}ch"),
         None => String::new(),
     };
-    let tracks: Vec<(String, Option<u32>)> = if mi.audio_tracks.is_empty() {
-        mi.audio
-            .iter()
-            .map(|a| (a.codec.clone().unwrap_or_default(), a.channels))
-            .collect()
-    } else {
-        mi.audio_tracks
-            .iter()
-            .map(|a| (a.codec.clone().unwrap_or_default(), a.channels))
-            .collect()
-    };
+    let def = default_track(tracks);
     tracks
-        .into_iter()
+        .iter()
         .enumerate()
-        .map(|(i, (codec, ch))| {
-            let mut l = format!("{}", i + 1);
-            if let Some(lang) = mi.audio_languages.get(i).filter(|l| !l.is_empty()) {
-                l.push_str(&format!(" · {lang}"));
+        .map(|(i, t)| {
+            let mut parts = vec![(i + 1).to_string()];
+            parts.extend(t.title.clone().filter(|x| !x.trim().is_empty()));
+            parts.extend(t.language.clone().filter(|x| !x.is_empty()));
+            if !t.codec.is_empty() {
+                parts.push(format!("{}{}", t.codec, layout(t.channels)));
             }
-            if !codec.is_empty() {
-                l.push_str(&format!(" · {codec}{}", channels(ch)));
+            if i == def && tracks.len() > 1 {
+                parts.push("default".into());
             }
-            l
+            parts.join(" · ")
         })
         .collect()
 }
@@ -549,15 +580,45 @@ fn Watch(item: WatchItem) -> impl IntoView {
     // its audio (SKADI-T-0812). Decided from the recorded codec and the
     // browser's own answers, never its name.
     let stream_ok = stream_supported();
-    let first = choose_source(item.media_info.as_ref(), 0, browser_can_play, stream_ok);
-    let verdict = match first {
-        Source::Direct => playability(item.media_info.as_ref(), browser_can_play),
-        Source::Stream => stream_playability(item.media_info.as_ref(), browser_can_play),
-    };
-    let note = match &verdict {
-        Playability::Ok => None,
-        Playability::Warn(m) => Some((token::GOLD, m.clone())),
-        Playability::Blocked(m) => Some((token::BAD, m.clone())),
+    // The file's audio tracks: from the file (titles, the default flag),
+    // else the scan's list. Nothing plays until they are known.
+    let tracks = RwSignal::new(None::<Vec<Track>>);
+    {
+        let (vp, mi) = (item.video_path.clone(), item.media_info.clone());
+        spawn_local(async move {
+            let listed: Vec<Track> = api::audio_tracks(&vp)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| Track {
+                    codec: t.codec.to_ascii_lowercase(),
+                    channels: t.channels,
+                    language: t.language,
+                    title: t.title,
+                    default: t.default,
+                })
+                .collect();
+            let list = if listed.is_empty() {
+                tracks_from_media_info(mi.as_ref())
+            } else {
+                listed
+            };
+            tracks.try_set(Some(list));
+        });
+    }
+    let verdict_mi = item.media_info.clone();
+    let note = move || {
+        let list = tracks.get()?;
+        let first = choose_source(&list, default_track(&list), browser_can_play, stream_ok);
+        let verdict = match first {
+            Source::Direct => playability(verdict_mi.as_ref(), browser_can_play),
+            Source::Stream => stream_playability(verdict_mi.as_ref(), browser_can_play),
+        };
+        match verdict {
+            Playability::Ok => None,
+            Playability::Warn(m) => Some((token::GOLD, m)),
+            Playability::Blocked(m) => Some((token::BAD, m)),
+        }
     };
     let video = NodeRef::<leptos::html::Video>::new();
     // The stream's state: one session per player, the running hls.js, the
@@ -587,8 +648,9 @@ fn Watch(item: WatchItem) -> impl IntoView {
         }
         pending_seek.set_value(at);
         stream_error.set(None);
-        let src =
-            media_info.with_value(|mi| choose_source(mi.as_ref(), t, browser_can_play, stream_ok));
+        let src = tracks.with_untracked(|l| {
+            choose_source(l.as_deref().unwrap_or(&[]), t, browser_can_play, stream_ok)
+        });
         is_stream.set(src == Source::Stream);
         if src == Source::Direct {
             v.set_src(&direct_src.get_value());
@@ -632,12 +694,16 @@ fn Watch(item: WatchItem) -> impl IntoView {
             }
         });
     };
-    // Start once the element exists.
+    // Start once the element exists and the tracks are known, on the
+    // file's default track.
     let started = StoredValue::new(false);
     Effect::new(move |_| {
+        let Some(list) = tracks.get() else { return };
         if video.get().is_some() && !started.get_value() {
             started.set_value(true);
-            start(0, None);
+            let d = default_track(&list);
+            track.set(d.to_string());
+            start(d, None);
         }
     });
     // Leaving the player (another page, the next episode) ends the stream
@@ -709,11 +775,6 @@ fn Watch(item: WatchItem) -> impl IntoView {
     };
     // The audio choice: shown when the file has more than one track. A
     // change restarts the video on that track at the current time.
-    let track_labels = item
-        .media_info
-        .as_ref()
-        .map(audio_track_labels)
-        .unwrap_or_default();
     let on_track = Callback::new(move |v: String| {
         let t: usize = v.parse().unwrap_or(0);
         let at = video.get_untracked().map(|el| el.current_time());
@@ -813,7 +874,7 @@ fn Watch(item: WatchItem) -> impl IntoView {
                     })}
                 </span>
             </div>
-            {note.map(|(color, m)| view! { <Alert color=color class:watch-note=true>{m}</Alert> })}
+            {move || note().map(|(color, m)| view! { <Alert color=color class:watch-note=true>{m}</Alert> })}
             {move || stream_error.get().map(|m| view! { <Alert color=token::BAD class:watch-note=true>{m}</Alert> })}
             // `src` is set by `start`: the file, or the stream (SKADI-T-0812).
             <video
@@ -869,18 +930,21 @@ fn Watch(item: WatchItem) -> impl IntoView {
                     </div>
                 }
             })}
-            {(track_labels.len() > 1).then(|| {
-                let pairs: Vec<(String, String)> = track_labels
-                    .iter()
+            {move || {
+                let labels = audio_track_labels(&tracks.get().unwrap_or_default());
+                (labels.len() > 1).then(|| {
+                let pairs: Vec<(String, String)> = labels
+                    .into_iter()
                     .enumerate()
-                    .map(|(i, l)| (i.to_string(), l.clone()))
+                    .map(|(i, l)| (i.to_string(), l))
                     .collect();
                 view! {
                     <div class="watch-subs watch-audio">
                         <Select label="Audio" option_pairs=pairs value=track on_change=on_track/>
                     </div>
                 }
-            })}
+                })
+            }}
             {meta.map(|m| view! { <p class="watch-meta mono">{m}</p> })}
         </div>
     }

@@ -88,8 +88,24 @@ function film(codecs: string[], secs = SEG_SECS * SEGMENTS) {
 type Seen = { playlists: URL[]; segments: number[]; ends: string[]; files: number };
 
 /** Answer the film's API in the browser and note what the player asks. */
-async function mockFilm(page: Page, codecs: string[], segments = SEGMENTS): Promise<Seen> {
+type Listed = { codec: string; channels: number; title?: string; language?: string; default?: boolean }[];
+
+async function mockFilm(
+  page: Page,
+  codecs: string[],
+  segments = SEGMENTS,
+  listed: Listed | null = null,
+): Promise<Seen> {
   const seen: Seen = { playlists: [], segments: [], ends: [], files: 0 };
+  // `…/audio-tracks` (SKADI-T-0811): the file's own list, or absent (an
+  // older server), when the player uses the scan's.
+  await page.route(/\/editions\/e1\/audio-tracks$/, (r) =>
+    listed
+      ? r.fulfill({
+          json: listed.map((t, index) => ({ index, title: null, language: null, default: false, ...t })),
+        })
+      : r.fulfill({ status: 404, json: { error: "not_found", message: "no" } }),
+  );
   await page.route(/\/api\/v1\/movies\/m1$/, (r) => r.fulfill({ json: film(codecs, segments * SEG_SECS) }));
   await page.route(/\/editions\/e1\/subtitles(\?.*)?$/, (r) => r.fulfill({ json: [] }));
   await page.route(/\/editions\/e1\/stream\.m3u8/, (r) => {
@@ -205,6 +221,46 @@ test.describe("SKADI-T-0812 the AAC stream in the web player", () => {
     const [first, second] = seen.playlists;
     expect(second.searchParams.get("audio")).toBe("1");
     expect(second.searchParams.get("session"), "one session per player").toBe(first.searchParams.get("session"));
+  });
+
+  // Serenity (Dylan, 2026-12-22): DTS 5.1 first (the film), two AC-3 stereo
+  // commentaries after, none titled. The player must stream the film's own
+  // track, not fall to the first one the browser can play.
+  test("a DTS film with playable AC-3 commentaries streams the film's track", async ({ page }) => {
+    const listed = [
+      { codec: "dts", channels: 6 },
+      { codec: "ac3", channels: 2 },
+      { codec: "ac3", channels: 2 },
+    ];
+    const seen = await mockFilm(page, ["dts", "ac3", "ac3"], SEGMENTS, listed);
+    await openPlayer(page);
+    await expect(page.locator("video.watch-video")).toHaveAttribute("data-source", "stream");
+    await expect.poll(() => seen.playlists.length).toBeGreaterThan(0);
+    expect(seen.playlists[0].searchParams.get("audio"), "the film's track").toBe("0");
+    const select = page.locator(".watch-audio select");
+    await expect(select).toHaveValue("0");
+    await expect(select.locator("option")).toHaveText([
+      "1 · dts 5.1 · default",
+      "2 · ac3 stereo",
+      "3 · ac3 stereo",
+    ]);
+  });
+
+  test("the track picker names a commentary and the file's default track plays", async ({ page }) => {
+    const listed = [
+      { codec: "ac3", channels: 2, title: "Commentary", language: "eng" },
+      { codec: "dts", channels: 6, language: "eng", default: true },
+    ];
+    const seen = await mockFilm(page, ["ac3", "dts"], SEGMENTS, listed);
+    await openPlayer(page);
+    await expect.poll(() => seen.playlists.length).toBeGreaterThan(0);
+    expect(seen.playlists[0].searchParams.get("audio"), "the flagged track").toBe("1");
+    const select = page.locator(".watch-audio select");
+    await expect(select).toHaveValue("1");
+    await expect(select.locator("option")).toHaveText([
+      "1 · Commentary · eng · ac3 stereo",
+      "2 · eng · dts 5.1 · default",
+    ]);
   });
 
   test("leaving the player ends the stream session", async ({ page }) => {

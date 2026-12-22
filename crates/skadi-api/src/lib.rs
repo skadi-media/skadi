@@ -27,6 +27,7 @@ pub mod events;
 pub mod fs;
 pub mod health;
 pub mod health_checks;
+pub mod hls;
 pub mod household;
 pub mod http_module;
 pub mod import_lists;

@@ -1210,7 +1210,7 @@ pub fn ActivityPage() -> impl IntoView {
         <crate::subnav::SubNav/>
         <div class="page-head">
             <div>
-                <h2 class="page-title">"Activity"</h2>
+                <h2 class="page-title">"Running"</h2>
                 <p class="page-sub mono">
                     {move || format!("{} in flight", runs.get().len())}
                 </p>

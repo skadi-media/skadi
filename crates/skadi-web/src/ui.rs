@@ -153,3 +153,71 @@ pub fn poster_sources(
     let fallback = provider_url.filter(|u| !u.is_empty());
     (src, fallback)
 }
+
+/// The name of the page at `path`, for the document title (SKADI-T-0818).
+/// A detail page starts with the name of its library and takes the name of
+/// its item when the item loads ([`set_page_title`]). `None`: a path with no
+/// page.
+#[must_use]
+pub fn route_title(path: &str) -> Option<&'static str> {
+    let path = path
+        .strip_suffix('/')
+        .filter(|p| !p.is_empty())
+        .unwrap_or(path);
+    let under = |root: &str| {
+        path == root
+            || path
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    Some(match path {
+        "/" => "Overview",
+        "/new" => "New",
+        "/activity" => "Activity",
+        "/wanted" => "Wanted",
+        "/upload" => "Upload",
+        "/add" => "Add media",
+        "/setup" => "Setup",
+        "/players" => "Players",
+        "/listen" => "On this device",
+        "/indexers" => "Indexers",
+        "/downloaders" => "Downloads",
+        "/config" => "Library settings",
+        "/household" => "Household",
+        "/naming" => "Naming",
+        "/importlists" => "Import lists",
+        "/system" => "System",
+        "/library-details" => "Library details",
+        "/preferences" => "Settings",
+        "/movies/import" => "Library import",
+        "/movies/config" => "Movies settings",
+        "/tv/import" => "TV import",
+        "/audiobooks/import" => "Audiobook import",
+        "/audiobooks/config" => "Audiobooks settings",
+        "/audiobooks/discover" => "Discover",
+        _ if under("/movies") => "Movies",
+        _ if under("/tv") => "TV",
+        _ if under("/audiobooks") => "Audiobooks",
+        _ if under("/listen") => "Listen",
+        _ if under("/watch") => "Watch",
+        _ => return None,
+    })
+}
+
+/// The document title for a page called `name`: "Movies – Skadi". An empty
+/// name gives "Skadi".
+#[must_use]
+pub fn document_title(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        "Skadi".to_string()
+    } else {
+        format!("{name} \u{2013} Skadi")
+    }
+}
+
+/// Set the document title to the page called `name` (SKADI-T-0818), so the
+/// browser's tabs and history tell the pages apart.
+pub fn set_page_title(name: &str) {
+    document().set_title(&document_title(name));
+}

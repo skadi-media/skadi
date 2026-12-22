@@ -1045,11 +1045,19 @@ fn cover_tile(b: api::Book) -> AnyView {
 fn cover_tile_in(b: api::Book, sel: Option<Selection>) -> AnyView {
     let id = b.id.clone();
     // Open the full-page detail (the drawer was dropped).
+    // A real link (SKADI-T-0818): the browser opens it in a new tab, shows
+    // its address and copies it. The router takes a plain click. In select
+    // mode the click toggles the tile and does not navigate.
+    let href = format!("/audiobooks/{id}");
     let nav = use_navigate();
-    let open = move || match sel {
-        Some(s) if s.mode.get_untracked() => s.toggle(&id),
-        _ => nav(&format!("/audiobooks/{id}"), Default::default()),
+    let toggle_if_selecting = move || match sel {
+        Some(s) if s.mode.get_untracked() => {
+            s.toggle(&id);
+            true
+        }
+        _ => false,
     };
+    let space_href = href.clone();
     let base = if b.monitored {
         "poster-tile book"
     } else {
@@ -1077,19 +1085,28 @@ fn cover_tile_in(b: api::Book, sel: Option<Selection>) -> AnyView {
     let tile_id = b.id.clone();
 
     view! {
-        <div
+        <a
             class=class
-            tabindex="0"
+            href=href
             role=tile_role(sel)
             aria-checked=tile_checked(sel, tile_id)
             aria-label=label
             on:click={
-                let open = open.clone();
-                move |_| open()
+                let toggle = toggle_if_selecting.clone();
+                move |ev| {
+                    if toggle() {
+                        ev.prevent_default();
+                    }
+                }
             }
             on:keydown=move |ev| {
-                if crate::a11y::activates(&ev) {
-                    open();
+                // Enter is the link's own key. Space is kept from the tile
+                // this was (SKADI-T-0700).
+                if ev.key() == " " && crate::a11y::activates(&ev) {
+                    ev.prevent_default();
+                    if !toggle_if_selecting() {
+                        nav(&space_href, Default::default());
+                    }
                 }
             }
         >
@@ -1104,7 +1121,7 @@ fn cover_tile_in(b: api::Book, sel: Option<Selection>) -> AnyView {
                     <span class="tile-title">{title}</span>
                     <span class="tile-sub mono">{byline}</span>
             </div>
-        </div>
+        </a>
     }
     .into_any()
 }
@@ -1412,6 +1429,12 @@ pub fn AudiobookDiscoverPage() -> impl IntoView {
 pub fn BookDetailPage() -> impl IntoView {
     let params = use_params_map();
     let book = RwSignal::new(None::<api::Book>);
+    // The book's name in the browser tab (SKADI-T-0818).
+    Effect::new(move |_| {
+        if let Some(title) = book.with(|b| b.as_ref().map(|b| b.title.clone())) {
+            crate::ui::set_page_title(&title);
+        }
+    });
     let acquire_status = RwSignal::new(HashMap::<String, Result<String, String>>::new());
     // Per-file on-disk location (folder + size/count), fetched lazily for imported
     // files and cached by file id (SKADI-T-0147).
@@ -1819,6 +1842,12 @@ pub fn AuthorDetailPage() -> impl IntoView {
     let params = use_params_map();
     let author = RwSignal::new(None::<api::Author>);
     let books = RwSignal::new(Vec::<api::Book>::new());
+    // The author's name in the browser tab (SKADI-T-0818).
+    Effect::new(move |_| {
+        if let Some(name) = author.with(|a| a.as_ref().map(|a| a.name.clone())) {
+            crate::ui::set_page_title(&name);
+        }
+    });
     // The author's full body of work (owned + unowned) from the known-works store.
     let works = RwSignal::new(Vec::<api::Work>::new());
     // Whether an author-scope watcher is active (acquire the whole catalog).

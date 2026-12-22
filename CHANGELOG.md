@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Web: a library tile is a real link. It opens in a new tab, shows its address on hover, and its link can be copied. Each page has its own browser title ("Movies – Skadi", or the name of the film, show, book or author). The Activity page's heading is "Running" and the New page's heading is "New", so a page's name shows once and matches the sidebar (SKADI-T-0818).
+
 ## [0.2.8] - 2026-12-21
 
 ### Added

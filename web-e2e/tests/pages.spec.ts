@@ -310,6 +310,52 @@ test("a slow load shows a skeleton; a failed one offers a Retry that works", asy
   await expect(page.locator(".poster-tile").first()).toBeVisible();
 });
 
+// SKADI-T-0818: the browser's own navigation works on the library pages.
+test("a library tile is a real link, and each page has its own title", async ({ page, request, context }) => {
+  await steps.givenDomainEnabled(request, "movies");
+  await steps.givenMovieAdded(request, 603, LIBRARY);
+  await page.goto("/movies");
+  const tile = page.locator(".poster-tile").first();
+  await expect(tile).toBeVisible();
+  await expect(page).toHaveTitle("Movies \u2013 Skadi");
+
+  // An anchor with the address of the detail page: hover shows it, and the
+  // browser can open it in a new tab.
+  expect(await tile.evaluate((el) => el.tagName)).toBe("A");
+  const href = await tile.getAttribute("href");
+  expect(href).toMatch(/^\/movies\/[0-9a-f-]+$/);
+  const [tab] = await Promise.all([
+    context.waitForEvent("page"),
+    tile.click({ modifiers: [process.platform === "darwin" ? "Meta" : "Control"] }),
+  ]);
+  // The new tab starts on about:blank; wait for the address it was sent to.
+  await tab.waitForURL((u) => u.pathname === href);
+  await tab.close();
+  await expect(page).toHaveURL(/\/movies$/);
+
+  // A plain click stays in the app, and the tab takes the film's name.
+  await tile.click();
+  await expect(page).toHaveURL(/\/movies\/[0-9a-f-]+$/);
+  await expect(page).toHaveTitle("The Matrix \u2013 Skadi");
+
+  // In select mode a click selects the tile and does not navigate.
+  await page.goto("/movies");
+  await page.getByRole("button", { name: "Select", exact: true }).click();
+  await page.locator(".poster-tile").first().click();
+  await expect(page).toHaveURL(/\/movies$/);
+  await expect(page.locator(".poster-tile").first()).toHaveAttribute("aria-checked", "true");
+});
+
+test("Activity shows its name once, and New is called New", async ({ page }) => {
+  await page.goto("/activity");
+  await expect(page.getByRole("heading", { name: "Running", exact: true })).toBeVisible();
+  await expect(page.locator("#main").getByText("Activity", { exact: true })).toHaveCount(1);
+  await expect(page).toHaveTitle("Activity \u2013 Skadi");
+  await page.goto("/new");
+  await expect(page.getByRole("heading", { name: "New", exact: true })).toBeVisible();
+  await expect(page).toHaveTitle("New \u2013 Skadi");
+});
+
 test("an indexer card says when it was last tested", async ({ page, request }) => {
   const name = uniq("lasttest");
   await steps.givenTorznabIndexer(request, name);

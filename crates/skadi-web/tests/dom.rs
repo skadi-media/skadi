@@ -305,8 +305,10 @@ fn new_imports_page_renders_its_filter_offline() {
     let _handle = mount_to(host.clone(), || {
         view! { <Router><skadi_web::new_imports::NewImportsPage/></Router> }
     });
+    // The heading is the sidebar's word, "New" (SKADI-T-0818).
+    let heading = host.query_selector("h1, h2").unwrap().expect("a heading");
+    assert_eq!(heading.text_content().unwrap().trim(), "New");
     let text = host.text_content().unwrap();
-    assert!(text.contains("New imports"));
     assert!(text.contains("Media"));
     let options = host.query_selector_all("select option").unwrap();
     assert_eq!(options.length(), 4, "All, Movies, TV, Audiobooks");

@@ -1000,6 +1000,8 @@ pub fn AudiobooksPage() -> impl IntoView {
                             value=org_label/>
                     </div>
                 }
+                select=sel
+                can_select=Signal::derive(move || is_admin_view() && organize.get() == "none")
                 // Reactive inside: the slot renders once, and the role (and the
                 // organize mode) resolve later.
                 bulk=move || view! { {move || (is_admin_view() && organize.get() == "none").then(|| view! {

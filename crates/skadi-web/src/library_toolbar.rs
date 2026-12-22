@@ -1,8 +1,9 @@
 //! The toolbar over each library wall — Movies, TV and Audiobooks
-//! (SKADI-T-0695): status chips with live counts, an optional facet row
-//! (genres, "Organize by"), a sort control and the free-text filter. A
-//! `bulk` slot at the end of the toolbar is for the selection bar of
-//! SKADI-T-0696.
+//! (SKADI-T-0695). One row, the same order on each wall (SKADI-T-0820):
+//! status chips with live counts, the Genre menu and its chip, an optional
+//! facet ("Organize by"), then the sort, the free-text filter and "Select".
+//! The row stays under the header while the wall scrolls. A `bulk` slot
+//! under the row is for the selection bar of SKADI-T-0696.
 //!
 //! The order is applied in the page, not in the API. Each wall loads its
 //! whole library in one request (`GET /movies`, `GET /series?view=summary`,
@@ -17,10 +18,11 @@
 
 use std::cmp::Ordering;
 
-use aurora_leptos::components::{Button, Select, TextInput};
+use aurora_leptos::components::{Button, Menu, MenuItem, Select, TextInput};
 use leptos::prelude::*;
 
 use crate::api;
+use crate::library_select::Selection;
 use crate::sorting::key_or_raw;
 use crate::ui::{FilterChip, mirror};
 
@@ -431,9 +433,15 @@ pub fn stored_sort(storage_key: &str, allowed: &[SortKey]) -> RwSignal<SortState
 /// and sorting itself (with [`chip_matches`] and [`sort_items`]); the
 /// toolbar only shows the controls and writes the sort to `storage_key`.
 ///
-/// Slots:
-/// - `facets`: a second row of chips (genres, "Organize by"), between the
-///   status chips and the sort control.
+/// Slots and options:
+/// - `genres` and `genre`: the genres the wall's items carry, most common
+///   first, and the one picked. The toolbar shows a "Genre" menu, and the
+///   picked genre as one chip that removes it (SKADI-T-0820). No menu while
+///   the list is empty.
+/// - `facets`: more controls after the genre ("Organize by").
+/// - `select` and `can_select`: the wall's selection. The toolbar shows
+///   "Select" at the end of the row while select mode is off and
+///   `can_select` is true.
 /// - `bulk`: the selection bar of SKADI-T-0696. It renders as the last row
 ///   of the toolbar (`.lib-toolbar-bulk`, full width, under the controls),
 ///   so a bulk bar sits with the filter it acts under.
@@ -450,7 +458,11 @@ pub fn LibraryToolbar(
     sort: RwSignal<SortState>,
     sort_keys: &'static [SortKey],
     storage_key: &'static str,
+    #[prop(optional, into)] genres: Option<Signal<Vec<(String, usize)>>>,
+    #[prop(optional)] genre: Option<RwSignal<Option<String>>>,
     #[prop(optional, into)] facets: Option<ViewFn>,
+    #[prop(optional)] select: Option<Selection>,
+    #[prop(optional, into)] can_select: MaybeProp<bool>,
     #[prop(optional, into)] bulk: Option<ViewFn>,
     #[prop(optional, into)] sort_hidden: MaybeProp<bool>,
 ) -> impl IntoView {
@@ -473,32 +485,79 @@ pub fn LibraryToolbar(
         .map(|&k| (k.key().to_string(), k.label().to_string()))
         .collect::<Vec<_>>();
     let sort_value = mirror(move || sort.get().key.key().to_string());
+    // The Genre menu, and the picked genre as one chip that removes it.
+    let genre_ui = genres.zip(genre).map(|(list, picked)| {
+        view! {
+            <div
+                class="lib-genre"
+                style:display=move || if list.with(Vec::is_empty) { "none" } else { "" }
+            >
+                <Menu label="Genre">
+                    {move || list.get().into_iter().map(|(name, n)| {
+                        let pick = name.clone();
+                        view! {
+                            <MenuItem on_click=Callback::new(move |()| picked.set(Some(pick.clone())))>
+                                {name}
+                                <span class="lib-genre-n mono">{n}</span>
+                            </MenuItem>
+                        }
+                    }).collect_view()}
+                </Menu>
+                {move || picked.get().map(|g| view! {
+                    <button
+                        type="button"
+                        class="cl-chip filter-chip cl-chip--active active lib-genre-chip"
+                        aria-pressed="true"
+                        aria-label=format!("{g}: remove the genre filter")
+                        on:click=move |_| picked.set(None)
+                    >
+                        {g.clone()}
+                        <span aria-hidden="true">" ×"</span>
+                    </button>
+                })}
+            </div>
+        }
+    });
+    let select_ui = select.map(|sel| {
+        view! {
+            {move || (can_select.get().unwrap_or(false) && !sel.mode.get()).then(|| view! {
+                <Button variant="default" class:bulk-toggle=true
+                    on_click=Callback::new(move |()| sel.mode.set(true))>"Select"</Button>
+            })}
+        }
+    });
     view! {
         <div class="filter-bar lib-toolbar">
             <div class="lib-toolbar-row">
-                <div class="filter-chips">{chip_views}</div>
-                {facets.map(|f| f.run())}
-                <div
-                    class="lib-sort"
-                    style:display=move || if sort_hidden.get().unwrap_or(false) { "none" } else { "" }
-                >
-                    <span class="org-label mono" aria-hidden="true">"Sort"</span>
-                    <Select aria_label="Sort by" option_pairs=options value=sort_value
-                        on_change=Callback::new(move |v: String| {
-                            if let Some(k) = SortKey::from_key(&v) {
-                                set_sort(sort.get_untracked().picked(k));
-                            }
-                        })/>
-                    <Button variant="default" class:lib-sort-dir=true
-                        attr:title=move || sort.get().direction_label()
-                        attr:aria-label=move || sort.get().direction_label()
-                        on_click=Callback::new(move |()| set_sort(sort.get_untracked().flipped()))
-                    >
-                        {move || sort.get().arrow()}
-                    </Button>
+                <div class="lib-toolbar-filters">
+                    <div class="filter-chips">{chip_views}</div>
+                    {genre_ui}
+                    {facets.map(|f| f.run())}
                 </div>
-                <div class="lib-filter">
-                    <TextInput value=text placeholder=placeholder aria_label=placeholder/>
+                <div class="lib-toolbar-tools">
+                    <div
+                        class="lib-sort"
+                        style:display=move || if sort_hidden.get().unwrap_or(false) { "none" } else { "" }
+                    >
+                        <span class="org-label mono" aria-hidden="true">"Sort"</span>
+                        <Select aria_label="Sort by" option_pairs=options value=sort_value
+                            on_change=Callback::new(move |v: String| {
+                                if let Some(k) = SortKey::from_key(&v) {
+                                    set_sort(sort.get_untracked().picked(k));
+                                }
+                            })/>
+                        <Button variant="default" class:lib-sort-dir=true
+                            attr:title=move || sort.get().direction_label()
+                            attr:aria-label=move || sort.get().direction_label()
+                            on_click=Callback::new(move |()| set_sort(sort.get_untracked().flipped()))
+                        >
+                            {move || sort.get().arrow()}
+                        </Button>
+                    </div>
+                    <div class="lib-filter">
+                        <TextInput value=text placeholder=placeholder aria_label=placeholder/>
+                    </div>
+                    {select_ui}
                 </div>
             </div>
             {bulk.map(|b| view! { <div class="lib-toolbar-bulk">{b.run()}</div> })}

@@ -863,7 +863,9 @@ fn mount_bulk_bar(
 async fn bulk_bar_select_all_takes_the_wall_and_clears_again() {
     let (host, sel, _done, _h) = mount_bulk_bar(&["c", "a", "b"]);
     assert_eq!(buttons_with_text(&host, "Monitor"), 0, "off until Select");
-    button_with_text(&host, "Select").click();
+    // "Select" is in the toolbar's row (SKADI-T-0820); the bar follows the
+    // mode it sets.
+    sel.mode.set(true);
     settle_dom().await;
     assert!(sel.mode.get_untracked());
     assert_eq!(
@@ -892,7 +894,11 @@ async fn bulk_bar_select_all_takes_the_wall_and_clears_again() {
     button_with_text(&host, "Done").click();
     settle_dom().await;
     assert!(!sel.mode.get_untracked());
-    assert_eq!(buttons_with_text(&host, "Select"), 1);
+    assert_eq!(
+        buttons_with_text(&host, "Monitor"),
+        0,
+        "the bar is empty again"
+    );
 }
 
 /// Delete names the count and asks once; cancelling sends nothing.

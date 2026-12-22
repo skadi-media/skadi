@@ -41,6 +41,7 @@ const SOURCES: &[(&str, &str)] = sources![
     "library_select",
     "library_store",
     "library_toolbar",
+    "library_url",
     "live_poll",
     "loading",
     "main",

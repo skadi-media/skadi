@@ -75,7 +75,7 @@ test("the overview lists new imports and See all filters them by media", async (
   await expect(list).toContainText("The Matrix");
   await expect(list).toContainText(bookTitle);
 
-  await page.getByLabel("Media").selectOption("movie");
+  await page.getByLabel("Media", { exact: true }).selectOption("movie");
   await expect(list).toContainText("The Matrix");
   await expect(list).not.toContainText(bookTitle);
 

@@ -101,7 +101,52 @@ a { color: var(--ice); text-decoration: none; }
 }
 .daemon-line > span:not(.health-dot) { overflow: hidden; text-overflow: ellipsis; }
 .daemon-line .faint { color: var(--faint); }
-.add-media { flex: none; }
+.add-media { flex: none; font-size: 1.2rem; line-height: 1; }
+/* The search of the top bar (SKADI-T-0823): the field takes the room the
+   bar has, and its results hang under it. */
+.topbar-tools { flex: 1; min-width: 0; }
+.gsearch { position: relative; flex: 1 1 14rem; max-width: 30rem; min-width: 0; margin-right: auto; }
+.gsearch-field {
+  width: 100%; height: var(--h-sm, 32px); padding: 0 0.7rem;
+  font: inherit; font-size: 0.9rem; color: var(--fg);
+  background: var(--field, var(--panel)); border: 1px solid var(--border-control);
+  border-radius: var(--radius-md);
+}
+.gsearch-field::placeholder { color: var(--muted); }
+.gsearch-field:focus-visible { outline: 2px solid var(--ice); outline-offset: 1px; }
+.gsearch-list {
+  position: absolute; z-index: 60; top: calc(100% + 6px); left: 0; right: 0;
+  min-width: min(22rem, 92vw);
+  margin: 0; padding: 0.3rem; list-style: none;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-md);
+  box-shadow: var(--shadow-menu, 0 8px 24px color-mix(in srgb, var(--tooltip-bg) 25%, transparent));
+  max-height: min(70vh, 30rem); overflow-y: auto;
+}
+.gsearch-hit {
+  display: grid; grid-template-columns: 3.2rem minmax(0, 1fr) auto; align-items: baseline;
+  column-gap: 0.6rem; padding: 0.4rem 0.5rem; border-radius: var(--radius-sm);
+  color: var(--fg); text-decoration: none;
+}
+.gsearch-hit:hover, .gsearch-hit.marked { background: var(--ice-tint, color-mix(in srgb, var(--ice) 12%, var(--panel))); }
+.gsearch-kind { font-size: 10.5px; color: var(--muted); }
+.gsearch-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gsearch-sub { grid-column: 2; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gsearch-state { grid-column: 3; grid-row: 1; font-size: 10.5px; color: var(--muted); }
+.gsearch-state.owned { color: var(--ok); }
+.gsearch-state.add { color: var(--ice); }
+.gsearch-sep, .gsearch-none { padding: 0.5rem 0.5rem 0.2rem; font-size: 11px; color: var(--muted); }
+.gsearch-sep { border-top: 1px solid var(--border-fainter); margin-top: 0.3rem; }
+@media (max-width: 720px) {
+  /* The brand's name gives its place to the field. */
+  .cl-appshell__header .brand-name { display: none; }
+  .gsearch { flex-basis: 6rem; position: static; }
+  /* Under the bar, across the screen: under a narrow field the list ran
+     off the right edge. */
+  .gsearch-list {
+    position: fixed; left: 8px; right: 8px; top: calc(var(--cl-header-h, 52px) + 4px);
+    min-width: 0;
+  }
+}
 /* The gear to your own settings (SKADI-T-0723): last in the bar, and never
    pushed off it on a phone. */
 /* The account menu's trigger (SKADI-T-0822). */

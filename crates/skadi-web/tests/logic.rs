@@ -4124,3 +4124,77 @@ fn a_detail_page_offers_manage_only_to_a_role_that_has_it() {
     assert_eq!(shown_tab("manage", &member), ABOUT);
     assert_eq!(shown_tab("nonsense", &admin), ABOUT);
 }
+
+// ---- the search of the top bar (SKADI-T-0823) ------------------------------------
+
+#[wasm_bindgen_test]
+fn the_search_finds_every_kind_with_what_is_on_disk_first() {
+    use skadi_web::search::{Kind, add_href, library_hits};
+    let on_disk = json!("Cutoff");
+    let missing = json!("Missing");
+    let movie = |id: &str, title: &str, status: &serde_json::Value| -> Movie {
+        serde_json::from_value(json!({
+            "id": id, "title": title, "year": 1999, "monitored": true,
+            "editions": [{ "id": format!("{id}-e"), "kind": "k", "status": status }],
+        }))
+        .unwrap()
+    };
+    let book = |id: &str, title: &str, author: &str, series: Option<&str>| -> Book {
+        serde_json::from_value(json!({
+            "id": id, "title": title, "authors": [author], "monitored": true,
+            "series": series.map(|s| json!({ "series_id": "s", "name": s })),
+            "files": [{ "id": format!("{id}-f"), "book_id": id, "status": "Missing", "format_score": 0 }],
+        }))
+        .unwrap()
+    };
+    let movies = vec![
+        movie("m1", "Cold Harbour", &missing),
+        movie("m2", "Harbour Lights", &missing),
+        movie("m3", "Safe Harbour", &on_disk),
+    ];
+    let books = vec![
+        book(
+            "b1",
+            "The Reed Cutter",
+            "Mara Ellison",
+            Some("The Saltmarsh Chronicles"),
+        ),
+        book("b2", "Harbour Songs", "Tobias Rhee", None),
+    ];
+
+    let titles = |q: &str| {
+        library_hits(q, &movies, &[], &books, 8)
+            .into_iter()
+            .map(|h| h.title)
+            .collect::<Vec<_>>()
+    };
+    // On disk first; then the better match (a title that starts with the
+    // word) before a word inside a title; then by title.
+    assert_eq!(
+        titles("harbour"),
+        vec![
+            "Safe Harbour",
+            "Harbour Lights",
+            "Harbour Songs",
+            "Cold Harbour"
+        ]
+    );
+    // A book answers to its author and to its series.
+    assert_eq!(titles("ellison"), vec!["The Reed Cutter"]);
+    assert_eq!(titles("saltmarsh"), vec!["The Reed Cutter"]);
+    // Nothing for nothing, and a limit is a limit.
+    assert!(titles("  ").is_empty());
+    assert_eq!(library_hits("harbour", &movies, &[], &books, 2).len(), 2);
+
+    let hit = &library_hits("safe", &movies, &[], &books, 8)[0];
+    assert_eq!(
+        (hit.kind, hit.state, hit.href.as_str()),
+        (Kind::Movie, "owned", "/movies/m3")
+    );
+
+    // A catalog result opens the Add page with the search made.
+    assert_eq!(
+        add_href(Kind::Series, "Ash & Ember"),
+        "/add?kind=tv&q=Ash%20%26%20Ember"
+    );
+}

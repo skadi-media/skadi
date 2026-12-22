@@ -1,5 +1,7 @@
 //! Page-wide keyboard shortcuts (SKADI-T-0700): `/` puts the focus in the
-//! page's search or filter field, `?` opens the list of shortcuts.
+//! search of the top bar (SKADI-T-0823; before it, in the page's own filter),
+//! Ctrl or Cmd K does the same from inside a text field, and `?` opens the
+//! list of shortcuts.
 //!
 //! [`ShortcutsHost`] is mounted once, in [`crate::AppFrame`]. A shortcut never
 //! fires with Ctrl / Cmd / Alt held, while the focus is in a text field, or
@@ -31,15 +33,16 @@ pub fn shortcut_for(key: &str, allowed: bool) -> Option<Shortcut> {
     }
 }
 
-/// The fields that `/` can focus, in order of preference. Only fields in
-/// `<main>` count: the drawer has none.
-pub const SEARCH_FIELDS: &str = "main input[type=search], main .add-search input, \
+/// The fields that `/` can focus, in order of preference: the search of the
+/// top bar (SKADI-T-0823), else a field of the page (a test mounts a page
+/// with no top bar).
+pub const SEARCH_FIELDS: &str = "#global-search, main input[type=search], main .add-search input, \
      main .lib-filter input, main input.lib-filter-input, main .catalog-filter input, \
      main input[type=text]";
 
 /// The rows of the shortcut list: (keys, what they do).
 pub const SHORTCUTS: &[(&str, &str)] = &[
-    ("/", "Go to the search or filter field"),
+    ("/  or  Ctrl K", "Search the library"),
     ("?", "Show this list"),
     ("Tab / Shift+Tab", "Go to the next / previous control"),
     (
@@ -76,6 +79,13 @@ pub fn ShortcutsHost() -> impl IntoView {
     let keys = window_event_listener(leptos::ev::keydown, move |ev| {
         // The open list handles its own keys (Aurora's Modal).
         if open.get_untracked() {
+            return;
+        }
+        // Ctrl or Cmd K: the search, from anywhere, a text field included.
+        if (ev.ctrl_key() || ev.meta_key()) && !ev.alt_key() && ev.key().eq_ignore_ascii_case("k") {
+            if focus_search() {
+                ev.prevent_default();
+            }
             return;
         }
         let dialog_open = document()

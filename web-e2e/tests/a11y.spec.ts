@@ -131,8 +131,12 @@ test.describe("C31 a11y: keyboard-only pass", () => {
     await expectRing(page, "skip link");
     await page.keyboard.press("Enter");
     await expect(page.locator("main")).toBeFocused();
-    // `/` jumps to the search field.
+    // `/` jumps to the search of the top bar (SKADI-T-0823).
     await page.keyboard.press("/");
+    await expect(page.getByRole("combobox", { name: "Search the library" })).toBeFocused();
+    await expectRing(page, "the search of the top bar");
+    // Tab goes on to the Add page's own field.
+    await tabTo(page, "main .add-search input");
     await expect(page.getByRole("textbox", { name: "Search" })).toBeFocused();
     await page.keyboard.type("Matrix");
     await page.keyboard.press("Enter");

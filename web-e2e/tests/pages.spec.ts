@@ -440,6 +440,43 @@ test("a library address opens the same filtered list", async ({ page, request })
   await expect(page.getByRole("button", { name: /^All/ })).toHaveAttribute("aria-pressed", "true");
 });
 
+// SKADI-T-0814: a detail page fits a phone. `main` clips what is wider, so
+// the check is on the content, not on the page's scroll width.
+async function thenNothingIsWiderThanTheScreen(page: Page, what: string) {
+  const wide = await page.evaluate(() => {
+    const vw = document.documentElement.clientWidth;
+    return Array.from(document.querySelectorAll<HTMLElement>("main *"))
+      .filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.right > vw + 1;
+      })
+      .map((el) => `${el.tagName.toLowerCase()}.${el.className}`)
+      .slice(0, 5);
+  });
+  expect(wide, `${what}: wider than the screen`).toEqual([]);
+}
+
+test("a film page and a book page fit a 412 px screen", async ({ page, request }) => {
+  await steps.givenDomainEnabled(request, "movies");
+  await steps.givenMovieAdded(request, 603, LIBRARY);
+  await page.setViewportSize({ width: 412, height: 915 });
+  await page.goto("/movies");
+  await steps.whenOpensFirstTile(page, "The Matrix");
+  await expect(page.locator(".detail-info .overview").first()).toBeVisible();
+  await thenNothingIsWiderThanTheScreen(page, "film page");
+
+  await steps.givenDomainEnabled(request, "audiobooks");
+  const profiles = await (await request.get(`${steps.API}/settings/profiles`)).json();
+  const add = await request.post(`${steps.API}/books`, {
+    data: { asin: "B08G9PRS1K", profile: profiles[0].id, root: LIBRARY, search: false },
+  });
+  // 409: an earlier spec of this run added the book already.
+  expect(add.ok() || add.status() === 409).toBeTruthy();
+  await page.goto("/audiobooks");
+  await steps.whenOpensFirstTile(page, "Project Hail Mary");
+  await thenNothingIsWiderThanTheScreen(page, "book page");
+});
+
 test("an indexer card says when it was last tested", async ({ page, request }) => {
   const name = uniq("lasttest");
   await steps.givenTorznabIndexer(request, name);

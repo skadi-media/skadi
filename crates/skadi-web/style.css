@@ -104,8 +104,10 @@ a { color: var(--ice); text-decoration: none; }
 .add-media { flex: none; }
 /* The gear to your own settings (SKADI-T-0723): last in the bar, and never
    pushed off it on a phone. */
-.topbar-gear { flex: none; }
-.topbar-gear .cl-btn__label { font-size: 1.15rem; line-height: 1; }
+/* The account menu's trigger (SKADI-T-0822). */
+.topbar-account { flex: none; font-size: 1.15rem; line-height: 1; }
+.account-name { display: block; color: var(--fg); font-weight: 600; }
+.account-role { display: block; font-size: 11px; color: var(--muted); }
 @media (max-width: 520px) {
   /* A phone shows only the health dot; the words would push the button off.
      They stay for screen readers. */
@@ -1343,14 +1345,25 @@ p.genres.muted {
 .login-form, .pw-form { display: flex; flex-direction: column; gap: var(--space-sm); }
 .login-form p, .pw-form p { margin: 0; }
 .login-submit { width: 100%; margin-top: 0.2rem; }
-.nav-account { display: flex; align-items: center; justify-content: space-between; gap: 0.3rem; font-size: 0.8rem; color: var(--muted); padding: 0 0.2rem; }
-.nav-account > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 /* Section strips (SKADI-T-0627): one sidebar entry per area, links per
    page, as Aurora's route Tabs (SKADI-T-0719). */
 .subnav { display: flex; align-items: flex-end; gap: 1rem; flex-wrap: wrap; margin-bottom: 1rem; }
 .subnav-title { font-size: 1.3rem; font-weight: 600; color: var(--fg); padding-bottom: 0.4rem; }
 .subnav-links { flex: 1; min-width: 0; }
+/* Settings: two rows, the groups and then the pages of the group on show
+   (SKADI-T-0822). The tabs wrap on a narrow screen: a strip that scrolls
+   sideways hid most of itself, with nothing to say so. */
+.subnav.subnav-grouped { flex-direction: column; align-items: stretch; gap: 0.3rem; }
+.subnav-row { display: flex; align-items: flex-end; gap: 1rem; flex-wrap: wrap; }
+.subnav-pages { padding-left: 0.2rem; }
+.subnav .cl-tabs__list { flex-wrap: wrap; }
+.subnav-pages .cl-tabs__tab { font-size: 0.86rem; }
+@media (max-width: 720px) {
+  /* The title on its own line: beside tabs that wrap it sat half way down. */
+  .subnav-grouped .subnav-row { flex-direction: column; align-items: stretch; gap: 0.2rem; }
+  .subnav-grouped .subnav-title { padding-bottom: 0; }
+}
 
 /* Your own settings, behind the top-bar gear (SKADI-T-0723). One section
    per heading; the theme toggle is Aurora's (SKADI-T-0720). */

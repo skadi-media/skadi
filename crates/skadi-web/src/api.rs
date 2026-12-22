@@ -678,6 +678,9 @@ pub struct Movie {
     pub year: Option<u16>,
     #[serde(default)]
     pub overview: Option<String>,
+    /// Running time (SKADI-T-0821). Absent from an older server.
+    #[serde(default)]
+    pub runtime_minutes: Option<u32>,
     #[serde(default)]
     pub poster_url: Option<String>,
     /// The poster as Skadi serves it (SKADI-T-0809): same origin, resized,

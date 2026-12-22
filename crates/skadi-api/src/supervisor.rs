@@ -70,7 +70,13 @@ pub struct Supervisor {
     /// The state whose API token this supervisor keeps current (SKADI-T-0466).
     /// `None` ⇒ not wired (the skeleton/tests).
     auth_state: Option<Arc<crate::AppState>>,
+    /// Whether the stored indexer rests were loaded (SKADI-T-0831).
+    rests_restored: std::sync::atomic::AtomicBool,
 }
+
+/// The settings kind that holds each resting indexer's rest (SKADI-T-0831).
+/// Not one of the API's settings kinds: the daemon writes it.
+pub const INDEXER_REST_KIND: &str = "indexer_rest";
 
 impl Supervisor {
     /// Build a supervisor over a store and the compiled-in domain registry.
@@ -94,6 +100,58 @@ impl Supervisor {
             reloaders,
             last_fingerprint: Mutex::new(None),
             ready_flag: None,
+            rests_restored: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Keep the indexers' rests in the store (SKADI-T-0831), so a restart
+    /// does not end a rest a tracker asked for: load them once, then write
+    /// each one that changed. Best-effort: a store error is logged and the
+    /// next tick tries again.
+    pub async fn sync_indexer_rests(&self) {
+        use skadi_store::SettingsRepo;
+        use std::sync::atomic::Ordering;
+        let pacing = skadi_indexers::indexer_pacing();
+        if !self.rests_restored.load(Ordering::Relaxed) {
+            match self.store.list_settings(INDEXER_REST_KIND).await {
+                Ok(rows) => {
+                    let records = rows
+                        .into_iter()
+                        .filter_map(|row| {
+                            let id = serde_json::from_value(serde_json::json!(row.id)).ok()?;
+                            let record = serde_json::from_value(row.body).ok()?;
+                            Some((id, record))
+                        })
+                        .collect();
+                    pacing.restore(records, chrono::Utc::now());
+                    self.rests_restored.store(true, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "loading indexer rests failed");
+                    return;
+                }
+            }
+        }
+        for (id, record) in pacing.take_dirty() {
+            let key = id.to_string();
+            let result = match record {
+                Some(r) => match serde_json::to_value(&r) {
+                    Ok(body) => self
+                        .store
+                        .put_setting(INDEXER_REST_KIND, &key, &body)
+                        .await
+                        .map(|_| ()),
+                    Err(_) => Ok(()),
+                },
+                None => self
+                    .store
+                    .delete_setting(INDEXER_REST_KIND, &key)
+                    .await
+                    .map(|_| ()),
+            };
+            if let Err(e) = result {
+                tracing::warn!(indexer = %key, error = %e, "storing an indexer rest failed");
+            }
         }
     }
 
@@ -143,6 +201,7 @@ impl Supervisor {
         // then the tick still reports the failure, so health and the operator's
         // logs keep telling the truth about the broken provider.
         let provider_err = self.reconcile_providers().await.err();
+        self.sync_indexer_rests().await;
         // Before the enabled/running comparison below, so a domain whose workers
         // died is seen as not-running and restarted by the existing branch
         // (SKADI-T-0523).

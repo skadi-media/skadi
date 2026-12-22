@@ -9,6 +9,7 @@ All notable changes to this project will be documented in this file.
 - Web: a library comes back as you left it. The status, genre, text filter, sort and the audiobook "Organize by" mode are in the page address (`/movies?genre=Horror&sort=added:desc`), so a link opens the same list. Back from a film, show or book returns to the same filter and the same scroll position, and "← Library" goes back in history when a tile opened the page (SKADI-T-0819).
 
 ### Fixed
+- Each indexer is searched at a pace it tolerates. Two searches of one indexer start at least 2 s apart (`indexer_min_gap_secs`, or the indexer's `min_gap_secs`). After HTTP 429 it rests for `Retry-After`, or 1, 2, 4 … minutes; after three failures in a row it rests 5, 15, 45 minutes …, at most 6 h. A success ends the back-off, a resting indexer is skipped with the reason in the search trace, `/indexers/health` shows the rest and its error, and the rest survives a restart. A cardigann tracker that refuses one title alias is not asked the others (SKADI-T-0831).
 - A search asks only the indexers that carry the media type. A cardigann tracker with a category map serves only the kinds in it (AudioBook Bay is no longer asked for TV or films); one with no map serves all. The search trace lists the indexers asked and those skipped, with the reason (SKADI-T-0830).
 - Web: the film and book pages fit a phone. At phone width the text beside the poster was as wide as its longest line, so the synopsis and the file row were cut off at the right edge (SKADI-T-0814).
 

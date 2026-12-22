@@ -93,6 +93,10 @@ pub struct IndexerFlags {
     /// be "searches stopped finding anything" with no error anywhere.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Seconds between two requests to this indexer (SKADI-T-0831). `None`
+    /// uses the global `indexer_min_gap_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_gap_secs: Option<u32>,
 }
 
 impl IndexerFlags {
@@ -124,6 +128,7 @@ impl Default for IndexerFlags {
             enable_automatic_search: true,
             priority: default_priority(),
             minimum_seeders: 0,
+            min_gap_secs: None,
         }
     }
 }
@@ -248,6 +253,19 @@ impl IndexerConfig {
         }
     }
 
+    /// The indexer's own minimum gap between requests, in seconds
+    /// (SKADI-T-0831).
+    #[must_use]
+    pub fn min_gap_secs(&self) -> Option<u32> {
+        match self {
+            IndexerConfig::Torznab(c) => c.flags.min_gap_secs,
+            IndexerConfig::Prowlarr(c) => c.flags.min_gap_secs,
+            IndexerConfig::Knaben(c) => c.flags.min_gap_secs,
+            IndexerConfig::Cardigann(c) => c.flags.min_gap_secs,
+            IndexerConfig::Stub(_) => None,
+        }
+    }
+
     /// The catalog definition id this indexer instantiates, if it's a cardigann
     /// indexer — the provider factory resolves it from the catalog and calls
     /// [`Self::build_cardigann`].
@@ -275,6 +293,8 @@ impl IndexerConfig {
         api_key: String,
         http: HttpClient,
     ) -> Result<Box<dyn Indexer>> {
+        // The indexer's own minimum gap, if set (SKADI-T-0831).
+        crate::pacing::indexer_pacing().set_gap_override(id, self.min_gap_secs());
         match self {
             IndexerConfig::Cardigann(_) => Err(AppError::Internal(
                 "cardigann indexers are built via build_cardigann (needs a resolved definition)"
@@ -387,6 +407,7 @@ impl IndexerConfig {
             )));
         }
         let rate = cfg.rate_per_minute.unwrap_or(DEFAULT_RATE_PER_MINUTE);
+        crate::pacing::indexer_pacing().set_gap_override(id, cfg.flags.min_gap_secs);
         // The sealed secret is a JSON object of secret settings (login creds).
         let mut indexer = CardigannIndexer::new(
             id,

@@ -90,8 +90,40 @@ async fn indexer_categories() -> impl IntoResponse {
 /// counts, consecutive-failure streak, last error) from the in-memory registry
 /// the [`HealthTracked`](skadi_indexers::HealthTracked) decorator feeds
 /// (SKADI-T-0204). In-memory: empty after a restart until searches repopulate it.
+///
+/// Each row also says whether the indexer rests after a 429 or repeated
+/// failures (SKADI-T-0831): `resting_until`, `rest_reason` (`rate_limited` or
+/// `failing`) and `rest_error`, the error that started the rest. A rest
+/// restored after a restart shows up before the indexer has a health row.
 async fn indexer_health() -> impl IntoResponse {
-    Json(skadi_indexers::indexer_health().snapshot())
+    Json(health_rows(chrono::Utc::now()))
+}
+
+fn health_rows(now: chrono::DateTime<chrono::Utc>) -> Vec<serde_json::Value> {
+    let mut rests = skadi_indexers::indexer_pacing().snapshot();
+    rests.retain(|_, r| r.until > now);
+    let rest_fields = |v: &mut serde_json::Value, r: &skadi_indexers::RestRecord| {
+        v["resting_until"] = serde_json::json!(r.until);
+        v["rest_reason"] = serde_json::json!(r.reason);
+        v["rest_error"] = serde_json::json!(r.last_error);
+    };
+    let mut rows: Vec<serde_json::Value> = skadi_indexers::indexer_health()
+        .snapshot()
+        .into_iter()
+        .map(|snap| {
+            let mut v = serde_json::to_value(&snap).unwrap_or_default();
+            if let Some(r) = rests.remove(&snap.indexer) {
+                rest_fields(&mut v, &r);
+            }
+            v
+        })
+        .collect();
+    for (id, r) in rests {
+        let mut v = serde_json::json!({ "indexer": id, "healthy": false });
+        rest_fields(&mut v, &r);
+        rows.push(v);
+    }
+    rows
 }
 
 /// `GET /search?q=&kind=` — free-text search across the configured indexers,
@@ -136,8 +168,14 @@ async fn search(
     let query = spec.query();
 
     let mut found: Vec<Release> = Vec::new();
+    let now = chrono::Utc::now();
     for ix in &providers.indexers {
         if !ix.supports(kind) {
+            continue;
+        }
+        // Resting after a 429 or repeated failures (SKADI-T-0831).
+        if let Some(rest) = skadi_indexers::indexer_pacing().resting(ix.id(), now) {
+            tracing::info!(indexer = %ix.name(), until = %rest.until, "manual search: indexer resting (skipped)");
             continue;
         }
         match ix.search(&query).await {

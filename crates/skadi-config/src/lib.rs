@@ -328,6 +328,14 @@ pub const REGISTRY: &[ConfigKeySpec] = &[
         default: "300",
         tier: Tier::Tier1,
     },
+    // Seconds between two requests to one indexer (SKADI-T-0831), unless the
+    // indexer sets its own `min_gap_secs`. `0` turns the gap off.
+    ConfigKeySpec {
+        key: "indexer_min_gap_secs",
+        kind: ValueKind::U64,
+        default: "2",
+        tier: Tier::Tier1,
+    },
     // The single library root (SKADI-T-0302). skadi owns the layout under this one
     // mounted filesystem: each domain writes to `<library.root>/<subfolder>` (movie,
     // television, audiobook) and downloads live at `<library.root>/downloads/...`.

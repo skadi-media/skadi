@@ -26,6 +26,7 @@ pub mod flaresolverr;
 pub mod health;
 pub mod knaben;
 pub mod normalize;
+pub mod pacing;
 pub mod prowlarr;
 pub mod ratelimit;
 pub mod request;
@@ -42,6 +43,7 @@ pub use health::{
 };
 pub use knaben::{KNABEN_API_URL, Knaben};
 pub use normalize::normalize_title;
+pub use pacing::{IndexerPacing, RestReason, RestRecord, indexer_pacing};
 pub use prowlarr::Prowlarr;
 pub use ratelimit::{
     DEFAULT_BURST, DEFAULT_RATE_PER_MINUTE, RateLimited, RateLimiter, TokenBucket,

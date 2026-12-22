@@ -42,6 +42,53 @@ pub const SETTINGS_SECTIONS: &[Section] = &[
     ("/library-details", "Storage"),
 ];
 
+/// The Settings pages in groups (SKADI-T-0822): twelve pages in one strip ran
+/// off a phone's screen and gave no order to read them in. The strip is two
+/// rows now: the groups, then the pages of the group on show. Each page of
+/// [`SETTINGS_SECTIONS`] is in exactly one group.
+pub const SETTINGS_GROUPS: &[(&str, &[&str])] = &[
+    ("Sources", &["/indexers", "/importlists"]),
+    ("Downloads", &["/downloaders"]),
+    (
+        "Library",
+        &[
+            "/config",
+            "/naming",
+            "/movies/config",
+            "/audiobooks/config",
+            "/library-details",
+        ],
+    ),
+    ("People and devices", &["/household", "/players", "/listen"]),
+    ("System", &["/system"]),
+];
+
+/// The group of the Settings page at `href`.
+#[must_use]
+pub fn group_of(href: &str) -> Option<&'static str> {
+    SETTINGS_GROUPS
+        .iter()
+        .find(|(_, pages)| pages.contains(&href))
+        .map(|(name, _)| *name)
+}
+
+/// The groups this role can open, each with its pages in group order. A
+/// group with no page for the role is left out.
+#[must_use]
+pub fn visible_groups(role: Option<&str>) -> Vec<(&'static str, Vec<Section>)> {
+    let shown = visible(role, SETTINGS_SECTIONS);
+    SETTINGS_GROUPS
+        .iter()
+        .filter_map(|(name, pages)| {
+            let mine: Vec<Section> = pages
+                .iter()
+                .filter_map(|href| shown.iter().find(|(h, _)| h == href).copied())
+                .collect();
+            (!mine.is_empty()).then_some((*name, mine))
+        })
+        .collect()
+}
+
 /// Pages drawn only for a role known to be the admin: an unresolved role does
 /// not get them, as it gets the rest of the strip (SKADI-T-0684).
 const KNOWN_ADMIN_ONLY: &[&str] = &["/system", "/library-details"];
@@ -151,6 +198,10 @@ pub fn table_for(path: &str) -> Option<(&'static str, &'static [Section])> {
 }
 
 /// Render the section strip for whatever page is on screen, marking it.
+///
+/// Activity is one row of pages. Settings is two rows (SKADI-T-0822): its
+/// groups, each a link to the group's first page, then the pages of the
+/// group the page on screen is in. A group of one page has no second row.
 #[component]
 pub fn SubNav() -> impl IntoView {
     let location = use_location();
@@ -161,23 +212,61 @@ pub fn SubNav() -> impl IntoView {
             return ().into_any();
         };
         let role = role.and_then(|r| r.0.get());
+        // Aurora's route Tabs (SKADI-T-0719): links with aria-current, the
+        // arrow keys move along the strip.
+        let page_tabs = |pages: Vec<Section>| {
+            pages
+                .into_iter()
+                .map(|(href, label)| TabItem::new(href, label).href(href))
+                .collect::<Vec<_>>()
+        };
+        if title == SETTINGS_TITLE {
+            let groups = visible_groups(role.as_deref());
+            let pages = visible(role.as_deref(), sections);
+            // One reachable page is not a section; drawing a strip of one is noise.
+            if pages.len() < 2 {
+                return ().into_any();
+            }
+            let here = group_of(&path).unwrap_or_default();
+            let group_tabs = groups
+                .iter()
+                .map(|(name, pages)| TabItem::new(*name, *name).href(pages[0].0))
+                .collect::<Vec<_>>();
+            let in_group = groups
+                .into_iter()
+                .find(|(name, _)| *name == here)
+                .map(|(_, pages)| pages)
+                .unwrap_or_default();
+            let group_value = RwSignal::new(here.to_string());
+            let page_value = RwSignal::new(path);
+            return view! {
+                <div class="subnav subnav-grouped">
+                    <div class="subnav-row">
+                        <span class="subnav-title">{title}</span>
+                        <div class="subnav-links">
+                            <Tabs tabs=group_tabs value=group_value label="Settings groups"/>
+                        </div>
+                    </div>
+                    {(in_group.len() > 1).then(|| view! {
+                        <div class="subnav-row subnav-pages">
+                            <Tabs tabs=page_tabs(in_group) value=page_value label=here/>
+                        </div>
+                    })}
+                </div>
+            }
+            .into_any();
+        }
         let shown = visible(role.as_deref(), sections);
         // One reachable page is not a section; drawing a strip of one is noise.
         if shown.len() < 2 {
             return ().into_any();
         }
-        // Aurora's route Tabs (SKADI-T-0719): links with aria-current, the
-        // arrow keys move along the strip.
-        let tabs = shown
-            .into_iter()
-            .map(|(href, label)| TabItem::new(href, label).href(href))
-            .collect::<Vec<_>>();
         let value = RwSignal::new(path);
         view! {
             <div class="subnav">
                 <span class="subnav-title">{title}</span>
                 <div class="subnav-links">
-                    <Tabs tabs=tabs value=value label=title/>
+                    <Tabs tabs=page_tabs(shown) value=value label=title/>
                 </div>
             </div>
         }
@@ -310,6 +399,57 @@ mod tests {
                 assert_eq!(table_for(href).map(|(t, _)| t), Some(*title), "{href}");
             }
         }
+    }
+
+    #[test]
+    fn every_settings_page_is_in_exactly_one_group() {
+        // SKADI-T-0822.
+        for (href, _) in SETTINGS_SECTIONS {
+            let n = SETTINGS_GROUPS
+                .iter()
+                .filter(|(_, pages)| pages.contains(href))
+                .count();
+            assert_eq!(n, 1, "{href} is in {n} groups");
+        }
+        let grouped: usize = SETTINGS_GROUPS.iter().map(|(_, p)| p.len()).sum();
+        assert_eq!(
+            grouped,
+            SETTINGS_SECTIONS.len(),
+            "a group names a page that is not a section"
+        );
+        assert_eq!(SETTINGS_GROUPS.len(), 5);
+        assert_eq!(group_of("/naming"), Some("Library"));
+        assert_eq!(group_of("/movies"), None);
+    }
+
+    #[test]
+    fn a_role_sees_only_the_groups_it_can_open() {
+        let admin = visible_groups(Some("admin"));
+        assert_eq!(
+            admin.iter().map(|(g, _)| *g).collect::<Vec<_>>(),
+            vec![
+                "Sources",
+                "Downloads",
+                "Library",
+                "People and devices",
+                "System"
+            ]
+        );
+        assert_eq!(
+            admin.iter().map(|(_, p)| p.len()).sum::<usize>(),
+            SETTINGS_SECTIONS.len()
+        );
+        for role in ["member", "kid", "contributor"] {
+            assert!(visible_groups(Some(role)).is_empty(), "{role}");
+        }
+        // An unresolved role is not offered System or Storage.
+        let unknown = visible_groups(None);
+        assert!(unknown.iter().all(|(g, _)| *g != "System"));
+        assert!(
+            unknown
+                .iter()
+                .all(|(_, pages)| pages.iter().all(|(h, _)| *h != "/library-details"))
+        );
     }
 
     #[test]

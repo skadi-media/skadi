@@ -983,6 +983,10 @@ pub const HELP: &[(&str, &str)] = &[
         "The fewest seeders a torrent release can have and still be grabbed. 0 turns the filter off.",
     ),
     (
+        "indexer_min_gap_secs",
+        "Seconds between two searches of one indexer, unless the indexer sets its own min_gap_secs. 0 turns the gap off. After HTTP 429 or three failures in a row an indexer also rests for a while.",
+    ),
+    (
         "flaresolverr_url",
         "The URL of FlareSolverr, for trackers behind CloudFlare. Empty means no FlareSolverr.",
     ),

@@ -70,15 +70,21 @@ RUN ./configure \
     && ! ldd ffprobe 2>&1 | grep -q "=>"
 
 # --- ffmpeg stage --------------------------------------------------------
-# A minimal, static `ffmpeg` for ONE job: the opt-in audiobook conversion to a
+# A minimal, static `ffmpeg` for two jobs: the opt-in audiobook conversion to a
 # chapterized M4B (SKADI-T-0139, `import.audiobook_convert_to_m4b`, off by
-# default). Probing stays pure Rust plus the ffprobe above; nothing else runs it.
+# default), and the browser audio stream (SKADI-T-0811): a video's audio
+# converted to stereo AAC in MPEG-TS segments, the video copied. Probing stays
+# pure Rust plus the ffprobe above.
 #
 # Same source tree and the same reasoning as ffprobe: Debian's package would add
 # hundreds of MB. This build has the audiobook inputs (MP3, AAC/M4A, FLAC,
 # Ogg/Opus, WAV), the concat and ffmetadata inputs that join files and carry
-# chapters, the native AAC encoder, and the ipod (M4B) muxer. Nothing else: no
-# video, no network, no external codecs.
+# chapters, the native AAC encoder, and the ipod (M4B) muxer. For the stream:
+# the library's video containers (the ffprobe list), the film audio decoders
+# (AC-3, E-AC-3, DTS, TrueHD/MLP, PCM, MP2, WMA), the H.264 and HEVC decoders
+# and parsers (stream copy reads their timing from them), the segment and
+# MPEG-TS muxers and the Annex B bitstream filters TS needs. No video encoder,
+# no network, no external codecs.
 FROM ffprobe-build AS ffmpeg-build
 RUN make distclean \
     && ./configure \
@@ -88,13 +94,13 @@ RUN make distclean \
         --disable-sdl2 --disable-xlib --disable-zlib --disable-bzlib --disable-lzma \
         --disable-ffplay --disable-ffprobe --enable-ffmpeg \
         --enable-protocol=file,pipe \
-        --enable-demuxer=concat,ffmetadata,mp3,mov,aac,flac,ogg,wav \
-        --enable-decoder=mp3,mp3float,aac,alac,flac,vorbis,opus,pcm_s16le,pcm_s24le \
-        --enable-parser=mpegaudio,aac,flac,vorbis,opus \
+        --enable-demuxer=concat,ffmetadata,mp3,mov,aac,flac,ogg,wav,matroska,mpegts,avi,mpeg,asf,flv \
+        --enable-decoder=mp3,mp3float,aac,alac,flac,vorbis,opus,pcm_s16le,pcm_s24le,ac3,eac3,dca,truehd,mlp,mp2,pcm_s16be,pcm_s24be,pcm_s32le,pcm_bluray,pcm_dvd,wmav1,wmav2,wmapro,h264,hevc \
+        --enable-parser=mpegaudio,aac,flac,vorbis,opus,h264,hevc,av1,ac3,dca,mlp,mpegvideo,mpeg4video,vc1 \
         --enable-encoder=aac \
-        --enable-muxer=ipod,mp4 \
+        --enable-muxer=ipod,mp4,segment,mpegts \
         --enable-filter=aresample,aformat,anull \
-        --enable-bsf=aac_adtstoasc \
+        --enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb \
         --enable-static --disable-shared \
         --extra-ldflags=-static \
     && make -j"$(nproc)" ffmpeg \
@@ -102,6 +108,12 @@ RUN make distclean \
     # Fail the build rather than ship an ffmpeg that cannot do the job.
     && ./ffmpeg -hide_banner -encoders | grep -q " aac " \
     && ./ffmpeg -hide_banner -muxers | grep -q " ipod " \
+    && ./ffmpeg -hide_banner -muxers | grep -q " segment " \
+    && ./ffmpeg -hide_banner -muxers | grep -q " mpegts " \
+    && ./ffmpeg -hide_banner -demuxers | grep -q " matroska" \
+    && ./ffmpeg -hide_banner -decoders | grep -q " ac3 " \
+    && ./ffmpeg -hide_banner -decoders | grep -q " dca " \
+    && ./ffmpeg -hide_banner -decoders | grep -q " truehd " \
     && ! ldd ffmpeg 2>&1 | grep -q "=>"
 
 # --- build stage ---------------------------------------------------------

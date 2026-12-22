@@ -1233,7 +1233,12 @@ a.health-rollup:hover { border-color: var(--ice); }
   .detail-hero { height: 150px; margin: -14px -12px 0; }
   .detail-body { flex-direction: column; margin-top: -60px; gap: 0.8rem; }
   .detail-poster { width: 120px; }
-  .detail-info { padding-top: 0; }
+  /* The body is a column here, and its `align-items: flex-start` sized the
+     info block to its longest line: the page was wider than the phone and
+     `main` cut it off (SKADI-T-0814). Fill the column, and let a file row
+     wrap. */
+  .detail-info { padding-top: 0; align-self: stretch; }
+  .edition-row { flex-wrap: wrap; }
   .config-key { flex-basis: 100%; }
   .activity-row { flex-wrap: wrap; }
   .run-line { flex-wrap: wrap; gap: 0.2rem 0.6rem; }

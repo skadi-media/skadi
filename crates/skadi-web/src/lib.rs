@@ -22,6 +22,7 @@ pub mod library_details;
 pub mod library_select;
 pub mod library_store;
 pub mod library_toolbar;
+pub mod library_url;
 pub mod live_poll;
 pub mod loading;
 pub mod movies;

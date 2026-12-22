@@ -307,3 +307,132 @@ export async function thenDataTheme(page: Page, theme: string | null) {
 export async function pageBackground(page: Page): Promise<string> {
   return page.evaluate(() => getComputedStyle(document.body).backgroundColor);
 }
+
+/** What `givenLibrary` added: the counts a spec can assert on. */
+export type SeededLibrary = {
+  movies: number;
+  series: number;
+  books: number;
+  ownedMovies: number;
+  ownedSeries: number;
+  ownedBooks: number;
+};
+
+/**
+ * Given the harness's whole catalog in the library (SKADI-T-0829): its films,
+ * shows and audiobooks, added through the public API with no search, and some
+ * of each marked as on disk. All names are invented.
+ *
+ * Safe to call again in one run: an item that is there is not added twice.
+ * A third of the films, half of the shows and a third of the books are owned;
+ * the rest are wanted.
+ */
+export async function givenLibrary(
+  request: APIRequestContext,
+  rootFolder: string,
+): Promise<SeededLibrary> {
+  for (const d of ["movies", "television", "audiobooks"]) await givenDomainEnabled(request, d);
+  const root = await request.put(`${API}/config/library.root`, { data: { value: rootFolder } });
+  expect(root.ok(), `set library.root: ${root.status()}`).toBeTruthy();
+
+  type Profile = { id: string; body?: { name?: string }; name?: string };
+  const profiles = (await (await request.get(`${API}/settings/profiles`)).json()) as Profile[];
+  let profileId = profiles[0]?.id;
+  if (!profileId) {
+    const made = await request.post(`${API}/settings/profiles`, {
+      data: { name: "e2e-library", cutoff: "Bluray-1080p" },
+    });
+    expect(made.ok(), `create a profile: ${made.status()}`).toBeTruthy();
+    profileId = (await made.json()).id as string;
+  }
+
+  const catalog = (await (await request.get(`${API}/e2e/catalog`)).json()) as {
+    movies: number[];
+    series: number[];
+    books: string[];
+  };
+  type Ids = { tmdb?: number; tvdb?: number; asin?: string };
+  const listed = async <T extends { external_ids?: Ids }>(path: string) =>
+    (await (await request.get(`${API}${path}`)).json()) as T[];
+
+  const haveMovies = new Set((await listed("/movies")).map((m) => m.external_ids?.tmdb));
+  for (const tmdb of catalog.movies.filter((id) => !haveMovies.has(id))) {
+    const r = await request.post(`${API}/movies`, {
+      data: { tmdb_id: tmdb, profile: profileId, root_folder: rootFolder, search: false },
+    });
+    expect(r.ok(), `add film ${tmdb}: ${r.status()}`).toBeTruthy();
+  }
+  const haveSeries = new Set((await listed("/series")).map((s) => s.external_ids?.tvdb));
+  for (const tvdb of catalog.series.filter((id) => !haveSeries.has(id))) {
+    const r = await request.post(`${API}/series`, {
+      data: { tvdb_id: tvdb, profile: profileId, monitor: "none" },
+    });
+    expect(r.ok(), `add show ${tvdb}: ${r.status()}`).toBeTruthy();
+  }
+  const haveBooks = new Set((await listed("/books")).map((b) => b.external_ids?.asin));
+  for (const asin of catalog.books.filter((id) => !haveBooks.has(id))) {
+    const r = await request.post(`${API}/books`, {
+      data: { asin, profile: profileId, root: rootFolder, search: false },
+    });
+    expect(r.ok(), `add book ${asin}: ${r.status()}`).toBeTruthy();
+  }
+
+  // Mark some of each as on disk, in catalog order so the split is the same
+  // on every run.
+  type Movie = { external_ids?: Ids; editions: { id: string }[] };
+  type Series = { external_ids?: Ids; episodes: { id: string }[] };
+  type Book = { external_ids?: Ids; files: { id: string }[] };
+  const pick = <T extends { external_ids?: Ids }>(
+    rows: T[],
+    order: (number | string)[],
+    key: keyof Ids,
+    every: number,
+  ) => order.filter((_, i) => i % every === 0).map((id) => rows.find((r) => r.external_ids?.[key] === id)!);
+
+  const ownedMovies = pick(await listed<Movie>("/movies"), catalog.movies, "tmdb", 3);
+  const ownedSeries = pick(await listed<Series>("/series"), catalog.series, "tvdb", 2);
+  const ownedBooks = pick(await listed<Book>("/books"), catalog.books, "asin", 3);
+  const owned = [
+    ...ownedMovies.flatMap((m) => m.editions.map((e) => ({ kind: "movie", acquirable_ref: e.id }))),
+    ...ownedSeries.flatMap((s) => s.episodes.map((e) => ({ kind: "episode", acquirable_ref: e.id }))),
+    ...ownedBooks.flatMap((b) => b.files.map((f) => ({ kind: "audiobook", acquirable_ref: f.id }))),
+  ];
+  const marked = await request.post(`${API}/e2e/owned`, { data: owned });
+  expect(marked.ok(), `mark owned: ${marked.status()}`).toBeTruthy();
+
+  return {
+    movies: catalog.movies.length,
+    series: catalog.series.length,
+    books: catalog.books.length,
+    ownedMovies: ownedMovies.length,
+    ownedSeries: ownedSeries.length,
+    ownedBooks: ownedBooks.length,
+  };
+}
+
+/**
+ * Given the catalog is not in the library (SKADI-T-0829): the reverse of
+ * `givenLibrary`. The specs share one harness, and many open "the first
+ * tile" and expect The Matrix, so a spec that seeds the library removes it
+ * when it is done (`test.afterAll`). The Matrix and Project Hail Mary are not
+ * catalog items and stay. Television is turned off again: no other spec uses it.
+ */
+export async function givenNoLibrary(request: APIRequestContext) {
+  const catalog = (await (await request.get(`${API}/e2e/catalog`)).json()) as {
+    movies: number[];
+    series: number[];
+    books: string[];
+  };
+  type Row = { id: string; external_ids?: { tmdb?: number; tvdb?: number; asin?: string } };
+  const drop = async (path: string, mine: (r: Row) => boolean) => {
+    for (const row of ((await (await request.get(`${API}${path}`)).json()) as Row[]).filter(mine)) {
+      const r = await request.delete(`${API}${path}/${row.id}`);
+      expect(r.ok(), `remove ${path}/${row.id}: ${r.status()}`).toBeTruthy();
+    }
+  };
+  await drop("/movies", (r) => catalog.movies.includes(r.external_ids?.tmdb ?? -1));
+  await drop("/series", (r) => catalog.series.includes(r.external_ids?.tvdb ?? -1));
+  await drop("/books", (r) => catalog.books.includes(r.external_ids?.asin ?? ""));
+  const off = await request.put(`${API}/domains/television`, { data: { enabled: false } });
+  expect(off.ok(), `disable television: ${off.status()}`).toBeTruthy();
+}

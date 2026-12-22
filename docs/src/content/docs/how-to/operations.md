@@ -212,6 +212,16 @@ it down — use the GUI if that happens. Containers with
 solver is down: check `flaresolverr` in `docker compose ps`; autoheal restarts
 it when its healthcheck fails, the vpn-watchdog restarts it with gluetun.
 
+**How FlareSolverr is used.** A solve may take `flaresolverr_timeout_secs`
+(default 180 s; through the VPN one took over three minutes). Its cookies and
+browser user agent are kept for that tracker and sent on later requests until
+the cookies expire or the tracker challenges again, which starts one new
+solve. Only one solve runs per tracker; other searches of it wait for that
+solve. A solve that outlasts a search (the hunter gives one indexer 90 s) still
+finishes, and the next search uses its clearance. The search trace says per
+indexer `kept clearance`, `new solve (N s)`, `solved by another search` or
+`not solved: <why>`.
+
 **An indexer is resting.** Skadi waits at least 2 s between two searches of
 one indexer (config `indexer_min_gap_secs`, or `min_gap_secs` in the indexer's
 own settings). After an HTTP 429 the indexer rests for the tracker's

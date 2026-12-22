@@ -157,6 +157,15 @@ pub const REGISTRY: &[ConfigKeySpec] = &[
         default: "2",
         tier: Tier::Tier1,
     },
+    // How long one FlareSolverr solve may take, in seconds (SKADI-T-0833). The
+    // solver gets all of it for the challenge; at least 30. Live, a solve
+    // through the VPN took over three minutes and succeeded.
+    ConfigKeySpec {
+        key: "flaresolverr_timeout_secs",
+        kind: ValueKind::U64,
+        default: "180",
+        tier: Tier::Tier1,
+    },
     // HTTP proxy for native cardigann tracker requests (SKADI-I-0036). In the
     // deploy stack this points at gluetun's HTTP proxy so indexer searches egress
     // via the VPN — the same exit IP FlareSolverr solves from, keeping
@@ -985,6 +994,10 @@ pub const HELP: &[(&str, &str)] = &[
     (
         "flaresolverr_url",
         "The URL of FlareSolverr, for trackers behind CloudFlare. Empty means no FlareSolverr.",
+    ),
+    (
+        "flaresolverr_timeout_secs",
+        "How long one FlareSolverr solve may take, in seconds (at least 30). Its cookies are then kept for that tracker until they expire or the tracker asks again.",
     ),
     (
         "cardigann_proxy_url",

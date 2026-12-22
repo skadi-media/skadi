@@ -1114,6 +1114,20 @@ fn detail_facts_reads_a_search_payload() {
     assert!(fact(&facts, "scope").is_none());
 }
 
+/// SKADI-T-0833: the search payload says how each challenge went; one nothing
+/// solved is flagged.
+#[wasm_bindgen_test]
+fn detail_facts_lists_challenge_outcomes() {
+    let facts = detail_facts(
+        r#"{"searched":["Show"],"challenges":[{"indexer":"EZTV","outcome":"kept clearance"},{"indexer":"1337x","outcome":"not solved: timeout"}]}"#,
+    );
+    assert_eq!(
+        fact(&facts, "challenges"),
+        Some("EZTV: kept clearance · 1337x: not solved: timeout")
+    );
+    assert!(facts.iter().any(|f| f.label == "challenges" && f.warn));
+}
+
 /// SKADI-T-0830: the search payload names the indexers asked and skipped.
 #[wasm_bindgen_test]
 fn detail_facts_lists_asked_and_skipped_indexers() {

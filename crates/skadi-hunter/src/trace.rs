@@ -95,6 +95,8 @@ pub fn search_detail(state: &crate::state::AcquireState) -> Option<String> {
         // (SKADI-T-0830).
         "asked": state.indexers_asked,
         "skipped": state.indexers_skipped,
+        // A kept clearance, a new solve, or not solved and why (SKADI-T-0833).
+        "challenges": state.indexer_challenges,
     });
     serde_json::to_string(&payload).ok()
 }

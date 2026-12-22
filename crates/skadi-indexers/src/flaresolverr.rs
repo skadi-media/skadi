@@ -6,11 +6,35 @@
 //!
 //! [FlareSolverr]: https://github.com/FlareSolverr/FlareSolverr
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde_json::json;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
+
+/// The default time a solve may take, in seconds (SKADI-T-0833). FlareSolverr
+/// had 60 s and the HTTP call 75 s; live, one solve through the VPN took over
+/// three minutes end to end and succeeded.
+pub const DEFAULT_SOLVE_TIMEOUT_SECS: u64 = 180;
+/// The shortest solve timeout [`set_timeout`] accepts.
+const MIN_SOLVE_TIMEOUT_SECS: u64 = 30;
+
+static SOLVE_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(DEFAULT_SOLVE_TIMEOUT_SECS);
+
+/// Set how long a solve may take (config `flaresolverr_timeout_secs`). Applies
+/// to the next solve; at least 30 s.
+pub fn set_timeout(secs: u64) {
+    SOLVE_TIMEOUT_SECS.store(secs.max(MIN_SOLVE_TIMEOUT_SECS), Ordering::Relaxed);
+}
+
+/// The solve timeout in force.
+#[must_use]
+pub fn timeout() -> Duration {
+    Duration::from_secs(SOLVE_TIMEOUT_SECS.load(Ordering::Relaxed))
+}
 
 /// Process-wide cap on concurrent solves (SKADI-T-0488).
 ///
@@ -57,6 +81,144 @@ pub struct Solved {
     pub user_agent: String,
     /// Cookies set by the solve (`cf_clearance`, …) — `(name, value)`.
     pub cookies: Vec<(String, String)>,
+    /// When the clearance runs out: the `cf_clearance` cookie's expiry, else
+    /// the earliest expiry among the cookies; `None` when they are session
+    /// cookies (kept until the tracker challenges again).
+    pub expires: Option<DateTime<Utc>>,
+}
+
+/// A clearance kept for one tracker host (SKADI-T-0833): the cookies and the
+/// user agent of a solve, sent on later direct requests until they expire or
+/// the tracker challenges again. The user agent must go with the cookies:
+/// Cloudflare rejects `cf_clearance` from a different browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Clearance {
+    pub cookies: Vec<(String, String)>,
+    pub user_agent: String,
+    pub expires: Option<DateTime<Utc>>,
+}
+
+type SolveResult = std::result::Result<Solved, String>;
+
+/// Kept clearances and in-flight solves, per host, process-wide: every
+/// indexer built for a host (the provider set is rebuilt on a settings change,
+/// `/search` builds its own) shares one clearance and one solve.
+#[derive(Default)]
+pub struct ClearanceStore {
+    kept: Mutex<HashMap<String, Clearance>>,
+    solving: Mutex<HashMap<String, watch::Receiver<Option<SolveResult>>>>,
+}
+
+/// The process-wide [`ClearanceStore`].
+pub fn clearances() -> &'static ClearanceStore {
+    static STORE: OnceLock<ClearanceStore> = OnceLock::new();
+    STORE.get_or_init(ClearanceStore::default)
+}
+
+impl ClearanceStore {
+    /// The kept clearance for `host`, if it has not expired.
+    #[must_use]
+    pub fn get(&self, host: &str, now: DateTime<Utc>) -> Option<Clearance> {
+        let mut kept = self.kept.lock().ok()?;
+        let c = kept.get(host)?.clone();
+        if c.expires.is_some_and(|e| e <= now) {
+            kept.remove(host);
+            return None;
+        }
+        Some(c)
+    }
+
+    /// Keep a solve's clearance for `host`.
+    pub fn keep(&self, host: &str, solved: &Solved) {
+        if solved.cookies.is_empty() && solved.user_agent.is_empty() {
+            return;
+        }
+        if let Ok(mut kept) = self.kept.lock() {
+            kept.insert(
+                host.to_string(),
+                Clearance {
+                    cookies: solved.cookies.clone(),
+                    user_agent: solved.user_agent.clone(),
+                    expires: solved.expires,
+                },
+            );
+        }
+    }
+
+    /// Drop `host`'s clearance: the tracker challenged a request that carried
+    /// it.
+    pub fn forget(&self, host: &str) {
+        if let Ok(mut kept) = self.kept.lock() {
+            kept.remove(host);
+        }
+    }
+
+    /// Whether a solve for `host` is running now.
+    #[must_use]
+    pub fn solving(&self, host: &str) -> bool {
+        self.solving.lock().is_ok_and(|s| s.contains_key(host))
+    }
+
+    /// Run `solve` for `host`, **one at a time per host**: when a solve for
+    /// the host is already running, wait for it instead of starting another.
+    /// Returns the solve's result and whether this caller ran it (`true`) or
+    /// waited for another's (`false`).
+    ///
+    /// The solve runs on its own task, so it finishes and its clearance is
+    /// kept even when the search that started it is dropped (the hunter gives
+    /// one indexer 90 s; a solve can take minutes).
+    pub async fn solve_once<F>(&self, host: &str, solve: F) -> (SolveResult, bool)
+    where
+        F: std::future::Future<Output = SolveResult> + Send + 'static,
+    {
+        let (mut rx, ran) = {
+            let Ok(mut solving) = self.solving.lock() else {
+                return (Err("flaresolverr: solve state poisoned".into()), false);
+            };
+            match solving.get(host) {
+                Some(rx) => (rx.clone(), false),
+                None => {
+                    let (tx, rx) = watch::channel(None);
+                    solving.insert(host.to_string(), rx.clone());
+                    let host = host.to_string();
+                    tokio::spawn(async move {
+                        let result = solve.await;
+                        let store = clearances();
+                        if let Ok(solved) = &result {
+                            store.keep(&host, solved);
+                        }
+                        if let Ok(mut solving) = store.solving.lock() {
+                            solving.remove(&host);
+                        }
+                        let _ = tx.send(Some(result));
+                    });
+                    (rx, true)
+                }
+            }
+        };
+        let result = match rx.wait_for(Option::is_some).await {
+            Ok(v) => v
+                .clone()
+                .unwrap_or_else(|| Err("flaresolverr: no result".into())),
+            Err(_) => Err("flaresolverr: the solve stopped without a result".into()),
+        };
+        (result, ran)
+    }
+}
+
+/// The clearance expiry of a solve's cookies (see [`Solved::expires`]).
+fn clearance_expiry(cookies: &[serde_json::Value]) -> Option<DateTime<Utc>> {
+    let at = |c: &serde_json::Value| {
+        c["expires"]
+            .as_f64()
+            .filter(|e| *e > 0.0)
+            .and_then(|e| DateTime::from_timestamp(e as i64, 0))
+    };
+    cookies
+        .iter()
+        .find(|c| c["name"].as_str() == Some("cf_clearance"))
+        .and_then(at)
+        .or_else(|| cookies.iter().filter_map(at).min())
 }
 
 /// A configured FlareSolverr endpoint.
@@ -70,10 +232,8 @@ impl FlareSolverr {
     /// Build a client for `base_url` (its `/v1` endpoint is used).
     #[must_use]
     pub fn new(base_url: &str) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(75))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        // No client-wide timeout: each solve sets its own from `timeout()`.
+        let client = reqwest::Client::new();
         Self {
             endpoint: format!("{}/v1", base_url.trim_end_matches('/')),
             client,
@@ -96,10 +256,13 @@ impl FlareSolverr {
             .acquire()
             .await
             .map_err(|_| "flaresolverr: solve slots closed".to_string())?;
+        // FlareSolverr gets the whole timeout for the challenge; the HTTP
+        // call gets 30 s more to bring the answer back (SKADI-T-0833).
+        let limit = timeout();
         let mut req = json!({
             "cmd": if post_data.is_some() { "request.post" } else { "request.get" },
             "url": url,
-            "maxTimeout": 60_000,
+            "maxTimeout": limit.as_millis() as u64,
         });
         if let Some(pd) = post_data {
             req["postData"] = json!(pd);
@@ -107,6 +270,7 @@ impl FlareSolverr {
         let resp = self
             .client
             .post(&self.endpoint)
+            .timeout(limit + Duration::from_secs(30))
             .json(&req)
             .send()
             .await
@@ -124,6 +288,9 @@ impl FlareSolverr {
             ));
         }
         let sol = &v["solution"];
+        let expires = sol["cookies"]
+            .as_array()
+            .and_then(|arr| clearance_expiry(arr));
         let cookies = sol["cookies"]
             .as_array()
             .map(|arr| {
@@ -142,6 +309,7 @@ impl FlareSolverr {
             body: sol["response"].as_str().unwrap_or("").to_string(),
             user_agent: sol["userAgent"].as_str().unwrap_or("").to_string(),
             cookies,
+            expires,
         })
     }
 }
@@ -203,6 +371,84 @@ mod tests {
         assert!(!is_challenge(200, "Just a moment"));
         // A 403 without CF markers is a plain forbidden, not a challenge.
         assert!(!is_challenge(403, "<h1>Access denied</h1>"));
+    }
+}
+
+#[cfg(test)]
+mod clearance_store_tests {
+    use super::*;
+
+    // At least two minutes by default (SKADI-T-0833).
+    const _: () = assert!(DEFAULT_SOLVE_TIMEOUT_SECS >= 120);
+
+    fn solved(expires: Option<DateTime<Utc>>) -> Solved {
+        Solved {
+            status: 200,
+            body: String::new(),
+            user_agent: "UA".into(),
+            cookies: vec![("cf_clearance".into(), "x".into())],
+            expires,
+        }
+    }
+
+    #[test]
+    fn a_clearance_is_kept_until_it_expires_or_is_forgotten() {
+        let store = ClearanceStore::default();
+        let now = Utc::now();
+        store.keep("t:443", &solved(Some(now + chrono::Duration::minutes(30))));
+        assert_eq!(store.get("t:443", now).unwrap().user_agent, "UA");
+        assert!(
+            store
+                .get("t:443", now + chrono::Duration::minutes(31))
+                .is_none(),
+            "expired"
+        );
+
+        store.keep("t:443", &solved(None));
+        assert!(
+            store
+                .get("t:443", now + chrono::Duration::days(9))
+                .is_some(),
+            "session cookie"
+        );
+        store.forget("t:443");
+        assert!(store.get("t:443", now).is_none());
+    }
+
+    #[test]
+    fn the_clearance_expiry_is_the_cf_clearance_cookie() {
+        let cookies = vec![
+            json!({"name": "__cf_bm", "value": "a", "expires": 1_000.0}),
+            json!({"name": "cf_clearance", "value": "b", "expires": 2_000.0}),
+        ];
+        assert_eq!(clearance_expiry(&cookies).unwrap().timestamp(), 2_000);
+        let session = vec![json!({"name": "s", "value": "a", "expires": -1})];
+        assert!(clearance_expiry(&session).is_none());
+    }
+
+    /// The solve gets the configured time: FlareSolverr's `maxTimeout`.
+    #[tokio::test]
+    async fn a_solve_asks_for_the_configured_timeout() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        set_timeout(5);
+        assert_eq!(timeout(), Duration::from_secs(30), "clamped to 30 s");
+        set_timeout(150);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1"))
+            .and(body_partial_json(json!({"maxTimeout": 150_000})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"status": "ok", "solution": {"status": 200, "response": "", "userAgent": "", "cookies": []}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        FlareSolverr::new(&server.uri())
+            .solve("https://t.test/", None)
+            .await
+            .unwrap();
+        set_timeout(DEFAULT_SOLVE_TIMEOUT_SECS);
     }
 }
 
@@ -308,11 +554,15 @@ mod concurrency_cap_tests {
 
     /// A cap of zero would deadlock every search rather than disable the solver.
     /// Disabling is what clearing `flaresolverr_url` is for.
-    #[test]
-    fn a_zero_cap_is_clamped_to_one() {
+    ///
+    /// A permit is waited for, not read off `available_permits`: other tests in
+    /// this binary run real solves that hold the shared slots for a moment.
+    #[tokio::test]
+    async fn a_zero_cap_is_clamped_to_one() {
         set_max_concurrent(0);
+        let permit = tokio::time::timeout(Duration::from_secs(10), slots().acquire()).await;
         assert!(
-            slots().available_permits() >= 1,
+            matches!(permit, Ok(Ok(_))),
             "zero must not mean 'no searches ever complete'"
         );
     }

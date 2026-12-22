@@ -64,8 +64,8 @@ pub use services::{
     try_services_for,
 };
 pub use state::{
-    AcquireState, STATE_KEY, SearchSpec, SearchTrigger, SkippedIndexer, SnatchFailure, SpecQuery,
-    TvScope, load_state, store_state,
+    AcquireState, IndexerChallenge, STATE_KEY, SearchSpec, SearchTrigger, SkippedIndexer,
+    SnatchFailure, SpecQuery, TvScope, load_state, store_state,
 };
 pub use status::{InMemoryStatusSink, StatusSink};
 pub use steps::indexer_flags;

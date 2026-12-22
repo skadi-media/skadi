@@ -298,6 +298,19 @@ pub struct AcquireState {
     /// The indexers `search` did not ask, and why (SKADI-T-0830).
     #[serde(default)]
     pub indexers_skipped: Vec<SkippedIndexer>,
+    /// How each challenge-fronted indexer's fetches went in this search:
+    /// a kept clearance, a new solve, or not solved and why (SKADI-T-0833).
+    #[serde(default)]
+    pub indexer_challenges: Vec<IndexerChallenge>,
+}
+
+/// How one indexer's challenge went during a search (SKADI-T-0833).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct IndexerChallenge {
+    pub indexer: String,
+    /// `kept clearance`, `new solve (N s)`, `solved by another search`, or
+    /// `not solved: <why>`.
+    pub outcome: String,
 }
 
 /// An indexer `search` left out of the fan-out, and why (SKADI-T-0830).
@@ -353,6 +366,7 @@ impl AcquireState {
             snatch_failures: Vec::new(),
             indexers_asked: Vec::new(),
             indexers_skipped: Vec::new(),
+            indexer_challenges: Vec::new(),
         }
     }
 

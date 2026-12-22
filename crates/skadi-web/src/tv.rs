@@ -22,7 +22,7 @@ use crate::library_toolbar::{
 };
 use crate::loading::{ListLoad, SkeletonKind};
 use crate::movies::{DiagnosticsPanel, HistoryPanel, ReleasesPanel, status_class, tmdb_img};
-use crate::ui::{FilterChip, LevelDot, PosterImg, tone};
+use crate::ui::{LevelDot, PosterImg, tone};
 
 /// The series wall's status chips; a series with every episode is "Complete".
 pub const TV_CHIPS: &[(&str, &str)] = &[
@@ -153,23 +153,10 @@ pub fn TvPage() -> impl IntoView {
             series.update(|ss| apply_report(ss, action, &report));
         },
     );
-    let genre_chips = move || {
-        let counts = crate::genre_counts(series.get().iter().map(|s| s.genres.as_slice()));
-        let active = genre_filter.get();
-        counts
-            .into_iter()
-            .map(|(name, n)| {
-                let is_active = active.as_deref() == Some(name.as_str());
-                let pick = name.clone();
-                view! {
-                    <FilterChip label=name.clone() count=n.to_string() active=is_active
-                        on_click=Callback::new(move |()| genre_filter.update(|g| {
-                            if g.as_deref() == Some(pick.as_str()) { *g = None } else { *g = Some(pick.clone()) }
-                        }))/>
-                }
-            })
-            .collect_view()
-    };
+    // The genres the wall's items carry, for the toolbar's Genre menu.
+    let genres = Signal::derive(move || {
+        series.with(|all| crate::genre_counts(all.iter().map(|s| s.genres.as_slice())))
+    });
 
     view! {
         <section class="library">
@@ -194,7 +181,10 @@ pub fn TvPage() -> impl IntoView {
                 sort=sort
                 sort_keys=VIDEO_SORT_KEYS
                 storage_key=TV_SORT_STORAGE
-                facets=move || view! { <div class="filter-chips genre-chips">{genre_chips}</div> }
+                genres=genres
+                genre=genre_filter
+                select=sel
+                can_select=Signal::derive(is_admin)
                 // Reactive inside: the slot renders once, and the role resolves later.
                 bulk=move || view! { {move || is_admin().then(|| view! {
                     <BulkBar

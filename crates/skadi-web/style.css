@@ -1227,8 +1227,8 @@ a.health-rollup:hover { border-color: var(--ice); }
   .ov-sec-head { flex-wrap: wrap; gap: 0.3rem 0.8rem; }
   .lib-head { flex-wrap: wrap; }
   .lib-head-right { flex-wrap: wrap; }
-  .filter-bar { flex-direction: column; align-items: stretch; }
-  .lib-filter { width: 100%; }
+  .filter-bar:not(.lib-toolbar) { flex-direction: column; align-items: stretch; }
+  .filter-bar:not(.lib-toolbar) .lib-filter { width: 100%; }
   .poster-grid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 12px 10px; }
   .detail-hero { height: 150px; margin: -14px -12px 0; }
   .detail-body { flex-direction: column; margin-top: -60px; gap: 0.8rem; }
@@ -1281,17 +1281,6 @@ a.health-rollup:hover { border-color: var(--ice); }
 .wanted-panel-head .spacer { flex: 1; }
 .wanted-bulk { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; margin-top: 0.6rem; font-size: 12.5px; }
 
-/* Genre facet under the status chips (SKADI-T-0605): a second, quieter row
-   that wraps — a library carries a dozen-plus genres and a scroll strip would
-   hide most of them. Empty (and therefore invisible) until metadata carries
-   genres. */
-.filter-chips.genre-chips {
-    flex-wrap: wrap;
-    margin-top: 0.35rem;
-}
-.filter-chips.genre-chips:empty {
-    display: none;
-}
 p.genres.muted {
     color: var(--muted);
     font-size: 0.92em;
@@ -1442,17 +1431,40 @@ p.genres.muted {
 /* Library toolbar (SKADI-T-0695): one component over the movie, TV and
    audiobook walls. The controls row keeps the old filter-bar layout; the
    bulk row (SKADI-T-0696) sits under it, full width. */
-.filter-bar.lib-toolbar { flex-direction: column; align-items: stretch; gap: 0.6rem; }
-.lib-toolbar-row {
-  display: flex; align-items: center; justify-content: space-between; gap: 1rem;
-  flex-wrap: wrap;
+.filter-bar.lib-toolbar {
+  flex-direction: column; align-items: stretch; gap: 0.6rem;
+  /* Stays under the header while the wall scrolls (SKADI-T-0820). */
+  position: sticky; top: var(--cl-header-h, 52px); z-index: 20;
+  background: var(--bg);
+  padding-top: 0.6rem; margin-top: -0.6rem;
 }
-.lib-sort { display: flex; align-items: center; gap: 0.35rem; margin-left: auto; }
+/* One row: what narrows the wall on the left, how it is shown on the right. */
+.lib-toolbar-row { display: flex; align-items: center; gap: 0.6rem 1rem; flex-wrap: wrap; }
+.lib-toolbar-filters { display: flex; align-items: center; gap: 0.5rem 0.8rem; flex-wrap: wrap; min-width: 0; }
+.lib-toolbar-filters .filter-chips { flex-wrap: nowrap; }
+.lib-toolbar-tools { display: flex; align-items: center; gap: 0.6rem; margin-left: auto; }
+/* The sort names itself (its select reads "Title", "Added"); the word "Sort"
+   and a wide filter pushed the audiobook row onto two lines. */
+.lib-toolbar-tools .org-label { display: none; }
+.lib-toolbar-tools .lib-filter { width: 190px; }
+.lib-genre { display: flex; align-items: center; gap: 0.4rem; }
+.lib-genre-n { margin-left: auto; padding-left: 1.2rem; color: var(--muted); font-size: 11px; }
+.lib-sort { display: flex; align-items: center; gap: 0.35rem; }
 .lib-toolbar-bulk { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
 .lib-toolbar-bulk:empty { display: none; }
+/* A tile that takes the keyboard focus scrolls clear of the header and the
+   toolbar. */
+.poster-tile { scroll-margin-top: 150px; }
 @media (max-width: 720px) {
-  .lib-toolbar-row { flex-direction: column; align-items: stretch; }
-  .lib-sort { margin-left: 0; }
+  /* Two rows at most: the filters scroll sideways in their row, and the
+     text filter takes what is left of the second. */
+  .lib-toolbar-filters { flex-wrap: nowrap; overflow-x: auto; flex: 1 1 100%; scrollbar-width: none; }
+  .lib-toolbar-filters > * { flex: none; }
+  /* The Genre menu first: at the end of the strip it was off the screen,
+     with nothing to say it was there. */
+  .lib-toolbar-filters .lib-genre { order: -1; }
+  .lib-toolbar-tools { flex: 1 1 100%; margin-left: 0; }
+  .lib-toolbar-tools .lib-filter { flex: 1; width: auto; min-width: 0; }
 }
 /* Library multi-select + bulk bar (SKADI-T-0696). */
 .lib-toolbar-bulk .bulk-count { color: var(--fg); font-size: 13px; min-width: 6.5em; }

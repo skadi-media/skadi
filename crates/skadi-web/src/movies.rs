@@ -29,7 +29,7 @@ use crate::library_toolbar::{
     stored_sort,
 };
 use crate::loading::{ListLoad, SkeletonKind};
-use crate::ui::{FilterChip, LevelDot, PosterImg, mirror, tone};
+use crate::ui::{LevelDot, PosterImg, mirror, tone};
 
 /// The movie wall's status chips (SKADI-T-0245).
 pub const MOVIE_CHIPS: &[(&str, &str)] = &[
@@ -147,23 +147,10 @@ pub fn MoviesPage() -> impl IntoView {
             movies.update(|ms| apply_report(ms, action, &report));
         },
     );
-    let genre_chips = move || {
-        let counts = crate::genre_counts(movies.get().iter().map(|m| m.genres.as_slice()));
-        let active = genre_filter.get();
-        counts
-            .into_iter()
-            .map(|(name, n)| {
-                let is_active = active.as_deref() == Some(name.as_str());
-                let pick = name.clone();
-                view! {
-                    <FilterChip label=name.clone() count=n.to_string() active=is_active
-                        on_click=Callback::new(move |()| genre_filter.update(|g| {
-                            if g.as_deref() == Some(pick.as_str()) { *g = None } else { *g = Some(pick.clone()) }
-                        }))/>
-                }
-            })
-            .collect_view()
-    };
+    // The genres the wall's items carry, for the toolbar's Genre menu.
+    let genres = Signal::derive(move || {
+        movies.with(|all| crate::genre_counts(all.iter().map(|m| m.genres.as_slice())))
+    });
 
     view! {
         <section class="library">
@@ -190,7 +177,10 @@ pub fn MoviesPage() -> impl IntoView {
                 sort=sort
                 sort_keys=VIDEO_SORT_KEYS
                 storage_key=MOVIES_SORT_STORAGE
-                facets=move || view! { <div class="filter-chips genre-chips">{genre_chips}</div> }
+                genres=genres
+                genre=genre_filter
+                select=sel
+                can_select=Signal::derive(is_admin)
                 // Reactive inside: the slot renders once, and the role resolves later.
                 bulk=move || view! { {move || is_admin().then(|| view! {
                     <BulkBar

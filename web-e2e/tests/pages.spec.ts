@@ -388,7 +388,7 @@ test("Back returns a library to its filter and its scroll position", async ({ pa
 
   // The genre goes into the address, and replaces the history entry.
   const entries = await page.evaluate(() => history.length);
-  await page.getByRole("button", { name: /^Horror/ }).click();
+  await steps.whenPicksGenre(page, "Horror");
   await expect(page).toHaveURL(/\/movies\?genre=Horror$/);
   await expect(page.locator(".poster-tile")).toHaveCount(30);
   await page.getByRole("textbox", { name: /Filter/ }).fill("Film");
@@ -405,7 +405,7 @@ test("Back returns a library to its filter and its scroll position", async ({ pa
   await page.goBack();
   await expect(page).toHaveURL(/\/movies\?genre=Horror&q=Film$/);
   await expect(page.locator(".poster-tile")).toHaveCount(30);
-  await expect(page.getByRole("button", { name: /^Horror/ })).toHaveAttribute("aria-pressed", "true");
+  await expect(steps.genreChip(page, "Horror")).toBeVisible();
   await expect.poll(() => scrollY(page)).toBe(400);
 
   // Open a film, then "← Library": back in history, not a new entry.
@@ -431,7 +431,7 @@ test("a library address opens the same filtered list", async ({ page, request })
   await page.goto("/movies?genre=Comedy&q=Film%201&sort=title:desc");
   // Comedy is the odd numbers; "Film 1" keeps 11, 13, 15, 17, 19.
   await expect(page.locator(".poster-tile")).toHaveCount(5);
-  await expect(page.getByRole("button", { name: /^Comedy/ })).toHaveAttribute("aria-pressed", "true");
+  await expect(steps.genreChip(page, "Comedy")).toBeVisible();
   await expect(page.getByRole("textbox", { name: /Filter/ })).toHaveValue("Film 1");
   await expect(page.locator(".poster-tile").first()).toHaveAttribute("aria-label", /^Film 19/);
   // A value the wall does not offer is ignored.

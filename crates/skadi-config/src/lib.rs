@@ -632,6 +632,45 @@ pub const REGISTRY: &[ConfigKeySpec] = &[
         default: "1024",
         tier: Tier::Tier1,
     },
+    // The browser audio stream (SKADI-T-0811): segments of a video with its
+    // audio as stereo AAC, in `.skadi-hls` under this folder. Empty: under
+    // the download buffer when it is set, else the system's temporary
+    // folder. Never the library.
+    ConfigKeySpec {
+        key: "playback.hls_dir",
+        kind: ValueKind::Path,
+        default: "",
+        tier: Tier::Tier1,
+    },
+    // Segments, and sessions not heard from, older than this are deleted.
+    ConfigKeySpec {
+        key: "playback.hls_idle_mins",
+        kind: ValueKind::U64,
+        default: "15",
+        tier: Tier::Tier1,
+    },
+    // Past this size the oldest segments are deleted; 0 is no cap.
+    ConfigKeySpec {
+        key: "playback.hls_max_gb",
+        kind: ValueKind::U64,
+        default: "20",
+        tier: Tier::Tier1,
+    },
+    // Under this much free space on the folder's disk no segment is made;
+    // 0 is no floor.
+    ConfigKeySpec {
+        key: "playback.hls_min_free_gb",
+        kind: ValueKind::U64,
+        default: "20",
+        tier: Tier::Tier1,
+    },
+    // ffmpeg processes making segments at once, over all viewers.
+    ConfigKeySpec {
+        key: "playback.hls_max_streams",
+        kind: ValueKind::U64,
+        default: "4",
+        tier: Tier::Tier1,
+    },
     // Worker (the `SKADI_WORKER_*` surface; defaults match its current
     // `Config::from_env`).
     ConfigKeySpec {

@@ -42,6 +42,8 @@ web-sys = { version = "0.3", features = [
     "HtmlVideoElement", "XmlHttpRequest",
     "TextTrack", "TextTrackList", "TextTrackMode",
     "XmlHttpRequestResponseType", "ProgressEvent", "Blob", "Url", "Storage",
+    # A wall's state in the page address, and Back (SKADI-T-0819).
+    "History", "Location",
     "Event",
     # OPFS offline book storage (SKADI-T-0332).
     "StorageManager", "FileSystemDirectoryHandle", "FileSystemFileHandle",

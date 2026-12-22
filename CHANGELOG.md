@@ -9,6 +9,7 @@ All notable changes to this project will be documented in this file.
 - Web: a library comes back as you left it. The status, genre, text filter, sort and the audiobook "Organize by" mode are in the page address (`/movies?genre=Horror&sort=added:desc`), so a link opens the same list. Back from a film, show or book returns to the same filter and the same scroll position, and "← Library" goes back in history when a tile opened the page (SKADI-T-0819).
 
 ### Fixed
+- Fewer repeat searches. An upgrade or a season pack that finds nothing waits 6 h, 12 h, 24 h, then 72 h before the sweep searches it again; before, it was searched on every sweep. A season pack and an episode of the same season are not searched at the same time. A run holds its item until its workflow ends, not for at most an hour, so the sweep no longer starts a second run beside a long download; "another run for this acquirable is already in flight" is logged once per run (SKADI-T-0832).
 - Web: the film and book pages fit a phone. At phone width the text beside the poster was as wide as its longest line, so the synopsis and the file row were cut off at the right edge (SKADI-T-0814).
 
 ## [0.2.8] - 2026-12-21

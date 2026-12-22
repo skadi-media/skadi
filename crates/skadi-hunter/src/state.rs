@@ -70,6 +70,27 @@ pub struct SearchSpec {
     pub original_language: Option<String>,
 }
 
+impl SearchSpec {
+    /// The season group of a TV search, `(key, is_pack)` (SKADI-T-0832), or
+    /// `None` outside TV. The key names the show (titles, year and ids, which
+    /// the episode and season-pack seeds build the same way) and the season.
+    #[must_use]
+    pub fn season_group(&self) -> Option<(String, bool)> {
+        if self.kind != MediaKind::Series {
+            return None;
+        }
+        let tv = self.tv.as_ref()?;
+        let key = serde_json::json!({
+            "titles": self.titles,
+            "year": self.year,
+            "ids": self.external_ids,
+            "season": tv.season,
+        })
+        .to_string();
+        Some((key, tv.episode.is_none()))
+    }
+}
+
 /// What started a search (SKADI-T-0539).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -416,6 +437,32 @@ mod tests {
             series: None,
             tags: None,
         }
+    }
+
+    /// SKADI-T-0832: an episode and its season's pack share a group; another
+    /// season, or a film, does not.
+    #[test]
+    fn season_group_joins_a_pack_and_its_episodes() {
+        let scoped = |season: u16, episode: Option<u16>| {
+            let mut s = spec(MediaKind::Series, SearchTrigger::Automatic, 1);
+            s.tv = Some(TvScope {
+                season,
+                episode,
+                absolute: None,
+                air_date: None,
+            });
+            s
+        };
+        let (ep_key, ep_pack) = scoped(1, Some(3)).season_group().unwrap();
+        let (pack_key, is_pack) = scoped(1, None).season_group().unwrap();
+        assert_eq!(ep_key, pack_key);
+        assert!(!ep_pack && is_pack);
+        assert_ne!(scoped(2, None).season_group().unwrap().0, pack_key);
+        assert!(
+            spec(MediaKind::Movie, SearchTrigger::Automatic, 1)
+                .season_group()
+                .is_none()
+        );
     }
 
     /// SKADI-T-0690: the live queue's item name.

@@ -355,9 +355,14 @@ fn TopBarTools() -> impl IntoView {
     let go_add = Callback::new(move |()| navigate("/add", Default::default()));
     view! {
         <div class="topbar-tools">
+            // One search for the whole library (SKADI-T-0823). It also
+            // offers what the catalog has to add, so "Add media" is a
+            // plain icon now.
+            <crate::search::GlobalSearch/>
             <HealthBadge/>
             {move || can_contribute().then(|| view! {
-                <Button on_click=go_add class:add-media=true>"+ Add media"</Button>
+                <Button variant="subtle" on_click=go_add class:add-media=true
+                    title="Add media" aria_label="Add media">"+"</Button>
             })}
             <AccountMenu/>
         </div>

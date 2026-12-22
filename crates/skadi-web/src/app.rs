@@ -123,6 +123,8 @@ pub fn App() -> impl IntoView {
     // The theme state, once at the root (SKADI-T-0720): the toggle on the
     // Settings pages reads it. The init script in index.html has already set
     // the stored choice on <html>.
+    // Before the router mounts: note each Back / Forward (SKADI-T-0819).
+    crate::library_url::install();
     aurora_leptos::theme::provide_theme();
     // Aurora's toast queue (SKADI-T-0719): views show a result with
     // `use_context::<Toaster>()`; one ToastStack below draws them.
@@ -303,6 +305,7 @@ pub fn AppFrame(children: Children) -> impl IntoView {
         // Each page has its own title (SKADI-T-0818). A detail page sets the
         // name of its item after this, when the item loads.
         if prev.as_deref() != Some(path.as_str()) {
+            crate::library_url::on_route(&path);
             crate::ui::set_page_title(crate::ui::route_title(&path).unwrap_or(""));
         }
         if prev.is_some_and(|p| p != path) {

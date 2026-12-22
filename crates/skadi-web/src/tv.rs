@@ -67,13 +67,36 @@ pub fn TvPage() -> impl IntoView {
     let series = RwSignal::new(Vec::<api::Series>::new());
     // First load, failure and Retry (SKADI-T-0698).
     let load = ListLoad::new();
-    let lib_filter = RwSignal::new("all");
-    let lib_text = RwSignal::new(String::new());
-    // Sort (SKADI-T-0695), remembered across reloads.
+    // The address holds the wall's state (SKADI-T-0819): each of these
+    // starts from its query parameter and is written back on a change.
+    use crate::library_url as url;
+    let lib_filter = RwSignal::new(url::pick(
+        url::param(url::STATUS).as_deref(),
+        TV_CHIPS.iter().map(|(k, _)| *k),
+        "all",
+    ));
+    let lib_text = RwSignal::new(url::param(url::TEXT).unwrap_or_default());
+    // Sort (SKADI-T-0695), remembered across reloads. The address wins.
     let sort = stored_sort(TV_SORT_STORAGE, VIDEO_SORT_KEYS);
+    if let Some(s) = url::param(url::SORT)
+        .and_then(|s| crate::library_toolbar::SortState::decode(&s, VIDEO_SORT_KEYS))
+    {
+        sort.set(s);
+    }
     // Genre facet (SKADI-T-0605): one chip per genre the loaded items carry,
     // most common first; empty until the server has refreshed metadata.
-    let genre_filter = RwSignal::new(None::<String>);
+    let genre_filter = RwSignal::new(url::param(url::GENRE));
+    url::sync(move || {
+        url::wall_pairs(
+            lib_filter.get(),
+            genre_filter.get(),
+            lib_text.get(),
+            sort.get(),
+            "none",
+        )
+    });
+    url::track_scroll();
+    url::restore_scroll(move || series.with(|s| !s.is_empty()));
     // Import and the settings gear are operator surfaces, and were offered to
     // every role — the per-role sweep walks the nav strips and never saw these
     // in-page links (SKADI-T-0639). Gate on a *known* admin so an unresolved
@@ -209,6 +232,7 @@ fn series_tile(s: api::Series, sel: Option<Selection>) -> AnyView {
         _ => false,
     };
     let space_href = href.clone();
+    let click_href = href.clone();
     let base = if s.monitored {
         "poster-tile"
     } else {
@@ -249,6 +273,8 @@ fn series_tile(s: api::Series, sel: Option<Selection>) -> AnyView {
                 move |ev| {
                     if toggle() {
                         ev.prevent_default();
+                    } else {
+                        crate::library_url::mark_opened_from_wall(&ev, &click_href);
                     }
                 }
             }
@@ -464,7 +490,12 @@ pub fn SeriesDetailPage() -> impl IntoView {
                 <div class="page-head">
                     // A real link (movies/audiobooks parity) — the old
                     // programmatic-nav <button> didn't navigate (SKADI-T-0329).
-                    <Button variant="subtle" size="xs" href="/tv">"← Library"</Button>
+                    <Button variant="subtle" size="xs" href="/tv"
+                on:click=move |ev| {
+                    // Back in history when a tile of the wall opened this
+                    // page (SKADI-T-0819).
+                    crate::library_url::back_to_wall(&ev, "/tv");
+                }>"← Library"</Button>
                 </div>
                 <div class="detail" class:no-hero=no_hero>
                     {backdrop.map(|src| view! {

@@ -687,14 +687,41 @@ pub fn AudiobooksPage() -> impl IntoView {
     // First load, failure and Retry (SKADI-T-0698). Retry bumps `reload`.
     let load = ListLoad::new();
     // Library-wall filters (SKADI-T-0253): status chip + free-text filter.
-    let lib_filter = RwSignal::new("all");
-    let lib_text = RwSignal::new(String::new());
+    // The address holds the wall's state (SKADI-T-0819): each of these
+    // starts from its query parameter and is written back on a change.
+    use crate::library_url as url;
+    let lib_filter = RwSignal::new(url::pick(
+        url::param(url::STATUS).as_deref(),
+        BOOK_CHIPS.iter().map(|(k, _)| *k),
+        "all",
+    ));
+    let lib_text = RwSignal::new(url::param(url::TEXT).unwrap_or_default());
     // "Organize by" pivot (SKADI-T-0254): "none" (flat wall), "author", or "series".
-    let organize = RwSignal::new("none");
+    let organize = RwSignal::new(url::pick(
+        url::param(url::ORGANIZE).as_deref(),
+        ["author", "series"],
+        "none",
+    ));
     // Sort of the flat wall (SKADI-T-0695), remembered across reloads. The
     // author and series clusters keep their own order, so the control hides
-    // while the wall is organized.
+    // while the wall is organized. The address wins over the remembered sort.
     let sort = stored_sort(AUDIOBOOKS_SORT_STORAGE, BOOK_SORT_KEYS);
+    if let Some(s) = url::param(url::SORT)
+        .and_then(|s| crate::library_toolbar::SortState::decode(&s, BOOK_SORT_KEYS))
+    {
+        sort.set(s);
+    }
+    url::sync(move || {
+        url::wall_pairs(
+            lib_filter.get(),
+            None,
+            lib_text.get(),
+            sort.get(),
+            organize.get(),
+        )
+    });
+    url::track_scroll();
+    url::restore_scroll(move || books.with(|b| !b.is_empty()));
     // Cluster keys (`<mode>:<name>`) currently expanded — clusters are collapsed by
     // default so an organized wall scrolls fast. Keyed by mode so expansion persists
     // per pivot and survives filter/search re-renders.
@@ -1058,6 +1085,7 @@ fn cover_tile_in(b: api::Book, sel: Option<Selection>) -> AnyView {
         _ => false,
     };
     let space_href = href.clone();
+    let click_href = href.clone();
     let base = if b.monitored {
         "poster-tile book"
     } else {
@@ -1096,6 +1124,8 @@ fn cover_tile_in(b: api::Book, sel: Option<Selection>) -> AnyView {
                 move |ev| {
                     if toggle() {
                         ev.prevent_default();
+                    } else {
+                        crate::library_url::mark_opened_from_wall(&ev, &click_href);
                     }
                 }
             }
@@ -1798,7 +1828,12 @@ pub fn BookDetailPage() -> impl IntoView {
 
     view! {
         <div class="page-head">
-            <Button variant="subtle" size="xs" href="/audiobooks">"← Library"</Button>
+            <Button variant="subtle" size="xs" href="/audiobooks"
+                on:click=move |ev| {
+                    // Back in history when a tile of the wall opened this
+                    // page (SKADI-T-0819).
+                    crate::library_url::back_to_wall(&ev, "/audiobooks");
+                }>"← Library"</Button>
         </div>
         {move || error.get().map(|e| view! { <Alert color=token::BAD>{e}</Alert> })}
         {body}

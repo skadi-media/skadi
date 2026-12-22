@@ -1,6 +1,6 @@
 // Pages the Ralph loop (SKADI-T-0681 … T-0700) could only cover with wasm DOM
 // tests, now in a live browser against the harness (SKADI-T-0713).
-import { test, expect, Page } from "@playwright/test";
+import { test, expect, Page, APIRequestContext } from "@playwright/test";
 import * as path from "path";
 import * as steps from "./steps";
 
@@ -354,6 +354,90 @@ test("Activity shows its name once, and New is called New", async ({ page }) => 
   await page.goto("/new");
   await expect(page.getByRole("heading", { name: "New", exact: true })).toBeVisible();
   await expect(page).toHaveTitle("New \u2013 Skadi");
+});
+
+// SKADI-T-0819: a wall comes back as you left it. The harness knows one
+// film, so the list is 60 copies of it, half of them Horror.
+async function givenSixtyFilms(page: Page, request: APIRequestContext) {
+  await steps.givenDomainEnabled(request, "movies");
+  await steps.givenMovieAdded(request, 603, LIBRARY);
+  const one = ((await (await request.get(`${steps.API}/movies`)).json()) as Record<string, unknown>[])[0];
+  const films = Array.from({ length: 60 }, (_, i) => ({
+    ...one,
+    id: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+    title: `Film ${String(i).padStart(2, "0")}`,
+    sort_title: `film ${String(i).padStart(2, "0")}`,
+    genres: [i % 2 === 0 ? "Horror" : "Comedy"],
+  }));
+  await page.route(`**${steps.API}/movies`, (r) =>
+    r.request().method() === "GET" ? r.fulfill({ json: films }) : r.fallback(),
+  );
+  await page.route(new RegExp(`${steps.API}/movies/00000000-[0-9a-f-]+$`), (r) => {
+    const id = new URL(r.request().url()).pathname.split("/").pop();
+    return r.fulfill({ json: films.find((f) => f.id === id) });
+  });
+}
+
+const scrollY = (page: Page) => page.evaluate(() => Math.round(window.scrollY));
+
+test("Back returns a library to its filter and its scroll position", async ({ page, request }) => {
+  await givenSixtyFilms(page, request);
+  await page.setViewportSize({ width: 900, height: 500 });
+  await page.goto("/movies");
+  await expect(page.locator(".poster-tile")).toHaveCount(60);
+
+  // The genre goes into the address, and replaces the history entry.
+  const entries = await page.evaluate(() => history.length);
+  await page.getByRole("button", { name: /^Horror/ }).click();
+  await expect(page).toHaveURL(/\/movies\?genre=Horror$/);
+  await expect(page.locator(".poster-tile")).toHaveCount(30);
+  await page.getByRole("textbox", { name: /Filter/ }).fill("Film");
+  await expect(page).toHaveURL(/genre=Horror&q=Film$/);
+  expect(await page.evaluate(() => history.length)).toBe(entries);
+
+  await page.evaluate(() => window.scrollTo(0, 400));
+  await expect.poll(() => scrollY(page)).toBe(400);
+  await page.waitForTimeout(200); // the scroll listener has saved it
+
+  // Open a film, then the browser's Back.
+  await page.locator(".poster-tile").nth(12).click();
+  await expect(page).toHaveURL(/\/movies\/00000000-/);
+  await page.goBack();
+  await expect(page).toHaveURL(/\/movies\?genre=Horror&q=Film$/);
+  await expect(page.locator(".poster-tile")).toHaveCount(30);
+  await expect(page.getByRole("button", { name: /^Horror/ })).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(() => scrollY(page)).toBe(400);
+
+  // Open a film, then "← Library": back in history, not a new entry.
+  await page.locator(".poster-tile").nth(12).click();
+  await expect(page).toHaveURL(/\/movies\/00000000-/);
+  const onDetail = await page.evaluate(() => history.length);
+  await page.getByRole("link", { name: "← Library" }).click();
+  await expect(page).toHaveURL(/\/movies\?genre=Horror&q=Film$/);
+  await expect.poll(() => scrollY(page)).toBe(400);
+  expect(await page.evaluate(() => history.length)).toBe(onDetail);
+  await page.goForward();
+  await expect(page).toHaveURL(/\/movies\/00000000-/);
+
+  // A plain link to the library starts at the top, with no filter.
+  await steps.sidebarLink(page, "Movies").click();
+  await expect(page).toHaveURL(/\/movies$/);
+  await expect(page.locator(".poster-tile")).toHaveCount(60);
+  expect(await scrollY(page)).toBe(0);
+});
+
+test("a library address opens the same filtered list", async ({ page, request }) => {
+  await givenSixtyFilms(page, request);
+  await page.goto("/movies?genre=Comedy&q=Film%201&sort=title:desc");
+  // Comedy is the odd numbers; "Film 1" keeps 11, 13, 15, 17, 19.
+  await expect(page.locator(".poster-tile")).toHaveCount(5);
+  await expect(page.getByRole("button", { name: /^Comedy/ })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("textbox", { name: /Filter/ })).toHaveValue("Film 1");
+  await expect(page.locator(".poster-tile").first()).toHaveAttribute("aria-label", /^Film 19/);
+  // A value the wall does not offer is ignored.
+  await page.goto("/movies?status=nonsense&sort=nonsense");
+  await expect(page.locator(".poster-tile")).toHaveCount(60);
+  await expect(page.getByRole("button", { name: /^All/ })).toHaveAttribute("aria-pressed", "true");
 });
 
 test("an indexer card says when it was last tested", async ({ page, request }) => {

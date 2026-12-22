@@ -300,6 +300,11 @@ pub fn AppFrame(children: Children) -> impl IntoView {
     let location = leptos_router::hooks::use_location();
     Effect::new(move |prev: Option<String>| {
         let path = location.pathname.get();
+        // Each page has its own title (SKADI-T-0818). A detail page sets the
+        // name of its item after this, when the item loads.
+        if prev.as_deref() != Some(path.as_str()) {
+            crate::ui::set_page_title(crate::ui::route_title(&path).unwrap_or(""));
+        }
         if prev.is_some_and(|p| p != path) {
             if nav_open.get_untracked() {
                 nav_open.set(false);

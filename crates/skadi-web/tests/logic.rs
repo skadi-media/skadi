@@ -3819,3 +3819,46 @@ fn a_tile_prefers_the_skadi_poster_and_keeps_the_provider_url() {
     assert_eq!(src, None);
     assert_eq!(fallback.as_deref(), Some("https://image.example.org/p.jpg"));
 }
+
+// ---- page titles (SKADI-T-0818) ------------------------------------------------
+
+#[wasm_bindgen_test]
+fn each_page_has_its_own_title() {
+    use skadi_web::ui::{document_title, route_title};
+    assert_eq!(route_title("/"), Some("Overview"));
+    assert_eq!(route_title("/movies"), Some("Movies"));
+    assert_eq!(route_title("/movies/"), Some("Movies"));
+    // A detail page starts with the name of its library.
+    assert_eq!(route_title("/movies/3e943105"), Some("Movies"));
+    assert_eq!(route_title("/tv/3e943105"), Some("TV"));
+    assert_eq!(
+        route_title("/audiobooks/authors/3e943105"),
+        Some("Audiobooks")
+    );
+    // A static page under a library is not the library.
+    assert_eq!(route_title("/movies/config"), Some("Movies settings"));
+    assert_eq!(route_title("/audiobooks/discover"), Some("Discover"));
+    // "/moviesx" is not under "/movies".
+    assert_eq!(route_title("/moviesx"), None);
+    assert_eq!(route_title("/nowhere"), None);
+
+    assert_eq!(document_title("Movies"), "Movies \u{2013} Skadi");
+    assert_eq!(document_title("  "), "Skadi");
+}
+
+#[wasm_bindgen_test]
+fn the_sidebar_word_is_the_page_word() {
+    use skadi_web::ui::route_title;
+    // The sidebar links (app.rs) and the name of the page each opens.
+    for (href, label) in [
+        ("/", "Overview"),
+        ("/new", "New"),
+        ("/activity", "Activity"),
+        ("/wanted", "Wanted"),
+        ("/movies", "Movies"),
+        ("/tv", "TV"),
+        ("/audiobooks", "Audiobooks"),
+    ] {
+        assert_eq!(route_title(href), Some(label), "{href}");
+    }
+}

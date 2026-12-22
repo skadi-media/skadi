@@ -228,11 +228,19 @@ pub fn movie_lib_status(m: &api::Movie) -> &'static str {
 fn poster_tile(m: api::Movie, sel: Option<Selection>) -> AnyView {
     let id = m.id.clone();
     // Open the full-page detail (the drawer was dropped).
+    // A real link (SKADI-T-0818): the browser opens it in a new tab, shows
+    // its address and copies it. The router takes a plain click. In select
+    // mode the click toggles the tile and does not navigate.
+    let href = format!("/movies/{id}");
     let nav = use_navigate();
-    let open = move || match sel {
-        Some(s) if s.mode.get_untracked() => s.toggle(&id),
-        _ => nav(&format!("/movies/{id}"), Default::default()),
+    let toggle_if_selecting = move || match sel {
+        Some(s) if s.mode.get_untracked() => {
+            s.toggle(&id);
+            true
+        }
+        _ => false,
     };
+    let space_href = href.clone();
     let base = if m.monitored {
         "poster-tile"
     } else {
@@ -262,19 +270,28 @@ fn poster_tile(m: api::Movie, sel: Option<Selection>) -> AnyView {
     let tile_id = m.id.clone();
 
     view! {
-        <div
+        <a
             class=class
-            tabindex="0"
+            href=href
             role=tile_role(sel)
             aria-checked=tile_checked(sel, tile_id)
             aria-label=label
             on:click={
-                let open = open.clone();
-                move |_| open()
+                let toggle = toggle_if_selecting.clone();
+                move |ev| {
+                    if toggle() {
+                        ev.prevent_default();
+                    }
+                }
             }
             on:keydown=move |ev| {
-                if crate::a11y::activates(&ev) {
-                    open();
+                // Enter is the link's own key. Space is kept from the tile
+                // this was (SKADI-T-0700).
+                if ev.key() == " " && crate::a11y::activates(&ev) {
+                    ev.prevent_default();
+                    if !toggle_if_selecting() {
+                        nav(&space_href, Default::default());
+                    }
                 }
             }
         >
@@ -293,7 +310,7 @@ fn poster_tile(m: api::Movie, sel: Option<Selection>) -> AnyView {
                     <span class="tile-title">{title}</span>
                     <span class="tile-sub mono">{year}</span>
             </div>
-        </div>
+        </a>
     }
     .into_any()
 }
@@ -306,6 +323,12 @@ fn poster_tile(m: api::Movie, sel: Option<Selection>) -> AnyView {
 pub fn MovieDetailPage() -> impl IntoView {
     let params = use_params_map();
     let movie = RwSignal::new(None::<api::Movie>);
+    // The film's name in the browser tab (SKADI-T-0818).
+    Effect::new(move |_| {
+        if let Some(title) = movie.with(|m| m.as_ref().map(|m| m.title.clone())) {
+            crate::ui::set_page_title(&title);
+        }
+    });
     let kinds = RwSignal::new(HashMap::<String, String>::new());
     let acquire_status = RwSignal::new(HashMap::<String, Result<String, String>>::new());
     let busy = RwSignal::new(false);

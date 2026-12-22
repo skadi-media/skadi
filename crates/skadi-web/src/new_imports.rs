@@ -301,7 +301,7 @@ pub fn NewImportsPage() -> impl IntoView {
     };
 
     view! {
-        <PageHeader title="New imports" sub="newest first"
+        <PageHeader title="New" sub="newest first"
             meta=Box::new(move || view! {
                 <span class="ni-count mono">{move || count.get().map(count_label).unwrap_or_default()}</span>
             }.into_any())/>

@@ -196,11 +196,19 @@ pub fn TvPage() -> impl IntoView {
 /// toggles the tile in select mode (SKADI-T-0696).
 fn series_tile(s: api::Series, sel: Option<Selection>) -> AnyView {
     let id = s.id.clone();
+    // A real link (SKADI-T-0818): the browser opens it in a new tab, shows
+    // its address and copies it. The router takes a plain click. In select
+    // mode the click toggles the tile and does not navigate.
+    let href = format!("/tv/{id}");
     let nav = use_navigate();
-    let open = move || match sel {
-        Some(x) if x.mode.get_untracked() => x.toggle(&id),
-        _ => nav(&format!("/tv/{id}"), Default::default()),
+    let toggle_if_selecting = move || match sel {
+        Some(x) if x.mode.get_untracked() => {
+            x.toggle(&id);
+            true
+        }
+        _ => false,
     };
+    let space_href = href.clone();
     let base = if s.monitored {
         "poster-tile"
     } else {
@@ -230,19 +238,28 @@ fn series_tile(s: api::Series, sel: Option<Selection>) -> AnyView {
     let tile_id = s.id.clone();
 
     view! {
-        <div
+        <a
             class=class
-            tabindex="0"
+            href=href
             role=tile_role(sel)
             aria-checked=tile_checked(sel, tile_id)
             aria-label=label
             on:click={
-                let open = open.clone();
-                move |_| open()
+                let toggle = toggle_if_selecting.clone();
+                move |ev| {
+                    if toggle() {
+                        ev.prevent_default();
+                    }
+                }
             }
             on:keydown=move |ev| {
-                if crate::a11y::activates(&ev) {
-                    open();
+                // Enter is the link's own key. Space is kept from the tile
+                // this was (SKADI-T-0700).
+                if ev.key() == " " && crate::a11y::activates(&ev) {
+                    ev.prevent_default();
+                    if !toggle_if_selecting() {
+                        nav(&space_href, Default::default());
+                    }
                 }
             }
         >
@@ -257,7 +274,7 @@ fn series_tile(s: api::Series, sel: Option<Selection>) -> AnyView {
                     <span class="tile-title">{title}</span>
                     <span class="tile-sub mono">{year}</span>
             </div>
-        </div>
+        </a>
     }
     .into_any()
 }
@@ -268,6 +285,12 @@ fn series_tile(s: api::Series, sel: Option<Selection>) -> AnyView {
 pub fn SeriesDetailPage() -> impl IntoView {
     let params = use_params_map();
     let series = RwSignal::new(None::<api::Series>);
+    // The show's name in the browser tab (SKADI-T-0818).
+    Effect::new(move |_| {
+        if let Some(title) = series.with(|s| s.as_ref().map(|s| s.title.clone())) {
+            crate::ui::set_page_title(&title);
+        }
+    });
     // Which seasons and episode histories are open. Held HERE, not inside the
     // season/episode blocks: those are rebuilt whenever the series reloads
     // after an action, and a signal created inside them was reset with them —

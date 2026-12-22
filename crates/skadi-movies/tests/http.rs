@@ -290,7 +290,15 @@ async fn household_policy_hides_titles_over_the_ceiling() {
     assert_eq!(s, StatusCode::NOT_FOUND, "the bytes are hidden too");
     // Non-admins reach the subtitle paths since SKADI-T-0799; the policy
     // still hides them for a title over the ceiling.
-    for tail in ["subtitles", "subtitles/0"] {
+    // The browser audio stream (SKADI-T-0811) is hidden the same way.
+    let sid = uuid::Uuid::new_v4();
+    let stream_seg = format!("stream/{sid}/0.ts");
+    for tail in [
+        "subtitles",
+        "subtitles/0",
+        "stream.m3u8",
+        stream_seg.as_str(),
+    ] {
         let (s, _) = call(
             as_member(Role::Kid, Some("PG")),
             "GET",
@@ -300,6 +308,18 @@ async fn household_policy_hides_titles_over_the_ceiling() {
         .await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{tail} is hidden too");
     }
+    let (s, _) = call(
+        as_member(Role::Kid, Some("PG")),
+        "POST",
+        &format!("/movies/{id}/editions/{edition}/stream/{sid}/end"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::NOT_FOUND,
+        "ending a hidden stream is hidden too"
+    );
 
     // Kid, ceiling R: visible.
     let (_, list) = call(as_member(Role::Kid, Some("R")), "GET", "/movies", None).await;
@@ -1265,6 +1285,110 @@ async fn subtitles_beside_the_video_are_listed_and_served() {
     let (s, _, _) = get(format!("{base}/9")).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stand-in `ffprobe` and `ffmpeg` for the stream routes: a 30 s file with
+/// one AC3 track; `ffmpeg` writes the segments asked for.
+#[cfg(unix)]
+fn fake_stream_tools(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let probe = dir.join("ffprobe");
+    let ff = dir.join("ffmpeg");
+    std::fs::write(
+        &probe,
+        "#!/bin/sh\ncase \"$*\" in\n*-read_intervals*) printf '0.0,K_\\n6.0,K_\\n12.0,K_\\n18.0,K_\\n24.0,K_\\n' ;;\n*) printf '%s' '{\"streams\":[{\"codec_type\":\"video\",\"codec_name\":\"h264\"},{\"codec_type\":\"audio\",\"codec_name\":\"ac3\",\"channels\":6}],\"format\":{\"duration\":\"30.0\"}}' ;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &ff,
+        "#!/bin/sh\nfor a in \"$@\"; do if [ \"$p\" = -segment_start_number ]; then s=$a; fi; p=$a; out=$a; done\ni=$s\nwhile [ $i -le 4 ]; do printf 'seg %s' $i > \"$(printf \"$out\" $i)\"; i=$((i+1)); done\n",
+    )
+    .unwrap();
+    for p in [&probe, &ff] {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    (ff, probe)
+}
+
+/// SKADI-T-0811: an imported edition's AAC stream: the playlist, a segment
+/// made on demand, and the end that deletes the segments. Without the
+/// stream service the routes say it is off.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_aac_stream_serves_a_playlist_and_segments_and_ends() {
+    let h = harness().await;
+    let (profile_id, root_path) = register_profile_and_root(&h.store).await;
+    let req =
+        serde_json::json!({ "tmdb_id": 603, "profile": profile_id, "root_folder": root_path });
+    let (_, created) = call(h.http.routes(), "POST", "/movies", Some(req)).await;
+    let id = created["id"].as_str().unwrap().to_string();
+    let edition = created["editions"][0]["id"].as_str().unwrap().to_string();
+    let tmp = tempfile::tempdir().unwrap();
+    let video = tmp.path().join("film.mkv");
+    std::fs::write(&video, b"not really a film").unwrap();
+    h.store
+        .set_edition_status(edition_id(&edition), imported_at(video.clone()))
+        .await
+        .unwrap();
+    let base = format!("/movies/{id}/editions/{edition}");
+
+    let (s, body) = call(h.http.routes(), "GET", &format!("{base}/stream.m3u8"), None).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+    let (ff, probe) = fake_stream_tools(tmp.path());
+    let hls = skadi_api::hls::HlsService::new(skadi_api::hls::HlsSettings {
+        dir: tmp.path().join("scratch").join(skadi_api::hls::WORK_DIR),
+        idle: std::time::Duration::from_secs(900),
+        max_bytes: 0,
+        min_free_bytes: 0,
+        max_encoders: 2,
+        ffmpeg: ff,
+        ffprobe: probe,
+    });
+    let routes = || h.http.clone().with_hls(hls.clone()).routes();
+    let get = |uri: String| {
+        let router = routes();
+        async move {
+            let res = router
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = res.status();
+            let ct = res
+                .headers()
+                .get("content-type")
+                .map(|v| v.to_str().unwrap().to_string())
+                .unwrap_or_default();
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            (status, ct, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    let sid = uuid::Uuid::new_v4();
+    let (s, ct, m3u8) = get(format!("{base}/stream.m3u8?session={sid}&apikey=k")).await;
+    assert_eq!(s, StatusCode::OK, "{m3u8}");
+    assert_eq!(ct, "application/vnd.apple.mpegurl");
+    assert_eq!(m3u8.matches("#EXTINF").count(), 5, "{m3u8}");
+    assert!(
+        m3u8.contains(&format!("stream/{sid}/4.ts?audio=0&apikey=k")),
+        "{m3u8}"
+    );
+
+    let (s, ct, seg) = get(format!("{base}/stream/{sid}/2.ts?audio=0")).await;
+    assert_eq!(s, StatusCode::OK, "{seg}");
+    assert_eq!(ct, "video/mp2t");
+    assert_eq!(seg, "seg 2");
+    let (s, _, _) = get(format!("{base}/stream/{sid}/9.ts")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, _) = get(format!("{base}/stream/not-a-session/0.ts")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let dir = hls.stream_dir(&video, 0).expect("a stream is open");
+    assert!(dir.exists());
+
+    let (s, _) = call(routes(), "POST", &format!("{base}/stream/{sid}/end"), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert!(!dir.exists(), "the segments went with the session");
+    assert_eq!(hls.sessions(), 0);
+    assert_eq!(std::fs::read(&video).unwrap(), b"not really a film");
 }
 
 // --- bulk (SKADI-T-0696) ---

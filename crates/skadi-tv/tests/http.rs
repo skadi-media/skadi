@@ -122,15 +122,26 @@ async fn subtitles_and_markers_follow_the_member_policy() {
         };
         h.http.routes().layer(axum::Extension(member))
     };
-    for tail in ["subtitles", "subtitles/0", "markers"] {
+    // The browser audio stream too (SKADI-T-0811): playlist, segment, end.
+    let sid = uuid::Uuid::new_v4();
+    let seg = format!("stream/{sid}/0.ts");
+    let end = format!("stream/{sid}/end");
+    for (method, tail) in [
+        ("GET", "subtitles"),
+        ("GET", "subtitles/0"),
+        ("GET", "markers"),
+        ("GET", "stream.m3u8"),
+        ("GET", seg.as_str()),
+        ("POST", end.as_str()),
+    ] {
         let uri = format!("/series/{}/episodes/{}/{tail}", series.id, ep.id);
-        let (s, body) = call(as_kid("TV-PG"), "GET", &uri, None).await;
+        let (s, body) = call(as_kid("TV-PG"), method, &uri, None).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{tail}: {body}");
         assert!(
             body.to_string().contains("not found"),
             "{tail}: hidden by the policy, not by a missing file: {body}"
         );
-        let (s, body) = call(as_kid("TV-MA"), "GET", &uri, None).await;
+        let (s, body) = call(as_kid("TV-MA"), method, &uri, None).await;
         assert_eq!(s, StatusCode::NOT_FOUND, "{tail}: {body}");
         assert!(
             body.to_string().contains("not imported"),

@@ -52,6 +52,16 @@ const CASES: &[(&str, &str)] = &[
     ("GET", "/series/s1/episodes/e1/subtitles"),
     ("GET", "/series/s1/episodes/e1/subtitles/0"),
     ("GET", "/series/s1/episodes/e1/markers"),
+    // The browser audio stream (SKADI-T-0811): playlist, segment, end, and a
+    // POST to a segment, which is not an end.
+    ("GET", "/movies/m1/editions/e1/stream.m3u8"),
+    ("GET", "/movies/m1/editions/e1/stream/x1/0.ts"),
+    ("POST", "/movies/m1/editions/e1/stream/x1/end"),
+    ("POST", "/movies/m1/editions/e1/stream/x1/0.ts"),
+    ("GET", "/series/s1/episodes/e1/stream.m3u8"),
+    ("GET", "/series/s1/episodes/e1/stream/x1/0.ts"),
+    ("POST", "/series/s1/episodes/e1/stream/x1/end"),
+    ("POST", "/series/s1/episodes/e1/stream/x1/0.ts"),
     ("GET", "/books"),
     ("GET", "/books/b1"),
     ("GET", "/books/b1/files/f1/audio"),

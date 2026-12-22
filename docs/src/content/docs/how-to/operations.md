@@ -107,6 +107,42 @@ items at 20 to 60 kB each is 80 to 250 MB. Past the cap the oldest files are
 deleted. It is a cache: deleting the folder or the volume only means the
 posters are fetched again, as they are asked for.
 
+## Browser audio stream
+
+Browsers do not play AC3, E-AC3, DTS or TrueHD audio. For such a file the
+daemon serves an HLS stream (SKADI-T-0811): the video is copied as it is, one
+audio track is converted to stereo AAC, and the stream is cut into segments
+of about 6 seconds that start on the file's keyframes. The library file is
+only read.
+
+| Route | |
+|---|---|
+| `GET …/stream.m3u8?audio=N&session=ID` | The playlist, every segment from the start. `audio` picks the track (default 0); `session` is optional, else one is made and named in `X-Skadi-Stream-Session`. |
+| `GET …/stream/{session}/{n}.ts` | Segment `n`, made on demand. |
+| `POST …/stream/{session}/end` | The viewer stopped. |
+
+`…` is `/api/v1/movies/{id}/editions/{eid}` or
+`/api/v1/series/{id}/episodes/{eid}`. Every role may use them; the household
+policy hides a title as it does for `…/video`.
+
+Segments are made by ffmpeg on demand, from the asked segment on, so a seek
+does not wait for the segments before it. One ffmpeg runs per file and track
+for all its viewers (two when viewers are far apart). It stops when it is 10
+segments past what was asked of it, or when no one has asked for 45 seconds.
+
+| Setting | Default | |
+|---|---|---|
+| `playback.hls_dir` | empty | Segments go in `.skadi-hls` under it. Empty: under the download buffer (`/buffer`) when it is set, else the system's temporary folder. |
+| `playback.hls_idle_mins` | `15` | Segments older than this, and sessions not heard from in this time, are deleted. |
+| `playback.hls_max_gb` | `20` | Past it the oldest segments are deleted; `0` is no cap. |
+| `playback.hls_min_free_gb` | `20` | Under this free space on the folder's disk no segment is made, and the request answers 503 with the reason. |
+| `playback.hls_max_streams` | `4` | ffmpeg processes at once. |
+
+Nothing lingers: a session's segments are deleted when its viewer ends it and
+no one else watches the same file and track; a sweep every 30 seconds deletes
+segments and sessions past the idle limit; startup and shutdown clear
+`.skadi-hls`. Only that folder is touched.
+
 ## Tailscale direct connections
 
 With the `tailscale` profile on, the node's WireGuard port, `41642/udp` by

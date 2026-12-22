@@ -53,6 +53,16 @@ pub fn allowed(role: Role, method: &str, path: &str) -> bool {
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
+    // Ending a browser audio stream (SKADI-T-0811).
+    if method == "POST"
+        && matches!(
+            seg.as_slice(),
+            ["movies", _, "editions", _, "stream", _, "end"]
+                | ["series", _, "episodes", _, "stream", _, "end"]
+        )
+    {
+        return true;
+    }
     if role.can_contribute() {
         let adding = matches!(seg.as_slice(), ["movies"] | ["series"] | ["books"]);
         let searching = matches!(
@@ -93,6 +103,11 @@ pub fn allowed(role: Role, method: &str, path: &str) -> bool {
         ["series", _, "episodes", _, "subtitles"]
         | ["series", _, "episodes", _, "subtitles", _]
         | ["series", _, "episodes", _, "markers"] => true,
+        // The browser audio stream (SKADI-T-0811).
+        ["movies", _, "editions", _, "stream.m3u8"]
+        | ["movies", _, "editions", _, "stream", _, _]
+        | ["series", _, "episodes", _, "stream.m3u8"]
+        | ["series", _, "episodes", _, "stream", _, _] => true,
         ["books"] | ["books", _] => true,
         ["books", _, "files", _, "audio"] | ["books", _, "files", _, "chapters"] => true,
         ["library", "genres"] => true,

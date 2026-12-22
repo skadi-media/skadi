@@ -513,6 +513,14 @@ services:
       # SKADI_POSTERS_CACHE_MAX_MB (default 1024); the oldest go first.
       SKADI_POSTERS_CACHE_DIR: /data/posters
       SKADI_POSTERS_CACHE_MAX_MB: ${SKADI_POSTERS_CACHE_MAX_MB:-}
+      # The browser audio stream (SKADI-T-0811). Segments go in .skadi-hls
+      # under /buffer when SKADI_BUFFER_SOURCE is set, else under /tmp. Empty
+      # values keep the defaults (see .env.example).
+      SKADI_PLAYBACK_HLS_DIR: ${SKADI_PLAYBACK_HLS_DIR:-}
+      SKADI_PLAYBACK_HLS_IDLE_MINS: ${SKADI_PLAYBACK_HLS_IDLE_MINS:-}
+      SKADI_PLAYBACK_HLS_MAX_GB: ${SKADI_PLAYBACK_HLS_MAX_GB:-}
+      SKADI_PLAYBACK_HLS_MIN_FREE_GB: ${SKADI_PLAYBACK_HLS_MIN_FREE_GB:-}
+      SKADI_PLAYBACK_HLS_MAX_STREAMS: ${SKADI_PLAYBACK_HLS_MAX_STREAMS:-}
       SKADI_CARDIGANN_PROXY_URL: http://gluetun:3128
       SKADI_FLARESOLVERR_URL: http://gluetun:8191
       # gluetun's control server: the VPN panel on Downloads and the `vpn` health

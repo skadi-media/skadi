@@ -599,6 +599,20 @@ pub async fn replace_allowed_book(
     Ok(changed)
 }
 
+/// `…/stream/{session}/end` of an edition or an episode (SKADI-T-0811).
+fn is_stream_end(path: &str) -> bool {
+    let seg: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    matches!(
+        seg.as_slice(),
+        ["movies", _, "editions", _, "stream", _, "end"]
+            | ["series", _, "episodes", _, "stream", _, "end"]
+    )
+}
+
 /// The read/play surface a non-admin may reach (SKADI-T-0612). Everything
 /// else on the API is the operator's. Paths are as the nested API sees them
 /// (no `/api/v1`). Kids get the narrower list: no author/series/works
@@ -612,6 +626,11 @@ pub fn path_allowed(role: Role, method: &axum::http::Method, path: &str) -> bool
     // account must be able to do for itself (SKADI-T-0620). They are POSTs, so
     // they have to be named before the read-only rule below.
     if path == "/auth/logout" || path == "/auth/password" {
+        return true;
+    }
+    // Ending a browser audio stream (SKADI-T-0811) is part of playing, which
+    // every role may do. A POST, so named before the read-only rule.
+    if method == axum::http::Method::POST && is_stream_end(path) {
         return true;
     }
     // A contributor's extra surface (SKADI-T-0625): add a thing, and ask skadi
@@ -686,6 +705,13 @@ pub fn path_allowed(role: Role, method: &axum::http::Method, path: &str) -> bool
         ["series", _, "episodes", _, "subtitles"]
         | ["series", _, "episodes", _, "subtitles", _]
         | ["series", _, "episodes", _, "markers"] => true,
+        // The browser audio stream (SKADI-T-0811): the playlist and its
+        // segments. The handlers find the file through the same member-aware
+        // lookup as the video.
+        ["movies", _, "editions", _, "stream.m3u8"]
+        | ["movies", _, "editions", _, "stream", _, _]
+        | ["series", _, "episodes", _, "stream.m3u8"]
+        | ["series", _, "episodes", _, "stream", _, _] => true,
         ["books"] | ["books", _] => true,
         ["books", _, "files", _, "audio"] | ["books", _, "files", _, "chapters"] => true,
         ["library", "genres"] => true,

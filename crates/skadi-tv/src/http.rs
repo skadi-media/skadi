@@ -49,6 +49,9 @@ pub struct TelevisionHttp {
     /// Posters served by Skadi (SKADI-T-0809); `None` leaves lists with the
     /// provider's URL only.
     posters: Option<Arc<skadi_api::posters::PosterCache>>,
+    /// The browser audio stream (SKADI-T-0811); `None` answers its routes
+    /// with 503.
+    hls: Option<skadi_api::hls::HlsService>,
 }
 
 impl TelevisionHttp {
@@ -62,7 +65,15 @@ impl TelevisionHttp {
             provider,
             runner,
             posters: None,
+            hls: None,
         }
+    }
+
+    /// Serve the browser audio stream from `hls` (SKADI-T-0811).
+    #[must_use]
+    pub fn with_hls(mut self, hls: skadi_api::hls::HlsService) -> Self {
+        self.hls = Some(hls);
+        self
     }
 
     /// Serve posters from `cache` and list them as `poster_src` (SKADI-T-0809).
@@ -117,6 +128,16 @@ impl HttpModule for TelevisionHttp {
             .route("/series/{id}/episodes/{eid}/subtitles", get(episode_subtitles))
             .route("/series/{id}/episodes/{eid}/markers", get(episode_markers))
             .route("/series/{id}/episodes/{eid}/subtitles/{n}", get(episode_subtitle))
+            // The video with its audio as stereo AAC, for browsers (SKADI-T-0811).
+            .route("/series/{id}/episodes/{eid}/stream.m3u8", get(episode_stream))
+            .route(
+                "/series/{id}/episodes/{eid}/stream/{session}/{segment}",
+                get(episode_stream_segment),
+            )
+            .route(
+                "/series/{id}/episodes/{eid}/stream/{session}/end",
+                post(episode_stream_end),
+            )
             // Library import (SKADI-I-0047): namespaced under `/tv/library-import`
             // (movies owns the bare `/library-import`), all merged under `/api/v1`.
             .route("/tv/library-import/scan", post(library_import_scan))
@@ -2174,6 +2195,47 @@ async fn episode_video(
 ) -> Result<Response, ApiError> {
     let path = episode_video_path(&http, member, &id, &eid).await?;
     skadi_api::ranged::serve_file_range(&path, &headers, "video").await
+}
+
+/// `GET /series/{id}/episodes/{eid}/stream.m3u8` — an HLS playlist of the
+/// episode with its audio converted to stereo AAC, for a browser that cannot
+/// decode the file's audio (SKADI-T-0811). `?audio=N` picks the track.
+async fn episode_stream(
+    State(http): State<TelevisionHttp>,
+    member: Option<axum::extract::Extension<skadi_api::household::Member>>,
+    Path((id, eid)): Path<(String, String)>,
+    Query(q): Query<skadi_api::hls::StreamQuery>,
+) -> Result<Response, ApiError> {
+    let path = episode_video_path(&http, member, &id, &eid).await?;
+    Ok(skadi_api::hls::serve_playlist(http.hls.as_ref(), &path, &q).await)
+}
+
+/// `GET /series/{id}/episodes/{eid}/stream/{session}/{n}.ts` — one segment
+/// of the stream, made on demand (SKADI-T-0811).
+async fn episode_stream_segment(
+    State(http): State<TelevisionHttp>,
+    member: Option<axum::extract::Extension<skadi_api::household::Member>>,
+    Path((id, eid, session, segment)): Path<(String, String, String, String)>,
+    Query(q): Query<skadi_api::hls::StreamQuery>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let path = episode_video_path(&http, member, &id, &eid).await?;
+    Ok(
+        skadi_api::hls::serve_segment(http.hls.as_ref(), &path, &session, &segment, &q, &headers)
+            .await,
+    )
+}
+
+/// `POST /series/{id}/episodes/{eid}/stream/{session}/end` — the viewer
+/// stopped; the session's segments go when no one else plays them
+/// (SKADI-T-0811).
+async fn episode_stream_end(
+    State(http): State<TelevisionHttp>,
+    member: Option<axum::extract::Extension<skadi_api::household::Member>>,
+    Path((id, eid, session)): Path<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    episode_video_path(&http, member, &id, &eid).await?;
+    Ok(skadi_api::hls::serve_end(http.hls.as_ref(), &session))
 }
 
 /// The imported file of episode `eid` of series `id`, after the same checks

@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Web: the film and book pages fit a phone. At phone width the text beside the poster was as wide as its longest line, so the synopsis and the file row were cut off at the right edge (SKADI-T-0814).
+
 ## [0.2.8] - 2026-12-21
 
 ### Added

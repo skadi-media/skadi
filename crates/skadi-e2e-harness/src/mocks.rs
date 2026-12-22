@@ -10,14 +10,19 @@ use async_trait::async_trait;
 use skadi_audiobooks::{AudiobookMatcher, AudiobooksRepo};
 use skadi_core::{
     DownloaderId, ExternalIds, ImdbId, IndexerId, MediaKind, NotifierId, Protocol,
-    Result as SkadiResult, TmdbId,
+    Result as SkadiResult, TmdbId, TvdbId,
 };
 use skadi_downloaders::{DownloadHandle, DownloadStatus, Downloader};
 use skadi_importer::{
     AcquirableMatch, AcquirableMatcher, AcquirableRef, CompletedDownload, DefaultImporter, Importer,
 };
 use skadi_indexers::{Category, IndexerCaps, Release, SearchQuery, TextSearch};
-use skadi_metadata::{ExternalId, MetadataMatch, MetadataProvider, MetadataQuery, MetadataRecord};
+use skadi_metadata::{
+    EpisodeMeta, ExternalId, ImageKind, ImageRef, MetadataMatch, MetadataProvider, MetadataQuery,
+    MetadataRecord, SeasonMeta, SeriesMetadata, SeriesMetadataProvider,
+};
+
+use crate::catalog;
 use skadi_movies::{MovieMatcher, MoviesRepo};
 use skadi_notify::{NotificationEvent, NotificationKind, Notifier};
 use skadi_quality::ParsedRelease;
@@ -145,8 +150,30 @@ impl AcquirableMatcher for NoopMatcher {
     }
 }
 
-/// A TMDB provider stub returning a canned "The Matrix" record for any lookup.
+/// A TMDB provider stub over the harness catalog (SKADI-T-0829). A search
+/// with no match, and a lookup of an id the catalog does not have, answer
+/// with The Matrix: the specs older than the catalog rely on that.
 pub struct FakeTmdb;
+
+fn film_ids(f: &catalog::Film) -> ExternalIds {
+    ExternalIds {
+        tmdb: Some(TmdbId(f.tmdb)),
+        imdb: (f.tmdb == catalog::MATRIX_TMDB).then(|| ImdbId("tt0133093".into())),
+        ..Default::default()
+    }
+}
+
+fn film_overview(f: &catalog::Film) -> String {
+    if f.tmdb == catalog::MATRIX_TMDB {
+        "A hacker learns the truth about his reality.".into()
+    } else {
+        format!(
+            "{} ({}) is a film of the harness catalog. It is long enough to wrap on a narrow \
+             screen, so a page that cuts its synopsis off shows the fault in a test.",
+            f.title, f.year
+        )
+    }
+}
 
 #[async_trait]
 impl MetadataProvider for FakeTmdb {
@@ -156,36 +183,171 @@ impl MetadataProvider for FakeTmdb {
     fn supports(&self, kind: MediaKind) -> bool {
         kind == MediaKind::Movie
     }
-    /// Any search finds The Matrix, so the Add page can be driven end to end
-    /// (the a11y keyboard pass, SKADI-T-0700).
-    async fn search(&self, _q: &MetadataQuery) -> SkadiResult<Vec<MetadataMatch>> {
-        Ok(vec![MetadataMatch {
-            external_ids: ExternalIds {
-                tmdb: Some(TmdbId(603)),
-                imdb: Some(ImdbId("tt0133093".into())),
-                ..Default::default()
-            },
-            title: "The Matrix".into(),
-            year: Some(1999),
-            score: 1.0,
-            poster_url: None,
-            overview: Some("A hacker learns the truth about his reality.".into()),
-        }])
+    /// The catalog films whose title holds the query; The Matrix when none
+    /// does, so the Add page can be driven end to end (the a11y keyboard
+    /// pass, SKADI-T-0700).
+    async fn search(&self, q: &MetadataQuery) -> SkadiResult<Vec<MetadataMatch>> {
+        let needle = q.title.to_lowercase();
+        let mut hits: Vec<&catalog::Film> = catalog::FILMS
+            .iter()
+            .filter(|f| f.title.to_lowercase().contains(&needle))
+            .take(10)
+            .collect();
+        if hits.is_empty() {
+            hits.extend(catalog::film(catalog::MATRIX_TMDB));
+        }
+        Ok(hits
+            .into_iter()
+            .map(|f| MetadataMatch {
+                external_ids: film_ids(f),
+                title: f.title.into(),
+                year: Some(f.year),
+                score: 1.0,
+                poster_url: (f.tmdb != catalog::MATRIX_TMDB).then(|| catalog::poster_url(f.title)),
+                overview: Some(film_overview(f)),
+            })
+            .collect())
     }
-    async fn lookup(&self, _id: &ExternalId) -> SkadiResult<MetadataRecord> {
+    async fn lookup(&self, id: &ExternalId) -> SkadiResult<MetadataRecord> {
+        let f = match id {
+            ExternalId::Tmdb(TmdbId(n)) => catalog::film(*n),
+            _ => None,
+        }
+        .or_else(|| catalog::film(catalog::MATRIX_TMDB))
+        .expect("the catalog has The Matrix");
+        // The Matrix keeps the record the older specs were written against:
+        // no images, no genres.
+        let plain = f.tmdb == catalog::MATRIX_TMDB;
         Ok(MetadataRecord {
-            external_ids: ExternalIds {
-                tmdb: Some(TmdbId(603)),
-                imdb: Some(ImdbId("tt0133093".into())),
+            external_ids: film_ids(f),
+            title: f.title.into(),
+            original_title: Some(f.title.into()),
+            overview: Some(film_overview(f)),
+            runtime_minutes: Some(f.runtime),
+            release_date: if plain {
+                chrono::NaiveDate::from_ymd_opt(1999, 3, 31)
+            } else {
+                catalog::first_of(f.year)
+            },
+            images: if plain {
+                vec![]
+            } else {
+                vec![ImageRef {
+                    kind: ImageKind::Poster,
+                    path: catalog::poster_url(f.title),
+                }]
+            },
+            genres: if plain {
+                vec![]
+            } else {
+                f.genres.iter().map(|g| (*g).to_string()).collect()
+            },
+            content_rating: (!plain).then(|| f.rating.to_string()),
+            collection_id: f.collection.map(|(id, _)| id),
+            collection_name: f.collection.map(|(_, name)| name.to_string()),
+            original_language: (!plain).then(|| "en".to_string()),
+            ..Default::default()
+        })
+    }
+}
+
+/// A series provider stub over the harness catalog (SKADI-T-0829).
+pub struct FakeSeries;
+
+#[async_trait]
+impl SeriesMetadataProvider for FakeSeries {
+    async fn search_series(&self, q: &MetadataQuery) -> SkadiResult<Vec<MetadataMatch>> {
+        let needle = q.title.to_lowercase();
+        Ok(catalog::SHOWS
+            .iter()
+            .filter(|s| s.title.to_lowercase().contains(&needle))
+            .take(10)
+            .map(|s| MetadataMatch {
+                external_ids: ExternalIds {
+                    tvdb: Some(TvdbId(s.tvdb)),
+                    ..Default::default()
+                },
+                title: s.title.into(),
+                year: Some(s.year),
+                score: 1.0,
+                poster_url: Some(catalog::poster_url(s.title)),
+                overview: Some(format!("{} is a show of the harness catalog.", s.title)),
+            })
+            .collect())
+    }
+    async fn lookup_series(&self, tvdb: TvdbId) -> SkadiResult<SeriesMetadata> {
+        let s = catalog::show(tvdb.0).ok_or_else(|| {
+            skadi_core::AppError::NotFound(format!("series tvdb {} is not in the catalog", tvdb.0))
+        })?;
+        let first = catalog::first_of(s.year);
+        let mut seasons = Vec::new();
+        let mut episodes = Vec::new();
+        let mut season = |number: u16, count: u16| {
+            seasons.push(SeasonMeta {
+                number,
+                name: Some(if number == 0 {
+                    "Specials".into()
+                } else {
+                    format!("Season {number}")
+                }),
+                episode_count: count,
+                air_date: first,
+            });
+            for n in 1..=count {
+                episodes.push(EpisodeMeta {
+                    season: number,
+                    number: n,
+                    absolute: None,
+                    title: Some(if number == 0 {
+                        format!("Special {n}")
+                    } else {
+                        format!(
+                            "Chapter {}",
+                            (number - 1) * catalog::EPISODES_PER_SEASON + n
+                        )
+                    }),
+                    // In the past, so an episode counts as aired.
+                    air_date: first
+                        .and_then(|d| d.checked_add_days(chrono::Days::new(u64::from(n) * 7))),
+                    overview: Some(format!("Episode {n} of {}.", s.title)),
+                });
+            }
+        };
+        if s.specials > 0 {
+            season(0, s.specials);
+        }
+        for number in 1..=s.seasons {
+            season(number, catalog::EPISODES_PER_SEASON);
+        }
+        Ok(SeriesMetadata {
+            record: MetadataRecord {
+                external_ids: ExternalIds {
+                    tvdb: Some(tvdb),
+                    ..Default::default()
+                },
+                title: s.title.into(),
+                original_title: Some(s.title.into()),
+                overview: Some(format!(
+                    "{} is a show of the harness catalog, on {}. Its synopsis is long enough to \
+                     wrap on a narrow screen.",
+                    s.title, s.network
+                )),
+                runtime_minutes: Some(44),
+                release_date: first,
+                images: vec![ImageRef {
+                    kind: ImageKind::Poster,
+                    path: catalog::poster_url(s.title),
+                }],
+                genres: s.genres.iter().map(|g| (*g).to_string()).collect(),
+                content_rating: Some(s.rating.to_string()),
+                original_language: Some("en".into()),
                 ..Default::default()
             },
-            title: "The Matrix".into(),
-            original_title: Some("The Matrix".into()),
-            overview: Some("A hacker learns the truth about his reality.".into()),
-            runtime_minutes: Some(136),
-            release_date: chrono::NaiveDate::from_ymd_opt(1999, 3, 31),
-            images: vec![],
-            ..Default::default()
+            status: Some(if s.ended { "Ended" } else { "Returning Series" }.into()),
+            network: Some(s.network.into()),
+            is_anime: false,
+            seasons,
+            episodes,
         })
     }
 }
@@ -226,6 +388,30 @@ pub async fn spawn_fake_audnexus() -> String {
     use axum::{Json, Router};
 
     async fn book(AxPath(asin): AxPath<String>) -> Json<serde_json::Value> {
+        // A catalog book by its ASIN (SKADI-T-0829); any other ASIN is
+        // Project Hail Mary, as it was before the catalog.
+        if let Some(b) = catalog::book(&asin) {
+            let (author_asin, author) = catalog::AUTHORS[b.author];
+            return Json(serde_json::json!({
+                "asin": b.asin,
+                "title": b.title,
+                "authors": [{ "asin": author_asin, "name": author }],
+                "narrators": [{ "name": b.narrator }],
+                "seriesPrimary": b.series.map(|(name, position)| {
+                    serde_json::json!({ "name": name, "position": position })
+                }),
+                "runtimeLengthMin": b.minutes,
+                "image": catalog::poster_url(b.title),
+                "releaseDate": format!("{}-03-01T00:00:00.000Z", b.year),
+                "formatType": "unabridged",
+                "summary": format!(
+                    "{} by {author} is a book of the harness catalog. Its summary is long \
+                     enough to wrap on a narrow screen.",
+                    b.title
+                ),
+                "language": "english"
+            }));
+        }
         Json(serde_json::json!({
             "asin": asin,
             "title": "Project Hail Mary",
@@ -241,6 +427,14 @@ pub async fn spawn_fake_audnexus() -> String {
         }))
     }
     async fn author(AxPath(asin): AxPath<String>) -> Json<serde_json::Value> {
+        if let Some((_, name)) = catalog::AUTHORS.iter().find(|(a, _)| *a == asin) {
+            return Json(serde_json::json!({
+                "asin": asin,
+                "name": name,
+                "description": format!("{name} is an author of the harness catalog."),
+                "image": catalog::poster_url(name)
+            }));
+        }
         Json(serde_json::json!({
             "asin": asin,
             "name": "Andy Weir",
@@ -261,6 +455,38 @@ pub async fn spawn_fake_audnexus() -> String {
         axum::serve(listener, app)
             .await
             .expect("serve fake audnexus");
+    });
+    format!("http://{addr}")
+}
+
+/// A tiny in-process image server for the catalog's posters (SKADI-T-0829):
+/// `GET /poster/{label}` answers an SVG drawn from the label. It is its own
+/// listener, as a provider's image host is: an `<img>` sends no bearer token,
+/// so a poster under the API would be refused for a signed-in member.
+/// Returns the base URL.
+pub async fn spawn_posters() -> String {
+    use axum::extract::Path as AxPath;
+    use axum::http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE};
+    use axum::routing::get;
+
+    async fn poster(AxPath(label): AxPath<String>) -> impl axum::response::IntoResponse {
+        (
+            [
+                (CONTENT_TYPE, "image/svg+xml"),
+                (CACHE_CONTROL, "public, max-age=86400"),
+                (ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            ],
+            catalog::poster_svg(&label),
+        )
+    }
+
+    let app = axum::Router::new().route("/poster/{label}", get(poster));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind poster server");
+    let addr = listener.local_addr().expect("local_addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve posters");
     });
     format!("http://{addr}")
 }

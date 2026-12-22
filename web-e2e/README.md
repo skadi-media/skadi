@@ -11,6 +11,13 @@ runs `tests/`.
 - The harness's downloader is a mock that writes no download rows. Download
   rows for the Downloads and Activity pages come from the harness-only
   `POST /api/v1/e2e/downloads` (`steps.givenDownloads`).
+- The harness has a catalog of invented films, shows and audiobooks
+  (`crates/skadi-e2e-harness/src/catalog.rs`). `steps.givenLibrary` adds all
+  of it and marks some of each as on disk; `steps.givenNoLibrary` removes it.
+  A spec that seeds the library removes it in `test.afterAll`: many specs open
+  "the first tile" and expect The Matrix. Television is in the harness for
+  its library and pages only: an episode cannot be searched, grabbed or
+  imported there.
 - `role-ui.mjs` is a separate sweep, run by hand against a live stack, of
   what each household role is offered. Read its header before running it: it
   creates and deletes accounts on the stack it points at.

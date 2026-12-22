@@ -10,6 +10,7 @@
 //!   `.mkv` the immediate-downloader "completes"; the spec points a root folder
 //!   at `<workdir>/library`.
 
+mod catalog;
 mod mocks;
 
 use std::path::PathBuf;
@@ -43,8 +44,9 @@ use skadi_quality::{QualityProfile, default_definitions, parse, parse_audiobook}
 use skadi_store::Store;
 
 use mocks::{
-    AudiobookImporterFactoryForTest, FakeTmdb, ImmediateDownloader, MovieImporterFactoryForTest,
-    NoopNotifier, OneShotIndexer, default_importer_noop, spawn_fake_audnexus,
+    AudiobookImporterFactoryForTest, FakeSeries, FakeTmdb, ImmediateDownloader,
+    MovieImporterFactoryForTest, NoopNotifier, OneShotIndexer, default_importer_noop,
+    spawn_fake_audnexus,
 };
 
 #[tokio::main]
@@ -59,6 +61,9 @@ async fn main() {
         std::env::var("SKADI_E2E_WORKDIR").unwrap_or_else(|_| "/tmp/skadi-e2e".into()),
     );
     std::fs::create_dir_all(&workdir).expect("create workdir");
+    // The catalog's posters come from an image server of the harness's own
+    // (SKADI-T-0829).
+    let _ = catalog::POSTER_BASE.set(mocks::spawn_posters().await);
 
     // Fixture file the immediate-downloader reports complete. Padded past the
     // matcher's ~50 MB "is this a sample?" threshold so it imports.
@@ -88,6 +93,8 @@ async fn main() {
             .expect("movies migrations");
         conn.run_pending_migrations(skadi_audiobooks::SQLITE_MIGRATIONS)
             .expect("audiobooks migrations");
+        conn.run_pending_migrations(skadi_tv::SQLITE_MIGRATIONS)
+            .expect("television migrations");
     }
     let store = Store::connect(&skadi_url).expect("reconnect store");
 
@@ -272,6 +279,15 @@ async fn main() {
     let audiobooks_http =
         AudiobooksHttp::new(ab_module.store(), audnexus, None, ab_module.runner());
 
+    // Television (SKADI-T-0829): the library and its pages, over the catalog's
+    // shows. No hunter services: a search, a grab and an import of an episode
+    // are not wired in the harness.
+    let tv_provider: Arc<dyn skadi_metadata::SeriesMetadataProvider> = Arc::new(FakeSeries);
+    let television_http =
+        skadi_tv::TelevisionHttp::new(store.clone(), tv_provider.clone(), runner.clone());
+    let television_library: Arc<dyn LibraryProvider> =
+        Arc::new(skadi_tv::TelevisionLibrary::new(store.clone()).with_provider(tv_provider));
+
     let config = Config {
         database_url: skadi_url.clone(),
         bind_addr: format!("127.0.0.1:{port}").parse().unwrap(),
@@ -289,12 +305,17 @@ async fn main() {
                 name: "audiobooks".into(),
                 kind: MediaKind::Audiobook,
             },
+            DomainDescriptor {
+                name: "television".into(),
+                kind: MediaKind::Series,
+            },
         ],
         // Both domains contribute, as in the daemon: the new-imports views
         // resolve each domain's rows through its provider (SKADI-T-0745).
         vec![
             movies_library,
             Arc::new(skadi_audiobooks::AudiobooksLibrary::new(ab_module.store())),
+            television_library,
         ],
     );
     // The domain sets applied above, so the `database` health check expects
@@ -309,6 +330,11 @@ async fn main() {
                 skadi_audiobooks::POSTGRES_MIGRATIONS,
             )
             .expect("audiobooks migration versions"),
+    );
+    domain_migrations.extend(
+        store
+            .migration_versions(skadi_tv::SQLITE_MIGRATIONS, skadi_tv::POSTGRES_MIGRATIONS)
+            .expect("television migration versions"),
     );
     Arc::get_mut(&mut state)
         .expect("AppState not yet shared")
@@ -328,6 +354,7 @@ async fn main() {
     });
     let routes = HttpModule::routes(&movies_http);
     let ab_routes = HttpModule::routes(&audiobooks_http);
+    let tv_routes = HttpModule::routes(&television_http);
     let seed_routes = seed::routes(store.clone());
 
     // The library check reaches each domain through its storage sweep
@@ -350,7 +377,7 @@ async fn main() {
         "skadi-e2e-harness: http://127.0.0.1:{port}  library={}",
         library.display()
     );
-    skadi_api::serve(state, vec![routes, ab_routes, seed_routes])
+    skadi_api::serve(state, vec![routes, ab_routes, tv_routes, seed_routes])
         .await
         .expect("serve");
 }
@@ -398,7 +425,64 @@ mod seed {
             .route("/e2e/history", post(seed_history))
             .route("/e2e/gate", post(gate))
             .route("/e2e/orphans", post(seed_orphans))
+            .route("/e2e/catalog", axum::routing::get(catalog_ids))
+            .route("/e2e/owned", post(seed_owned))
             .with_state(store)
+    }
+
+    /// `GET /e2e/catalog`: the ids a spec can add (SKADI-T-0829): TMDB ids of
+    /// the films, TVDB ids of the shows, ASINs of the books. The Matrix and
+    /// Project Hail Mary are not listed: older specs add those themselves.
+    async fn catalog_ids() -> Json<serde_json::Value> {
+        use crate::catalog;
+        Json(serde_json::json!({
+            "movies": catalog::FILMS.iter().map(|f| f.tmdb)
+                .filter(|id| *id != catalog::MATRIX_TMDB).collect::<Vec<_>>(),
+            "series": catalog::SHOWS.iter().map(|s| s.tvdb).collect::<Vec<_>>(),
+            "books": catalog::BOOKS.iter().map(|b| b.asin).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// One item to mark as on disk.
+    #[derive(serde::Deserialize)]
+    struct OwnedRow {
+        /// `movie` (an edition id), `episode` (an episode id) or `audiobook`
+        /// (a book-file id).
+        kind: String,
+        acquirable_ref: String,
+    }
+
+    /// `POST /e2e/owned`: set each item's status to "at the cutoff", through
+    /// its domain's status sink (SKADI-T-0829). The walls then show it as
+    /// owned. No file is written: a page that reads the file from disk does
+    /// not find one.
+    async fn seed_owned(
+        State(store): State<Store>,
+        Json(rows): Json<Vec<OwnedRow>>,
+    ) -> Json<usize> {
+        use skadi_core::AcquisitionStatus;
+        use skadi_hunter::StatusSink;
+        use skadi_importer::AcquirableRef;
+        use std::sync::Arc;
+        let history: Arc<dyn skadi_store::HistoryRepo> = Arc::new(store.clone());
+        let movies = skadi_movies::MovieStatusSink::new(Arc::new(store.clone()), history.clone());
+        let episodes = skadi_tv::EpisodeStatusSink::new(Arc::new(store.clone()), history.clone());
+        let books = skadi_audiobooks::AudiobookStatusSink::new(Arc::new(store.clone()), history);
+        let mut done = 0;
+        for r in rows {
+            let item = AcquirableRef(r.acquirable_ref);
+            let sink: &dyn StatusSink = match r.kind.as_str() {
+                "movie" => &movies,
+                "episode" => &episodes,
+                "audiobook" => &books,
+                other => panic!("unknown kind {other}"),
+            };
+            sink.set_status(&item, AcquisitionStatus::Cutoff)
+                .await
+                .expect("set status");
+            done += 1;
+        }
+        Json(done)
     }
 
     #[derive(serde::Deserialize)]

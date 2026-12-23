@@ -22,7 +22,7 @@ use crate::library_toolbar::{
 };
 use crate::loading::{ListLoad, SkeletonKind};
 use crate::movies::{DiagnosticsPanel, HistoryPanel, ReleasesPanel, status_class, tmdb_img};
-use crate::ui::{FilterChip, LevelDot, PosterImg, tone};
+use crate::ui::{LevelDot, PosterImg, tone};
 
 /// The series wall's status chips; a series with every episode is "Complete".
 pub const TV_CHIPS: &[(&str, &str)] = &[
@@ -153,23 +153,10 @@ pub fn TvPage() -> impl IntoView {
             series.update(|ss| apply_report(ss, action, &report));
         },
     );
-    let genre_chips = move || {
-        let counts = crate::genre_counts(series.get().iter().map(|s| s.genres.as_slice()));
-        let active = genre_filter.get();
-        counts
-            .into_iter()
-            .map(|(name, n)| {
-                let is_active = active.as_deref() == Some(name.as_str());
-                let pick = name.clone();
-                view! {
-                    <FilterChip label=name.clone() count=n.to_string() active=is_active
-                        on_click=Callback::new(move |()| genre_filter.update(|g| {
-                            if g.as_deref() == Some(pick.as_str()) { *g = None } else { *g = Some(pick.clone()) }
-                        }))/>
-                }
-            })
-            .collect_view()
-    };
+    // The genres the wall's items carry, for the toolbar's Genre menu.
+    let genres = Signal::derive(move || {
+        series.with(|all| crate::genre_counts(all.iter().map(|s| s.genres.as_slice())))
+    });
 
     view! {
         <section class="library">
@@ -194,7 +181,10 @@ pub fn TvPage() -> impl IntoView {
                 sort=sort
                 sort_keys=VIDEO_SORT_KEYS
                 storage_key=TV_SORT_STORAGE
-                facets=move || view! { <div class="filter-chips genre-chips">{genre_chips}</div> }
+                genres=genres
+                genre=genre_filter
+                select=sel
+                can_select=Signal::derive(is_admin)
                 // Reactive inside: the slot renders once, and the role resolves later.
                 bulk=move || view! { {move || is_admin().then(|| view! {
                     <BulkBar
@@ -233,6 +223,9 @@ fn series_tile(s: api::Series, sel: Option<Selection>) -> AnyView {
     };
     let space_href = href.clone();
     let click_href = href.clone();
+    // On the way back from its page, this tile's poster is the one the
+    // page's poster shrinks into (SKADI-T-0826).
+    let last_opened = crate::library_url::is_last_opened(&href);
     let base = if s.monitored {
         "poster-tile"
     } else {
@@ -289,7 +282,7 @@ fn series_tile(s: api::Series, sel: Option<Selection>) -> AnyView {
                 }
             }
         >
-            <div class="poster-img">
+            <div class="poster-img" class:vt-poster=last_opened>
                 <PosterImg src=poster_src fallback=poster_fallback alt=title.clone()/>
                 {check}
                 {(status != "owned")
@@ -310,7 +303,18 @@ fn series_tile(s: api::Series, sel: Option<Selection>) -> AnyView {
 #[component]
 pub fn SeriesDetailPage() -> impl IntoView {
     let params = use_params_map();
-    let series = RwSignal::new(None::<api::Series>);
+    // The series as the kept list has it (its summary), so the page's head
+    // is drawn at once and its poster is there for the tile's poster to grow
+    // into (SKADI-T-0826). The load below then reads the series itself.
+    let kept = params.get_untracked().get("id").and_then(|id| {
+        crate::library_store::series()?
+            .into_iter()
+            .find(|s| s.id == id)
+    });
+    let series = RwSignal::new(kept);
+    // The tab on show, kept outside the body: the body is rebuilt when the
+    // series changes (SKADI-T-0821).
+    let tab = crate::detail::tab_state();
     // The show's name in the browser tab (SKADI-T-0818).
     Effect::new(move |_| {
         if let Some(title) = series.with(|s| s.as_ref().map(|s| s.title.clone())) {
@@ -386,7 +390,7 @@ pub fn SeriesDetailPage() -> impl IntoView {
 
     let body = move || {
         let Some(s) = series.get() else {
-            return view! { <p class="muted">"Loading…"</p> }.into_any();
+            return view! { <crate::detail::DetailSkeleton/> }.into_any();
         };
         // Each control only for a role that may make its call, read in the
         // reactive body (SKADI-T-0639), as on the movie page.
@@ -395,7 +399,6 @@ pub fn SeriesDetailPage() -> impl IntoView {
         let may_monitor = crate::surface::offered(role.as_deref(), "PATCH", &item);
         let may_delete = crate::surface::offered(role.as_deref(), "DELETE", &item);
         let sid = s.id.clone();
-        let year = s.year.map(|y| format!(" ({y})")).unwrap_or_default();
         let monitored = s.monitored;
         let overview = s.overview.clone().filter(|o| !o.is_empty());
         let genres = Some(s.genres.join(", ")).filter(|g| !g.is_empty());
@@ -484,6 +487,50 @@ pub fn SeriesDetailPage() -> impl IntoView {
             "series-progress mono"
         };
 
+        // The page's primary action (SKADI-T-0821): the episode this browser
+        // holds a place in, else the first episode on disk in broadcast order.
+        let mut on_disk: Vec<&api::Episode> = s
+            .episodes
+            .iter()
+            .filter(|e| {
+                e.season != 0
+                    && matches!(api::status_label(&e.status).as_str(), "imported" | "cutoff")
+            })
+            .collect();
+        on_disk.sort_by_key(|e| (e.season, e.number));
+        let saved = |e: &api::Episode| {
+            crate::watch::resume_at(
+                crate::watch::saved_position(&format!("episode:{sid}:{}", e.id)),
+                0.0,
+            )
+        };
+        let play = on_disk
+            .iter()
+            .find_map(|e| saved(e).map(|at| (*e, Some(at))))
+            .or_else(|| on_disk.first().map(|e| (*e, None)))
+            .map(|(e, at)| {
+                let code = crate::watch::episode_code(e.season, e.number);
+                let label = match at {
+                    Some(at) => format!("▶ Resume {code} at {}", crate::detail::clock(at)),
+                    None => format!("▶ Play {code}"),
+                };
+                (format!("/watch/tv/{sid}/{}", e.id), label)
+            });
+
+        let may_manage = may_monitor || may_delete;
+        let meta = crate::detail::meta_line([
+            s.year.map(|y| y.to_string()),
+            rating,
+            network,
+            status,
+            genres,
+        ]);
+        let tabs = crate::detail::tab_list(None, false, may_manage);
+        crate::detail::settle_tab(tab, &tabs, role.is_some());
+        let shown = {
+            let tabs = tabs.clone();
+            Signal::derive(move || crate::detail::shown_tab(&tab.get(), &tabs))
+        };
         let no_hero = backdrop.is_none();
         view! {
             <>
@@ -491,11 +538,11 @@ pub fn SeriesDetailPage() -> impl IntoView {
                     // A real link (movies/audiobooks parity) — the old
                     // programmatic-nav <button> didn't navigate (SKADI-T-0329).
                     <Button variant="subtle" size="xs" href="/tv"
-                on:click=move |ev| {
-                    // Back in history when a tile of the wall opened this
-                    // page (SKADI-T-0819).
-                    crate::library_url::back_to_wall(&ev, "/tv");
-                }>"← Library"</Button>
+                        on:click=move |ev| {
+                            // Back in history when a tile of the wall opened
+                            // this page (SKADI-T-0819).
+                            crate::library_url::back_to_wall(&ev, "/tv");
+                        }>"← Library"</Button>
                 </div>
                 <div class="detail" class:no-hero=no_hero>
                     {backdrop.map(|src| view! {
@@ -507,32 +554,46 @@ pub fn SeriesDetailPage() -> impl IntoView {
                             None => view! { <div class="detail-poster poster-ph">{s.title.clone()}</div> }.into_any(),
                         }}
                         <div class="detail-info">
-                            <h2>{s.title.clone()}<span class="muted">{year}</span></h2>
-                            <p class="mono muted">
-                                {network.map(|n| format!("{n} · ")).unwrap_or_default()}
-                                {status.unwrap_or_default()}
+                            <h2>{s.title.clone()}</h2>
+                            <p class="detail-meta">
+                                {meta}
                                 <span class=progress_cls>
                                     {format!(" · {collected_eps}/{total_eps} collected")}
                                 </span>
                             </p>
-                            <div class="card-actions">
-                                {may_monitor.then(|| view! {
-                                    <Button variant="default" size="xs" disabled=busy
-                                        on_click=Callback::new(toggle_monitor)>
-                                        {if monitored { "Unmonitor series" } else { "Monitor series" }}
-                                    </Button>
-                                })}
-                                {may_delete.then(|| view! {
-                                    <Button variant="default" size="xs" bad=true disabled=busy
-                                        on_click=Callback::new(on_delete)>"Delete"</Button>
-                                })}
-                                <crate::import_lists::ExcludeFromListsButton exclusion=crate::import_lists::exclusion_for(
-                                    "series", "tvdb", s.external_ids.tvdb.map(|t| t.to_string()), &s.title)/>
+                            <div class="detail-actions">
+                                {match play {
+                                    Some((href, label)) => view! {
+                                        <Button href=href class:detail-primary=true>{label}</Button>
+                                    }.into_any(),
+                                    None => view! {
+                                        <span class="detail-state muted">"No episode on disk yet."</span>
+                                    }.into_any(),
+                                }}
                             </div>
-                            {rating.map(|r| view! { <span class="rating-chip">{r}</span> })}
-                        {genres.map(|g| view! { <p class="genres muted">{g}</p> })}
-                            {overview.map(|o| view! { <p class="overview">{o}</p> })}
-                            <div class="card-editions">{season_blocks}</div>
+                            <crate::detail::DetailTabs tabs=tabs value=tab/>
+                            <crate::detail::DetailPanel tab=crate::detail::ABOUT label="About" shown=shown>
+                                {overview.map(|o| view! { <p class="overview">{o}</p> })}
+                                <div class="card-editions">{season_blocks}</div>
+                            </crate::detail::DetailPanel>
+                            {may_manage.then(|| view! {
+                                <crate::detail::DetailPanel tab=crate::detail::MANAGE label="Manage" shown=shown>
+                                    <div class="card-actions">
+                                        {may_monitor.then(|| view! {
+                                            <Button variant="default" size="xs" disabled=busy
+                                                on_click=Callback::new(toggle_monitor)>
+                                                {if monitored { "Unmonitor series" } else { "Monitor series" }}
+                                            </Button>
+                                        })}
+                                        <crate::import_lists::ExcludeFromListsButton exclusion=crate::import_lists::exclusion_for(
+                                            "series", "tvdb", s.external_ids.tvdb.map(|t| t.to_string()), &s.title)/>
+                                        {may_delete.then(|| view! {
+                                            <Button variant="default" size="xs" bad=true disabled=busy
+                                                on_click=Callback::new(on_delete)>"Delete"</Button>
+                                        })}
+                                    </div>
+                                </crate::detail::DetailPanel>
+                            })}
                         </div>
                     </div>
                 </div>

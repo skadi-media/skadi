@@ -116,25 +116,48 @@ fn location_parts() -> Option<(String, String)> {
     Some((loc.pathname().ok()?, loc.search().ok()?))
 }
 
-/// The address of the page: path and query.
+/// An address in one form, whatever escaped its query: the path, then the
+/// pairs with a value, in order of name.
+fn address(path: &str, search: &str) -> String {
+    let mut pairs: Vec<(String, String)> = parse_query(search)
+        .into_iter()
+        .filter(|(_, v)| !v.is_empty())
+        .collect();
+    pairs.sort();
+    let pairs: Vec<(&str, String)> = pairs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+    format!("{path}{}", build_query(&pairs))
+}
+
+/// The address in the browser's bar, in the form of [`address`].
 fn here() -> String {
     location_parts()
-        .map(|(p, s)| format!("{p}{s}"))
+        .map(|(p, s)| address(&p, &s))
         .unwrap_or_default()
 }
 
+/// The path and the query of the page that is being drawn, from the router.
+///
+/// Not from `window.location`: the router draws a page before it writes the
+/// page's address to the bar, so a component that reads the bar while it
+/// mounts reads the address of the page before (SKADI-T-0821). Call inside
+/// the `<Router>`.
+fn route() -> (String, String) {
+    let loc = leptos_router::hooks::use_location();
+    (loc.pathname.get_untracked(), loc.search.get_untracked())
+}
+
 /// The value of the query parameter `name` of the page address, if it has one
-/// that is not empty.
+/// that is not empty. Call inside the `<Router>`, while the page mounts.
 #[must_use]
 pub fn param(name: &str) -> Option<String> {
-    let (_, search) = location_parts()?;
+    let (_, search) = route();
     parse_query(&search)
         .into_iter()
         .find(|(k, v)| k == name && !v.is_empty())
         .map(|(_, v)| v)
 }
 
-/// Keep the page address in step with the wall: on each change of what
+/// Keep the page address in step with the page: on each change of what
 /// `pairs` reads, replace the query of the current history entry.
 ///
 /// The write goes through the router (`replace`, no scroll). A direct
@@ -142,20 +165,18 @@ pub fn param(name: &str) -> Option<String> {
 /// next navigation after a Back then changes the page without a new history
 /// entry. Call inside the `<Router>`.
 pub fn sync(pairs: impl Fn() -> Vec<(&'static str, String)> + 'static) {
-    // The wall's own path: a late run of the effect, after the page changed,
-    // must not write this wall's query onto another page.
-    let home = location_parts().map(|(p, _)| p);
+    // The page's own path: a late run of the effect, after the page changed,
+    // must not write this page's query onto another page.
+    let loc = leptos_router::hooks::use_location();
+    let home = loc.pathname.get_untracked();
     let navigate = leptos_router::hooks::use_navigate();
     Effect::new(move |_| {
         let query = build_query(&pairs());
-        let Some((path, search)) = location_parts() else {
-            return;
-        };
-        if Some(&path) != home.as_ref() || same_query(&search, &query) {
+        if loc.pathname.get_untracked() != home || same_query(&loc.search.get_untracked(), &query) {
             return;
         }
         navigate(
-            &format!("{path}{query}"),
+            &format!("{home}{query}"),
             leptos_router::NavigateOptions {
                 resolve: false,
                 replace: true,
@@ -188,6 +209,46 @@ thread_local! {
     /// while that detail page is the page on screen.
     static OPENED_FROM: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
+    /// The detail path the last tile opened: on the way back, that tile's
+    /// poster is the one the detail page's poster shrinks into
+    /// (SKADI-T-0826).
+    static LAST_DETAIL: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The class of the one poster that takes part in the page change: its
+/// `view-transition-name` is the detail page's poster's.
+pub const POSTER_CLASS: &str = "vt-poster";
+
+/// Whether the tile to `detail_path` is the one last opened. Its poster
+/// then takes [`POSTER_CLASS`] when the wall is drawn again, so Back shrinks
+/// the detail page's poster into it.
+#[must_use]
+pub fn is_last_opened(detail_path: &str) -> bool {
+    LAST_DETAIL.with(|l| l.borrow().as_deref() == Some(detail_path))
+}
+
+/// Give [`POSTER_CLASS`] to the poster of the tile that was pressed, and to
+/// no other: two elements with one `view-transition-name` stop the
+/// transition.
+fn mark_poster(ev: &web_sys::MouseEvent, detail_path: &str) {
+    LAST_DETAIL.with(|l| *l.borrow_mut() = Some(detail_path.to_string()));
+    if let Ok(marked) = document().query_selector_all(&format!(".{POSTER_CLASS}")) {
+        for i in 0..marked.length() {
+            if let Some(el) = marked
+                .item(i)
+                .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
+            {
+                let _ = el.class_list().remove_1(POSTER_CLASS);
+            }
+        }
+    }
+    if let Some(poster) = ev
+        .current_target()
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        .and_then(|tile| tile.query_selector(".poster-img").ok().flatten())
+    {
+        let _ = poster.class_list().add_1(POSTER_CLASS);
+    }
 }
 
 /// Note each Back / Forward. Call once, before the router mounts, so this
@@ -209,12 +270,12 @@ pub fn install() {
     on_pop.forget();
 }
 
-/// Whether Back or Forward opened this page. True once for each such visit.
-fn arrived_by_history() -> bool {
-    let at = here();
+/// Whether Back or Forward opened the page at `at` ([`address`] form). True
+/// once for each such visit.
+fn arrived_by_history(at: &str) -> bool {
     POPPED_TO.with(|p| {
         let mut p = p.borrow_mut();
-        let hit = p.as_deref() == Some(at.as_str());
+        let hit = p.as_deref() == Some(at);
         *p = None;
         hit
     })
@@ -231,18 +292,22 @@ fn session() -> Option<web_sys::Storage> {
 /// Save how far the wall is scrolled, under its address, while the person
 /// scrolls. The listener goes with the component.
 pub fn track_scroll() {
-    let home = location_parts().map(|(p, _)| p);
+    let loc = leptos_router::hooks::use_location();
+    let home = loc.pathname.get_untracked();
     let on_scroll = window_event_listener(leptos::ev::scroll, move |_| {
         // The router scrolls a new page to the top before this wall is
         // gone: that is not the wall's position.
-        let Some((path, search)) = location_parts() else {
+        let (Some(path), Some(search)) = (
+            loc.pathname.try_get_untracked(),
+            loc.search.try_get_untracked(),
+        ) else {
             return;
         };
-        if Some(&path) != home.as_ref() {
+        if path != home {
             return;
         }
         if let (Some(s), Some(y)) = (session(), window().scroll_y().ok()) {
-            let _ = s.set_item(&scroll_key(&format!("{path}{search}")), &format!("{y:.0}"));
+            let _ = s.set_item(&scroll_key(&address(&path, &search)), &format!("{y:.0}"));
         }
     });
     on_cleanup(move || on_scroll.remove());
@@ -252,15 +317,16 @@ pub fn track_scroll() {
 /// its tiles), when Back or Forward opened the wall. Any other visit starts
 /// at the top and forgets the saved position. Call once per wall, at mount.
 pub fn restore_scroll(ready: impl Fn() -> bool + 'static) {
-    let address = here();
-    if !arrived_by_history() {
+    let (path, search) = route();
+    let at = address(&path, &search);
+    if !arrived_by_history(&at) {
         if let Some(s) = session() {
-            let _ = s.remove_item(&scroll_key(&address));
+            let _ = s.remove_item(&scroll_key(&at));
         }
         return;
     }
     let Some(y) = session()
-        .and_then(|s| s.get_item(&scroll_key(&address)).ok().flatten())
+        .and_then(|s| s.get_item(&scroll_key(&at)).ok().flatten())
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|y| *y > 0.0)
     else {
@@ -289,6 +355,7 @@ pub fn mark_opened_from_wall(ev: &web_sys::MouseEvent, detail_path: &str) {
         return;
     }
     OPENED_FROM.with(|o| *o.borrow_mut() = Some((here(), detail_path.to_string())));
+    mark_poster(ev, detail_path);
 }
 
 /// The page changed to `path`. A page that is not the detail page a tile

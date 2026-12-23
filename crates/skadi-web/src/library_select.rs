@@ -224,8 +224,9 @@ pub fn apply_report<T: BulkItem>(items: &mut Vec<T>, action: BulkAction, r: &Bul
     items.retain(|i| !gone.contains(i.bulk_id()));
 }
 
-/// The bulk row in the library toolbar: "Select" when off; the count, select
-/// all, the four actions and "Done" when on. `visible` is the wall's sorted,
+/// The bulk row in the library toolbar: nothing when select mode is off (the
+/// toolbar's row has "Select"); the count, select all, the four actions and
+/// "Done" when on. `visible` is the wall's sorted,
 /// filtered id list; `collection` is `movies`, `series` or `books`;
 /// `on_done` receives each finished action with the server's report.
 #[component]
@@ -310,10 +311,8 @@ pub fn BulkBar(
                     on_click=Callback::new(move |()| { sel.exit(); msg.set(None); })>"Done"</Button>
             }.into_any()
         } else {
-            view! {
-                <Button variant="default" size="xs" class:bulk-toggle=true
-                    on_click=Callback::new(move |()| sel.mode.set(true))>"Select"</Button>
-            }.into_any()
+            // "Select" is in the toolbar's row (SKADI-T-0820).
+            ().into_any()
         }}
         {move || msg.get().map(|(ok, text)| view! {
             <span class=if ok { "bulk-msg ok" } else { "bulk-msg bad" }>{text}</span>

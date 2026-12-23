@@ -1,16 +1,18 @@
-//! Your own settings (SKADI-T-0723): the page behind the gear in the top bar.
+//! Your own preferences (SKADI-T-0723): the page behind "Preferences" in the
+//! account menu of the top bar (SKADI-T-0822).
 //!
 //! Every role gets it. The admin Settings pages are the operator's and the
 //! server refuses them to anyone else, so a choice that is only about you (the
-//! theme) cannot live there. As on the Android app, a gear opens this page.
-//! It calls no admin API; each section here is kept in this browser or is
+//! theme) cannot live there. It is named "Preferences", not "Settings": the
+//! sidebar's Settings is the operator's. It calls no admin API; each section here is kept in this browser or is
 //! open to every role.
 
 use aurora_leptos::components::{Card, PageHeader};
 use aurora_leptos::theme::ThemeToggle;
 use leptos::prelude::*;
 
-/// Where the gear goes. Not under any Settings strip route.
+/// Where "Preferences" in the account menu goes. Not under any Settings
+/// strip route.
 pub const PREFERENCES_PATH: &str = "/preferences";
 
 /// The personal settings page. One section a heading, so more can follow.
@@ -18,7 +20,7 @@ pub const PREFERENCES_PATH: &str = "/preferences";
 pub fn PreferencesPage() -> impl IntoView {
     view! {
         <section class="prefs-page">
-            <PageHeader title="Settings" class:page-header=true/>
+            <PageHeader title="Preferences" class:page-header=true/>
             <p class="muted">"Your own choices, for this browser."</p>
             <AppearanceSection/>
         </section>

@@ -249,6 +249,7 @@ test("a destructive action asks first, and Cancel keeps the item", async ({ page
   await steps.givenMovieAdded(request, 603, LIBRARY);
   await steps.whenOpens(page, "/movies");
   await steps.whenOpensFirstTile(page, "The Matrix");
+  await steps.whenOpensTab(page, "Manage");
   await page.getByRole("button", { name: "Delete" }).first().click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toContainText("Delete the movie?");
@@ -383,12 +384,16 @@ const scrollY = (page: Page) => page.evaluate(() => Math.round(window.scrollY));
 test("Back returns a library to its filter and its scroll position", async ({ page, request }) => {
   await givenSixtyFilms(page, request);
   await page.setViewportSize({ width: 900, height: 500 });
-  await page.goto("/movies");
+  // Reach the wall inside the app, not by its address: the router draws a
+  // page before it writes the address, and the wall must not read the
+  // address of the page before (SKADI-T-0821).
+  await page.goto("/");
+  await steps.sidebarLink(page, "Movies").click();
   await expect(page.locator(".poster-tile")).toHaveCount(60);
 
   // The genre goes into the address, and replaces the history entry.
   const entries = await page.evaluate(() => history.length);
-  await page.getByRole("button", { name: /^Horror/ }).click();
+  await steps.whenPicksGenre(page, "Horror");
   await expect(page).toHaveURL(/\/movies\?genre=Horror$/);
   await expect(page.locator(".poster-tile")).toHaveCount(30);
   await page.getByRole("textbox", { name: /Filter/ }).fill("Film");
@@ -405,10 +410,11 @@ test("Back returns a library to its filter and its scroll position", async ({ pa
   await page.goBack();
   await expect(page).toHaveURL(/\/movies\?genre=Horror&q=Film$/);
   await expect(page.locator(".poster-tile")).toHaveCount(30);
-  await expect(page.getByRole("button", { name: /^Horror/ })).toHaveAttribute("aria-pressed", "true");
+  await expect(steps.genreChip(page, "Horror")).toBeVisible();
   await expect.poll(() => scrollY(page)).toBe(400);
 
   // Open a film, then "← Library": back in history, not a new entry.
+  await steps.thenPageChangeIsOver(page);
   await page.locator(".poster-tile").nth(12).click();
   await expect(page).toHaveURL(/\/movies\/00000000-/);
   const onDetail = await page.evaluate(() => history.length);
@@ -431,7 +437,7 @@ test("a library address opens the same filtered list", async ({ page, request })
   await page.goto("/movies?genre=Comedy&q=Film%201&sort=title:desc");
   // Comedy is the odd numbers; "Film 1" keeps 11, 13, 15, 17, 19.
   await expect(page.locator(".poster-tile")).toHaveCount(5);
-  await expect(page.getByRole("button", { name: /^Comedy/ })).toHaveAttribute("aria-pressed", "true");
+  await expect(steps.genreChip(page, "Comedy")).toBeVisible();
   await expect(page.getByRole("textbox", { name: /Filter/ })).toHaveValue("Film 1");
   await expect(page.locator(".poster-tile").first()).toHaveAttribute("aria-label", /^Film 19/);
   // A value the wall does not offer is ignored.
@@ -544,6 +550,7 @@ test("a movie page excludes the movie from import lists; a member is not offered
   await steps.givenMovieAdded(request, 603, LIBRARY);
   await steps.whenOpens(page, "/movies");
   await steps.whenOpensFirstTile(page, "The Matrix");
+  await steps.whenOpensTab(page, "Manage");
   await page.getByRole("button", { name: "Exclude from lists" }).click();
   await expect(page.getByRole("button", { name: "Excluded from lists" })).toBeDisabled();
   const all = (await (await request.get(`${steps.API}/importlists/exclusions`)).json()) as {
@@ -558,6 +565,9 @@ test("a movie page excludes the movie from import lists; a member is not offered
   try {
     await steps.whenOpens(page, "/movies");
     await steps.whenOpensFirstTile(page, "The Matrix");
+    // A member has no Manage tab at all (SKADI-T-0821).
+    await expect(page.getByRole("tab", { name: "About" })).toBeVisible();
+    await expect(page.getByRole("tab", { name: "Manage" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Exclude from lists" })).toHaveCount(0);
   } finally {
     await restore();

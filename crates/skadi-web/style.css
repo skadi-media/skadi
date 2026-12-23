@@ -101,11 +101,58 @@ a { color: var(--ice); text-decoration: none; }
 }
 .daemon-line > span:not(.health-dot) { overflow: hidden; text-overflow: ellipsis; }
 .daemon-line .faint { color: var(--faint); }
-.add-media { flex: none; }
+.add-media { flex: none; font-size: 1.2rem; line-height: 1; }
+/* The search of the top bar (SKADI-T-0823): the field takes the room the
+   bar has, and its results hang under it. */
+.topbar-tools { flex: 1; min-width: 0; }
+.gsearch { position: relative; flex: 1 1 14rem; max-width: 30rem; min-width: 0; margin-right: auto; }
+.gsearch-field {
+  width: 100%; height: var(--h-sm, 32px); padding: 0 0.7rem;
+  font: inherit; font-size: 0.9rem; color: var(--fg);
+  background: var(--field, var(--panel)); border: 1px solid var(--border-control);
+  border-radius: var(--radius-md);
+}
+.gsearch-field::placeholder { color: var(--muted); }
+.gsearch-field:focus-visible { outline: 2px solid var(--ice); outline-offset: 1px; }
+.gsearch-list {
+  position: absolute; z-index: 60; top: calc(100% + 6px); left: 0; right: 0;
+  min-width: min(22rem, 92vw);
+  margin: 0; padding: 0.3rem; list-style: none;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-md);
+  box-shadow: var(--shadow-menu, 0 8px 24px color-mix(in srgb, var(--tooltip-bg) 25%, transparent));
+  max-height: min(70vh, 30rem); overflow-y: auto;
+}
+.gsearch-hit {
+  display: grid; grid-template-columns: 3.2rem minmax(0, 1fr) auto; align-items: baseline;
+  column-gap: 0.6rem; padding: 0.4rem 0.5rem; border-radius: var(--radius-sm);
+  color: var(--fg); text-decoration: none;
+}
+.gsearch-hit:hover, .gsearch-hit.marked { background: var(--ice-tint, color-mix(in srgb, var(--ice) 12%, var(--panel))); }
+.gsearch-kind { font-size: 10.5px; color: var(--muted); }
+.gsearch-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gsearch-sub { grid-column: 2; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gsearch-state { grid-column: 3; grid-row: 1; font-size: 10.5px; color: var(--muted); }
+.gsearch-state.owned { color: var(--ok); }
+.gsearch-state.add { color: var(--ice); }
+.gsearch-sep, .gsearch-none { padding: 0.5rem 0.5rem 0.2rem; font-size: 11px; color: var(--muted); }
+.gsearch-sep { border-top: 1px solid var(--border-fainter); margin-top: 0.3rem; }
+@media (max-width: 720px) {
+  /* The brand's name gives its place to the field. */
+  .cl-appshell__header .brand-name { display: none; }
+  .gsearch { flex-basis: 6rem; position: static; }
+  /* Under the bar, across the screen: under a narrow field the list ran
+     off the right edge. */
+  .gsearch-list {
+    position: fixed; left: 8px; right: 8px; top: calc(var(--cl-header-h, 52px) + 4px);
+    min-width: 0;
+  }
+}
 /* The gear to your own settings (SKADI-T-0723): last in the bar, and never
    pushed off it on a phone. */
-.topbar-gear { flex: none; }
-.topbar-gear .cl-btn__label { font-size: 1.15rem; line-height: 1; }
+/* The account menu's trigger (SKADI-T-0822). */
+.topbar-account { flex: none; font-size: 1.15rem; line-height: 1; }
+.account-name { display: block; color: var(--fg); font-weight: 600; }
+.account-role { display: block; font-size: 11px; color: var(--muted); }
 @media (max-width: 520px) {
   /* A phone shows only the health dot; the words would push the button off.
      They stay for screen readers. */
@@ -243,10 +290,15 @@ a { color: var(--ice); text-decoration: none; }
 .detail { position: relative; }
 .detail-hero {
   height: 260px;
-  margin: -1.5rem -2rem 0;
+  /* Under the page head, not over it: at full strength the banner covered
+     the "← Library" link (SKADI-T-0821). */
+  margin: 0.4rem -2rem 0;
   background-size: cover;
   background-position: center 20%;
-  opacity: 0.35;
+  /* At full strength, fading into the page (SKADI-T-0821): at 35% it read
+     as a grey band, and the page had no image to hold it. */
+  -webkit-mask-image: linear-gradient(to bottom, var(--fg) 35%, transparent);
+  mask-image: linear-gradient(to bottom, var(--fg) 35%, transparent);
   /* Purely decorative — its negative margins pull it OVER the page head, and it
      was swallowing clicks on "← Library" (SKADI-T-0329). */
   pointer-events: none;
@@ -280,7 +332,34 @@ details.manual-grab > summary::before { content: "▸ "; }
 details.manual-grab[open] > summary::before { content: "▾ "; }
 details.manual-grab > summary:hover { color: var(--fg); }
 details.manual-grab .releases-magnet { margin-top: 0.4rem; }
-.detail-info h2 { margin: 0 0 0.5rem; }
+.detail-info h2 { margin: 0 0 0.3rem; font-size: 1.6rem; line-height: 1.2; }
+/* A detail page is for watching first (SKADI-T-0821): the title, one line of
+   facts, one primary action, then tabs. */
+.detail-meta { margin: 0 0 0.9rem; color: var(--fg-2); }
+.detail-subtitle { margin: 0 0 0.3rem; }
+.detail-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin-bottom: 1.1rem; }
+.detail-state { font-size: 0.9rem; }
+.detail-tabs { margin-bottom: 0.9rem; }
+.detail-panel[hidden] { display: none; }
+
+/* Page changes (SKADI-T-0826). The router changes the page inside a view
+   transition: the page cross-fades, and the poster of the tile that was
+   pressed grows into the poster of its page, and shrinks back on return.
+   Only that one tile carries the name: a name on each of 1,800 tiles would
+   make each one a layer of the transition. */
+.detail-poster, .vt-poster { view-transition-name: detail-poster; }
+::view-transition-old(root), ::view-transition-new(root) { animation-duration: 140ms; }
+::view-transition-group(detail-poster) { animation-duration: 240ms; animation-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1); }
+::view-transition-old(detail-poster), ::view-transition-new(detail-poster) { height: 100%; object-fit: cover; }
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
+}
+/* A detail page that is still loading: its own shape. */
+.sk-detail .detail-poster { border: 0; }
+.sk-detail .detail-info .sk-line.sk-title { height: 1.6rem; width: 55%; margin-bottom: 0.8rem; }
+.sk-detail .sk-line { margin-bottom: 0.6rem; }
+.detail-panel .card-actions { margin-bottom: 0.9rem; }
+.detail-panel .overview:first-child { margin-top: 0; }
 .detail-info h2 .muted { font-weight: 400; }
 .detail-info .overview { max-width: 60ch; margin: 0.75rem 0; line-height: 1.5; }
 
@@ -1227,10 +1306,10 @@ a.health-rollup:hover { border-color: var(--ice); }
   .ov-sec-head { flex-wrap: wrap; gap: 0.3rem 0.8rem; }
   .lib-head { flex-wrap: wrap; }
   .lib-head-right { flex-wrap: wrap; }
-  .filter-bar { flex-direction: column; align-items: stretch; }
-  .lib-filter { width: 100%; }
+  .filter-bar:not(.lib-toolbar) { flex-direction: column; align-items: stretch; }
+  .filter-bar:not(.lib-toolbar) .lib-filter { width: 100%; }
   .poster-grid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 12px 10px; }
-  .detail-hero { height: 150px; margin: -14px -12px 0; }
+  .detail-hero { height: 150px; margin: 4px -12px 0; }
   .detail-body { flex-direction: column; margin-top: -60px; gap: 0.8rem; }
   .detail-poster { width: 120px; }
   /* The body is a column here, and its `align-items: flex-start` sized the
@@ -1281,17 +1360,6 @@ a.health-rollup:hover { border-color: var(--ice); }
 .wanted-panel-head .spacer { flex: 1; }
 .wanted-bulk { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; margin-top: 0.6rem; font-size: 12.5px; }
 
-/* Genre facet under the status chips (SKADI-T-0605): a second, quieter row
-   that wraps — a library carries a dozen-plus genres and a scroll strip would
-   hide most of them. Empty (and therefore invisible) until metadata carries
-   genres. */
-.filter-chips.genre-chips {
-    flex-wrap: wrap;
-    margin-top: 0.35rem;
-}
-.filter-chips.genre-chips:empty {
-    display: none;
-}
 p.genres.muted {
     color: var(--muted);
     font-size: 0.92em;
@@ -1339,14 +1407,25 @@ p.genres.muted {
 .login-form, .pw-form { display: flex; flex-direction: column; gap: var(--space-sm); }
 .login-form p, .pw-form p { margin: 0; }
 .login-submit { width: 100%; margin-top: 0.2rem; }
-.nav-account { display: flex; align-items: center; justify-content: space-between; gap: 0.3rem; font-size: 0.8rem; color: var(--muted); padding: 0 0.2rem; }
-.nav-account > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 /* Section strips (SKADI-T-0627): one sidebar entry per area, links per
    page, as Aurora's route Tabs (SKADI-T-0719). */
 .subnav { display: flex; align-items: flex-end; gap: 1rem; flex-wrap: wrap; margin-bottom: 1rem; }
 .subnav-title { font-size: 1.3rem; font-weight: 600; color: var(--fg); padding-bottom: 0.4rem; }
 .subnav-links { flex: 1; min-width: 0; }
+/* Settings: two rows, the groups and then the pages of the group on show
+   (SKADI-T-0822). The tabs wrap on a narrow screen: a strip that scrolls
+   sideways hid most of itself, with nothing to say so. */
+.subnav.subnav-grouped { flex-direction: column; align-items: stretch; gap: 0.3rem; }
+.subnav-row { display: flex; align-items: flex-end; gap: 1rem; flex-wrap: wrap; }
+.subnav-pages { padding-left: 0.2rem; }
+.subnav .cl-tabs__list { flex-wrap: wrap; }
+.subnav-pages .cl-tabs__tab { font-size: 0.86rem; }
+@media (max-width: 720px) {
+  /* The title on its own line: beside tabs that wrap it sat half way down. */
+  .subnav-grouped .subnav-row { flex-direction: column; align-items: stretch; gap: 0.2rem; }
+  .subnav-grouped .subnav-title { padding-bottom: 0; }
+}
 
 /* Your own settings, behind the top-bar gear (SKADI-T-0723). One section
    per heading; the theme toggle is Aurora's (SKADI-T-0720). */
@@ -1442,17 +1521,40 @@ p.genres.muted {
 /* Library toolbar (SKADI-T-0695): one component over the movie, TV and
    audiobook walls. The controls row keeps the old filter-bar layout; the
    bulk row (SKADI-T-0696) sits under it, full width. */
-.filter-bar.lib-toolbar { flex-direction: column; align-items: stretch; gap: 0.6rem; }
-.lib-toolbar-row {
-  display: flex; align-items: center; justify-content: space-between; gap: 1rem;
-  flex-wrap: wrap;
+.filter-bar.lib-toolbar {
+  flex-direction: column; align-items: stretch; gap: 0.6rem;
+  /* Stays under the header while the wall scrolls (SKADI-T-0820). */
+  position: sticky; top: var(--cl-header-h, 52px); z-index: 20;
+  background: var(--bg);
+  padding-top: 0.6rem; margin-top: -0.6rem;
 }
-.lib-sort { display: flex; align-items: center; gap: 0.35rem; margin-left: auto; }
+/* One row: what narrows the wall on the left, how it is shown on the right. */
+.lib-toolbar-row { display: flex; align-items: center; gap: 0.6rem 1rem; flex-wrap: wrap; }
+.lib-toolbar-filters { display: flex; align-items: center; gap: 0.5rem 0.8rem; flex-wrap: wrap; min-width: 0; }
+.lib-toolbar-filters .filter-chips { flex-wrap: nowrap; }
+.lib-toolbar-tools { display: flex; align-items: center; gap: 0.6rem; margin-left: auto; }
+/* The sort names itself (its select reads "Title", "Added"); the word "Sort"
+   and a wide filter pushed the audiobook row onto two lines. */
+.lib-toolbar-tools .org-label { display: none; }
+.lib-toolbar-tools .lib-filter { width: 190px; }
+.lib-genre { display: flex; align-items: center; gap: 0.4rem; }
+.lib-genre-n { margin-left: auto; padding-left: 1.2rem; color: var(--muted); font-size: 11px; }
+.lib-sort { display: flex; align-items: center; gap: 0.35rem; }
 .lib-toolbar-bulk { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
 .lib-toolbar-bulk:empty { display: none; }
+/* A tile that takes the keyboard focus scrolls clear of the header and the
+   toolbar. */
+.poster-tile { scroll-margin-top: 150px; }
 @media (max-width: 720px) {
-  .lib-toolbar-row { flex-direction: column; align-items: stretch; }
-  .lib-sort { margin-left: 0; }
+  /* Two rows at most: the filters scroll sideways in their row, and the
+     text filter takes what is left of the second. */
+  .lib-toolbar-filters { flex-wrap: nowrap; overflow-x: auto; flex: 1 1 100%; scrollbar-width: none; }
+  .lib-toolbar-filters > * { flex: none; }
+  /* The Genre menu first: at the end of the strip it was off the screen,
+     with nothing to say it was there. */
+  .lib-toolbar-filters .lib-genre { order: -1; }
+  .lib-toolbar-tools { flex: 1 1 100%; margin-left: 0; }
+  .lib-toolbar-tools .lib-filter { flex: 1; width: auto; min-width: 0; }
 }
 /* Library multi-select + bulk bar (SKADI-T-0696). */
 .lib-toolbar-bulk .bulk-count { color: var(--fg); font-size: 13px; min-width: 6.5em; }

@@ -801,6 +801,7 @@ async fn apply_patch(http: &MoviesHttp, id: MovieId, patch: PatchMovie) -> Resul
         .get_movie(id)
         .await?
         .ok_or_else(|| ApiError(AppError::NotFound(format!("movie {id} not found"))))?;
+    let was_monitored = movie.monitored;
     if let Some(m) = patch.monitored {
         movie.monitored = m;
     }
@@ -817,6 +818,9 @@ async fn apply_patch(http: &MoviesHttp, id: MovieId, patch: PatchMovie) -> Resul
     // Silently ignored rather than rejected: the field is still in the wire
     // shape, and an old client sending it should not start failing.
     repo(http).upsert_movie(&movie).await?;
+    if movie.monitored && !was_monitored {
+        end_waits(http, &mut movie).await?;
+    }
     if let Some(tags) = patch.tags {
         use skadi_store::ItemTagRepo;
         http.store
@@ -824,6 +828,22 @@ async fn apply_patch(http: &MoviesHttp, id: MovieId, patch: PatchMovie) -> Resul
             .await?;
     }
     Ok(movie)
+}
+
+/// A film set to monitored again: each failed edition waiting out its
+/// backoff is due at once, its attempt count kept (SKADI-T-0834). The other
+/// changes that end a wait (titles, ids, profile) are seen by the sweep.
+async fn end_waits(http: &MoviesHttp, movie: &mut Movie) -> Result<(), ApiError> {
+    let now = Utc::now();
+    for edition in &mut movie.editions {
+        if let Some(due) = edition.status.with_wait_ended(now) {
+            repo(http)
+                .set_edition_status(edition.id, due.clone())
+                .await?;
+            edition.status = due;
+        }
+    }
+    Ok(())
 }
 
 /// Delete options (SKADI-T-0316): `?delete_files=true` also removes the imported files +

@@ -171,6 +171,7 @@ async fn prior_failures(w: &mut World, acquirable: String, attempts: u32) {
                 reason: FailureReason::NoSuitableRelease,
                 retry_at: Some(chrono::Utc::now()),
                 attempts,
+                searched_for: None,
             },
         )
         .await
@@ -206,6 +207,7 @@ async fn not_found_status(w: &mut World, acquirable: String, attempts: u32, hour
             reason: FailureReason::NoSuitableRelease,
             retry_at: Some(at),
             attempts: a,
+            ..
         }) => {
             assert_eq!(a, attempts);
             let h = (at - chrono::Utc::now()).num_minutes() as f64 / 60.0;

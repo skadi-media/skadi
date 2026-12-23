@@ -44,6 +44,7 @@ fn canned(kind: &str) -> AcquisitionStatus {
             reason: FailureReason::NoSuitableRelease,
             retry_at: None,
             attempts: 1,
+            searched_for: None,
         },
         other => panic!("unknown status {other}"),
     }

@@ -189,6 +189,7 @@ mod tests {
             reason: skadi_core::FailureReason::NoSuitableRelease,
             retry_at: None,
             attempts: 0,
+            searched_for: None,
         };
         assert!(f.wanted(), "Failed => wanted (retry candidate)");
     }

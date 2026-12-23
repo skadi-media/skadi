@@ -333,7 +333,12 @@ impl WantedQuery for SeriesWantedQuery {
                 .filter(|ep| {
                     ep.monitored
                         && ep.has_aired_or_undated(today, self.scoring.search_undated_episodes)
-                        && wants_acquire(&ep.status, now)
+                        && (wants_acquire(&ep.status, now)
+                            // Failed, and changed since in what the search
+                            // asks for (SKADI-T-0834).
+                            || skadi_hunter::rest::search_changed(&ep.status, || {
+                                self.seed_for(series, ep, None)
+                            }))
                 })
                 .collect();
 
@@ -683,6 +688,69 @@ mod tests {
         assert_eq!(
             spec.query().extra_params(),
             vec![("season", "1".to_string()), ("ep", "1".to_string())]
+        );
+    }
+
+    /// A failed episode waits out its backoff unless what its search asks
+    /// for changed since (SKADI-T-0834).
+    #[tokio::test]
+    async fn a_change_to_what_the_search_asks_for_ends_a_failed_wait() {
+        let db = TestDb::new(crate::SQLITE_MIGRATIONS, crate::POSTGRES_MIGRATIONS).await;
+        let store = &db.store;
+        let (profile, _, _) = profile_two_ranks();
+        let series = seed_series(store, true).await;
+        let ep = aired_ep(&series, 1, 1);
+        store.upsert_episode(&ep).await.unwrap();
+        let q = SeriesWantedQuery::new(
+            Arc::new(db.store.clone()),
+            WantedScoring {
+                profile,
+                search_undated_episodes: false,
+                upgrade_until_format_score: 0,
+                regrab_unplayable: false,
+            },
+        );
+        let seeds = q.wanted().await.unwrap();
+        assert_eq!(seeds.len(), 1);
+        let fp = skadi_hunter::rest::fingerprint_text(seeds[0].fingerprint());
+        store
+            .set_episode_status(
+                ep.id,
+                AcquisitionStatus::Failed {
+                    reason: skadi_core::FailureReason::NoSuitableRelease,
+                    retry_at: Some(Utc::now() + chrono::Duration::hours(24)),
+                    attempts: 2,
+                    searched_for: Some(fp),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(q.wanted().await.unwrap().is_empty(), "unchanged: it waits");
+
+        let mut refreshed = series.clone();
+        refreshed.overview = Some("new overview".into());
+        store.upsert_series(&refreshed).await.unwrap();
+        assert!(
+            q.wanted().await.unwrap().is_empty(),
+            "refresh only: it waits"
+        );
+
+        let mut retitled = refreshed.clone();
+        retitled.title = "A Game of Thrones".into();
+        store.upsert_series(&retitled).await.unwrap();
+        assert_eq!(
+            q.wanted().await.unwrap().len(),
+            1,
+            "a new title ends the wait"
+        );
+
+        let mut reprofiled = refreshed.clone();
+        reprofiled.profile = ProfileId::new();
+        store.upsert_series(&reprofiled).await.unwrap();
+        assert_eq!(
+            q.wanted().await.unwrap().len(),
+            1,
+            "a new profile ends the wait"
         );
     }
 
@@ -1071,6 +1139,7 @@ mod tests {
                 reason: skadi_core::FailureReason::NoSuitableRelease,
                 retry_at: Some(Utc::now() + chrono::Duration::hours(12)),
                 attempts: 5,
+                searched_for: None,
             };
             store.upsert_episode(&e).await.unwrap();
         }
@@ -1081,6 +1150,7 @@ mod tests {
                 reason: skadi_core::FailureReason::NoSuitableRelease,
                 retry_at: Some(Utc::now() + chrono::Duration::hours(12)),
                 attempts: 5,
+                searched_for: None,
             };
             store.upsert_episode(&e).await.unwrap();
         }
@@ -1243,6 +1313,7 @@ mod tests {
                     reason: skadi_core::FailureReason::NoSuitableRelease,
                     retry_at: None,
                     attempts: 1,
+                    searched_for: None,
                 },
             )
             .await

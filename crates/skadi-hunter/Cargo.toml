@@ -31,6 +31,9 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 futures = { workspace = true }
 regex = { workspace = true }
+# A fingerprint that stays the same across builds: it is stored with a
+# `Failed` row (SKADI-T-0834).
+sha2 = { workspace = true }
 # `cloacina_target_for` swaps the Postgres URL's database (SKADI-T-0390).
 url = "2"
 

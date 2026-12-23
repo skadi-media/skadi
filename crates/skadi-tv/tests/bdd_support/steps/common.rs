@@ -171,6 +171,7 @@ async fn ep_failed_past(w: &mut World, title: String, s: u16, n: u16, air: Strin
         reason: FailureReason::DownloadFailed("flaky".into()),
         retry_at: Some(Utc::now() - chrono::Duration::minutes(m)),
         attempts: 1,
+        searched_for: None,
     };
     w.save_episode(&title, e).await;
 }
@@ -184,6 +185,7 @@ async fn ep_failed_future(w: &mut World, title: String, s: u16, n: u16, air: Str
         reason: FailureReason::DownloadFailed("flaky".into()),
         retry_at: Some(Utc::now() + chrono::Duration::minutes(m)),
         attempts: 1,
+        searched_for: None,
     };
     w.save_episode(&title, e).await;
 }
@@ -197,6 +199,7 @@ async fn ep_failed_terminal(w: &mut World, title: String, s: u16, n: u16, air: S
         reason: FailureReason::NoSuitableRelease,
         retry_at: None,
         attempts: 3,
+        searched_for: None,
     };
     w.save_episode(&title, e).await;
 }

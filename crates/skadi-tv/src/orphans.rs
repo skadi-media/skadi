@@ -346,6 +346,7 @@ mod tests {
                         reason: FailureReason::NoSuitableRelease,
                         retry_at: None,
                         attempts: 3,
+                        searched_for: None,
                     },
                 )
                 .await

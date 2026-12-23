@@ -252,6 +252,7 @@ async fn loads_failed(w: &mut World, attempts: u32, code: String) {
             attempts: got,
             reason,
             retry_at,
+            ..
         } => {
             assert_eq!(got, attempts);
             assert_eq!(reason.code(), code);

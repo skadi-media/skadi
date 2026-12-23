@@ -125,6 +125,7 @@ async fn failed_retry_past(w: &mut World, title: String, year: u16, minutes: i64
         reason: FailureReason::DownloadFailed("flaky".into()),
         retry_at: Some(Utc::now() - chrono::Duration::minutes(minutes)),
         attempts: 1,
+        searched_for: None,
     };
     w.save_movie_with_edition(&title, year, true, status).await;
 }
@@ -137,6 +138,7 @@ async fn failed_retry_future(w: &mut World, title: String, year: u16, minutes: i
         reason: FailureReason::DownloadFailed("flaky".into()),
         retry_at: Some(Utc::now() + chrono::Duration::minutes(minutes)),
         attempts: 1,
+        searched_for: None,
     };
     w.save_movie_with_edition(&title, year, true, status).await;
 }
@@ -149,6 +151,7 @@ async fn failed_terminal(w: &mut World, title: String, year: u16) {
         reason: FailureReason::NoSuitableRelease,
         retry_at: None,
         attempts: 3,
+        searched_for: None,
     };
     w.save_movie_with_edition(&title, year, true, status).await;
 }

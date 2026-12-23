@@ -44,6 +44,7 @@ fn canned(kind: &str) -> AcquisitionStatus {
             reason: FailureReason::DownloadFailed("client rejected".into()),
             retry_at: None,
             attempts: 1,
+            searched_for: None,
         },
         other => panic!("unknown status {other}"),
     }

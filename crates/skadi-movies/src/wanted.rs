@@ -242,7 +242,13 @@ impl WantedQuery for MovieWantedQuery {
         let mut out = Vec::new();
         for movie in &movies {
             for edition in &movie.editions {
-                if wants_acquire(&edition.status, now) {
+                // Due, or failed and changed since in what the search asks
+                // for (SKADI-T-0834).
+                if wants_acquire(&edition.status, now)
+                    || skadi_hunter::rest::search_changed(&edition.status, || {
+                        self.seed_for(movie, edition, None)
+                    })
+                {
                     // First acquisition: no held quality/score to upgrade over.
                     out.push(self.seed_for(movie, edition, None));
                 }
@@ -694,6 +700,95 @@ mod tests {
         assert_eq!(seeds[0].request.year, Some(1999));
         assert_eq!(seeds[0].request.kind, MediaKind::Movie);
         assert_eq!(seeds[0].request.categories, vec![MOVIE_CATEGORY]);
+    }
+
+    /// A failed edition waits out its backoff unless what the search asks
+    /// for changed since (SKADI-T-0834).
+    #[tokio::test]
+    async fn a_change_to_what_the_search_asks_for_ends_a_failed_wait() {
+        let (_d, store) = fresh_store().await;
+        let (profile, _, _) = profile_two_ranks();
+        let movie = seed(&store, true, AcquisitionStatus::Missing).await;
+        let store = Arc::new(store);
+        let q = MovieWantedQuery::new(
+            store.clone(),
+            WantedScoring {
+                profile,
+                upgrade_until_format_score: 0,
+                regrab_unplayable: false,
+            },
+        );
+        let seeds = q.wanted().await.unwrap();
+        assert_eq!(seeds.len(), 1);
+        let fp = skadi_hunter::rest::fingerprint_text(seeds[0].fingerprint());
+        let edition = store.list_editions(movie.id).await.unwrap()[0].id;
+        let waiting = |searched_for: Option<String>| AcquisitionStatus::Failed {
+            reason: skadi_core::FailureReason::NoSuitableRelease,
+            retry_at: Some(Utc::now() + chrono::Duration::hours(24)),
+            attempts: 3,
+            searched_for,
+        };
+        store
+            .set_edition_status(edition, waiting(Some(fp)))
+            .await
+            .unwrap();
+        assert!(q.wanted().await.unwrap().is_empty(), "unchanged: it waits");
+
+        // A refresh that changes none of the search's inputs: still waits.
+        let mut refreshed = movie.clone();
+        refreshed.overview = Some("new overview".into());
+        refreshed.runtime_minutes = Some(136);
+        refreshed.poster_url = Some("https://img.example/p.jpg".into());
+        store.upsert_movie(&refreshed).await.unwrap();
+        assert!(
+            q.wanted().await.unwrap().is_empty(),
+            "refresh only: it waits"
+        );
+
+        type Edit = (&'static str, Box<dyn Fn(&mut Movie)>);
+        let edits: Vec<Edit> = vec![
+            (
+                "title",
+                Box::new(|m| m.title = "The Matrix Reloaded".into()),
+            ),
+            (
+                "alias",
+                Box::new(|m| m.original_title = Some("Matrix".into())),
+            ),
+            ("year", Box::new(|m| m.year = Some(2000))),
+            (
+                "tmdb id",
+                Box::new(|m| m.external_ids.tmdb = Some(TmdbId(604))),
+            ),
+            (
+                "imdb id",
+                Box::new(|m| m.external_ids.imdb = Some(skadi_core::ImdbId("tt0133093".into()))),
+            ),
+            ("profile", Box::new(|m| m.profile = ProfileId::new())),
+        ];
+        for (what, edit) in edits {
+            let mut changed = refreshed.clone();
+            edit(&mut changed);
+            store.upsert_movie(&changed).await.unwrap();
+            let seeds = q.wanted().await.unwrap();
+            assert_eq!(seeds.len(), 1, "a changed {what} ends the wait");
+            store.upsert_movie(&refreshed).await.unwrap();
+        }
+        // The sweep only reads: the attempt count is still there for the run.
+        assert!(matches!(
+            store.get_edition(edition).await.unwrap().unwrap().status,
+            AcquisitionStatus::Failed { attempts: 3, .. }
+        ));
+
+        // A row written before the fingerprint existed waits out its time.
+        store
+            .set_edition_status(edition, waiting(None))
+            .await
+            .unwrap();
+        let mut changed = refreshed.clone();
+        changed.title = "Something Else".into();
+        store.upsert_movie(&changed).await.unwrap();
+        assert!(q.wanted().await.unwrap().is_empty());
     }
 
     #[tokio::test]

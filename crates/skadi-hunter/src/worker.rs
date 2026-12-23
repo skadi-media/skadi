@@ -269,7 +269,7 @@ async fn prepare_acquire(seed: AcquireSeed) -> Result<Prepared> {
             "searching",
             "candidates_found",
             format!("found {n} candidate{}", if n == 1 { "" } else { "s" }),
-            crate::trace::search_detail(&state.request),
+            crate::trace::search_detail(&state),
         )
         .await;
     }

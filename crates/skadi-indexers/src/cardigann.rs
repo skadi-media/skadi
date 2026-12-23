@@ -307,6 +307,20 @@ pub struct CardigannIndexer {
     flags: crate::config::IndexerFlags,
 }
 
+/// The Newznab category-name prefixes that hold `kind`.
+fn kind_prefixes(kind: MediaKind) -> &'static [&'static str] {
+    match kind {
+        MediaKind::Movie => &["Movies"],
+        MediaKind::Series => &["TV"],
+        MediaKind::Music => &["Audio"],
+        // Audiobooks live under Audio/Audiobook; fall back to all Audio.
+        MediaKind::Audiobook => &["Audio/Audiobook", "Audio"],
+        MediaKind::Book => &["Books"],
+        // Kinds without a clean tracker category (e.g. subtitles) aren't scoped.
+        _ => &[],
+    }
+}
+
 impl CardigannIndexer {
     /// Build from a parsed definition + non-secret setting overrides + an optional
     /// sealed secret (a JSON object of secret settings, e.g. password/cookie).
@@ -404,16 +418,7 @@ impl CardigannIndexer {
 
     /// The tracker category ids that map to the requested media kind.
     fn tracker_categories(&self, kind: MediaKind) -> Vec<String> {
-        let prefixes: &[&str] = match kind {
-            MediaKind::Movie => &["Movies"],
-            MediaKind::Series => &["TV"],
-            MediaKind::Music => &["Audio"],
-            // Audiobooks live under Audio/Audiobook; fall back to all Audio.
-            MediaKind::Audiobook => &["Audio/Audiobook", "Audio"],
-            MediaKind::Book => &["Books"],
-            // Kinds without a clean tracker category (e.g. subtitles) aren't scoped.
-            _ => &[],
-        };
+        let prefixes = kind_prefixes(kind);
         self.def
             .caps
             .category_pairs()
@@ -527,12 +532,31 @@ impl Indexer for CardigannIndexer {
         self.id
     }
 
+    fn name(&self) -> String {
+        self.def.name.clone()
+    }
+
     fn protocol(&self) -> Protocol {
         Protocol::Torrent
     }
 
+    /// Whether the definition carries a category for `kind` (SKADI-T-0830).
+    ///
+    /// This used to be "has a category for `kind` **or** has a `search` mode" —
+    /// and nearly every definition has a `search` mode, so every tracker served
+    /// every kind. Live, AudioBook Bay (one category: Audio/Audiobook) was asked
+    /// for "Shaun the Sheep" 214 times in 3 h. Now a definition with a category
+    /// map serves only the kinds it maps; one with no map at all is a general
+    /// tracker and serves everything (there is nothing to scope by).
     fn supports(&self, kind: MediaKind) -> bool {
-        !self.tracker_categories(kind).is_empty() || self.def.caps.modes.contains_key("search")
+        if self.def.caps.category_pairs().is_empty() {
+            return true;
+        }
+        if kind_prefixes(kind).is_empty() {
+            // A kind with no tracker category (subtitles): not scoped, as before.
+            return self.def.caps.modes.contains_key("search");
+        }
+        !self.tracker_categories(kind).is_empty()
     }
 
     async fn capabilities(&self) -> Result<IndexerCaps> {
@@ -901,6 +925,83 @@ mod tests {
             date: Some("2025-03-01T08:30:00+00:00".into()),
             ..Default::default()
         }
+    }
+
+    fn idx_with_caps(caps: &str) -> CardigannIndexer {
+        let yaml = format!(
+            "id: t\nname: T\ntype: public\nlinks: [\"https://x.test/\"]\n{caps}\nsearch:\n  paths: [{{path: \"/\"}}]\n  rows: {{selector: tr}}\n  fields: {{title: {{selector: a}}}}\n"
+        );
+        let def = skadi_cardigann::parse_definition(&yaml).unwrap();
+        CardigannIndexer::new(
+            IndexerId::new(),
+            Arc::new(def),
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// SKADI-T-0830: a definition serves only the kinds its category map holds.
+    #[test]
+    fn supports_follows_the_category_map() {
+        // Audiobook-only (AudioBook Bay's shape): not TV, not film.
+        let ab = idx_with_caps(
+            "caps:\n  categorymappings: [{id: a, cat: Audio/Audiobook}]\n  modes: {search: [q]}",
+        );
+        assert!(ab.supports(MediaKind::Audiobook));
+        assert!(!ab.supports(MediaKind::Series));
+        assert!(!ab.supports(MediaKind::Movie));
+
+        // TV-only (EZTV's shape): not film, not audiobook.
+        let tv = idx_with_caps(
+            "caps:\n  categorymappings: [{id: 1, cat: TV}, {id: 2, cat: TV/HD}]\n  modes: {search: [q]}",
+        );
+        assert!(tv.supports(MediaKind::Series));
+        assert!(!tv.supports(MediaKind::Movie));
+        assert!(!tv.supports(MediaKind::Audiobook));
+
+        // Film-only.
+        let mv = idx_with_caps(
+            "caps:\n  categorymappings: [{id: 1, cat: Movies/HD}]\n  modes: {search: [q]}",
+        );
+        assert!(mv.supports(MediaKind::Movie));
+        assert!(!mv.supports(MediaKind::Series));
+
+        // A general tracker serves each kind and scopes the query to it.
+        let general = idx_with_caps(
+            "caps:\n  categories: {1: Movies, 2: TV, 3: Audio/Audiobook, 4: PC}\n  modes: {search: [q]}",
+        );
+        for kind in [MediaKind::Movie, MediaKind::Series, MediaKind::Audiobook] {
+            assert!(general.supports(kind), "{kind:?}");
+        }
+        assert_eq!(general.tracker_categories(MediaKind::Series), vec!["2"]);
+        assert_eq!(general.tracker_categories(MediaKind::Movie), vec!["1"]);
+
+        // No category map at all: treated as general.
+        let none = idx_with_caps("caps:\n  modes: {search: [q]}");
+        for kind in [MediaKind::Movie, MediaKind::Series, MediaKind::Audiobook] {
+            assert!(none.supports(kind), "{kind:?}");
+        }
+    }
+
+    /// The bundled AudioBook Bay definition is never asked for TV or film.
+    #[test]
+    fn bundled_audiobookbay_serves_only_audiobooks() {
+        let def =
+            skadi_cardigann::parse_definition(include_str!("../bundled/audiobookbay.yml")).unwrap();
+        let idx = CardigannIndexer::new(
+            IndexerId::new(),
+            Arc::new(def),
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(idx.name(), "AudioBook Bay");
+        assert!(idx.supports(MediaKind::Audiobook));
+        assert!(!idx.supports(MediaKind::Series));
+        assert!(!idx.supports(MediaKind::Movie));
     }
 
     #[test]

@@ -35,6 +35,20 @@ Feature: Native Cardigann trackers presented as skadi indexers
     And the indexer does not serve the "movie" domain
     And the indexer does not serve the "audiobook" domain
 
+  @C15 @passing @SKADI-T-0830
+  Scenario: an audiobook-only tracker with a plain search mode serves only audiobooks
+    Given a cardigann indexer from the "audiobook_only" definition
+    Then the indexer serves the "audiobook" domain
+    And the indexer does not serve the "series" domain
+    And the indexer does not serve the "movie" domain
+
+  @C15 @passing @SKADI-T-0830
+  Scenario: a tracker with no category map serves every domain
+    Given a cardigann indexer from the "no_categories" definition
+    Then the indexer serves the "series" domain
+    And the indexer serves the "movie" domain
+    And the indexer serves the "audiobook" domain
+
   @C15 @passing
   Scenario: capabilities expose the id params the definition's search modes accept
     Given a cardigann indexer from the "public_json" definition

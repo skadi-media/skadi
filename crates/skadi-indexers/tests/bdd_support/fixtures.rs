@@ -244,6 +244,8 @@ pub fn definition(name: &str) -> String {
         "detail_hash" => DETAIL_HASH_DEF.to_string(),
         "private_form" => PRIVATE_FORM_DEF.to_string(),
         "tv_only" => TV_ONLY_DEF.to_string(),
+        "audiobook_only" => AUDIOBOOK_ONLY_DEF.to_string(),
+        "no_categories" => NO_CATEGORIES_DEF.to_string(),
         other => panic!("unknown definition {other:?}"),
     }
 }
@@ -347,6 +349,43 @@ search:
     title: {selector: name}
     infohash: {selector: hash}
     size: {selector: size}
+"#;
+
+/// AudioBook Bay's shape (SKADI-T-0830): one audiobook category and a plain
+/// `search` mode, which every definition has.
+pub const AUDIOBOOK_ONLY_DEF: &str = r#"
+id: abonly
+name: ABOnly
+type: public
+caps:
+  categorymappings:
+    - {id: audiobook, cat: Audio/Audiobook}
+  modes: {search: [q], book-search: [q]}
+search:
+  paths:
+    - path: 'search?q={{ .Keywords }}'
+      response: {type: json}
+  rows: {selector: "$"}
+  fields:
+    title: {selector: name}
+    infohash: {selector: info_hash}
+"#;
+
+/// A general tracker with no category map at all (SKADI-T-0830).
+pub const NO_CATEGORIES_DEF: &str = r#"
+id: nocats
+name: NoCats
+type: public
+caps:
+  modes: {search: [q]}
+search:
+  paths:
+    - path: 'search?q={{ .Keywords }}'
+      response: {type: json}
+  rows: {selector: "$"}
+  fields:
+    title: {selector: name}
+    infohash: {selector: info_hash}
 "#;
 
 pub const TV_ONLY_DEF: &str = r#"

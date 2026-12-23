@@ -284,17 +284,32 @@ pub async fn search(state: &mut AcquireState, indexers: &[Arc<dyn Indexer>]) -> 
     // all, and an operator hand-searching does not want a French-TV tracker
     // queried for an audiobook either.
     let item_tags = state.request.tags.clone();
-    let supported: Vec<&Arc<dyn Indexer>> = indexers
-        .iter()
-        .filter(|ix| ix.supports(kind))
-        .filter(|ix| !automatic || ix.enable_automatic_search())
-        // `None` is a free-text search with no item, where scoping means nothing
-        // and every indexer is consulted.
-        .filter(|ix| match &item_tags {
-            Some(tags) => ix.applies_to_tags(tags),
-            None => true,
-        })
-        .collect();
+    // Every indexer left out, with the reason, goes to the trace (SKADI-T-0830):
+    // a wrong category map hides a good indexer, and the trace is where that
+    // shows.
+    let mut skipped_ix: Vec<crate::state::SkippedIndexer> = Vec::new();
+    let mut skip = |ix: &Arc<dyn Indexer>, reason: &str| {
+        skipped_ix.push(crate::state::SkippedIndexer {
+            indexer: ix.name(),
+            reason: reason.to_string(),
+        });
+    };
+    let mut supported: Vec<&Arc<dyn Indexer>> = Vec::new();
+    for ix in indexers {
+        if !ix.supports(kind) {
+            skip(ix, "category");
+        } else if automatic && !ix.enable_automatic_search() {
+            skip(ix, "automatic search off");
+        } else if let Some(tags) = &item_tags
+            && !ix.applies_to_tags(tags)
+        {
+            // `None` is a free-text search with no item, where scoping means
+            // nothing and every indexer is consulted.
+            skip(ix, "tags");
+        } else {
+            supported.push(ix);
+        }
+    }
 
     // Circuit-break known-down indexers (SKADI-T-0308): skip those with an open
     // circuit so a few dead, CloudFlare-banned trackers don't serialise behind the
@@ -317,8 +332,15 @@ pub async fn search(state: &mut AcquireState, indexers: &[Arc<dyn Indexer>]) -> 
             live = live.len(),
             "search: skipping circuit-open (red) indexers"
         );
+        for ix in &supported {
+            if !live.iter().any(|l| l.id() == ix.id()) {
+                skip(ix, "circuit open");
+            }
+        }
     }
     let attempted = live.len();
+    state.indexers_asked = live.iter().map(|ix| ix.name()).collect();
+    state.indexers_skipped = skipped_ix;
 
     // Fan out concurrently (bounded). Pre-build the futures (not via a stream
     // `.map` closure) so the `&query` borrow doesn't trip the higher-ranked
@@ -4067,6 +4089,34 @@ mod tests {
             "indexers must be queried concurrently, not one-by-one; peak = {}",
             peak.load(SeqCst)
         );
+    }
+
+    /// SKADI-T-0830: the search records which indexers it asked and which it
+    /// left out for category, so a wrong category map shows in the trace.
+    #[tokio::test]
+    async fn search_records_asked_and_skipped_for_category() {
+        let mut state = state_for(&[]);
+        let film = ix(MediaKind::Movie, vec![release("Movie.2020.1080p.WEB-G", 5)]);
+        let audiobook = ix(MediaKind::Audiobook, vec![release("unrelated", 1)]);
+        let indexers = vec![Arc::clone(&film), Arc::clone(&audiobook)];
+        search(&mut state, &indexers).await.unwrap();
+        assert_eq!(
+            state.candidates.len(),
+            1,
+            "the audiobook indexer is not asked"
+        );
+        assert_eq!(state.indexers_asked, vec![film.name()]);
+        assert_eq!(
+            state.indexers_skipped,
+            vec![crate::state::SkippedIndexer {
+                indexer: audiobook.name(),
+                reason: "category".into(),
+            }]
+        );
+        let detail: serde_json::Value =
+            serde_json::from_str(&crate::trace::search_detail(&state).unwrap()).unwrap();
+        assert_eq!(detail["asked"][0], film.name());
+        assert_eq!(detail["skipped"][0]["reason"], "category");
     }
 
     #[tokio::test]

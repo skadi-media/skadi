@@ -59,6 +59,16 @@ pub struct IndexerHealth {
     /// Fetches that hit a challenge nothing could solve — the solver was
     /// unconfigured, unreachable, or failed.
     pub unsolved_count: u64,
+    /// Fetches that carried a kept clearance and were not challenged
+    /// (SKADI-T-0833).
+    #[serde(default)]
+    pub kept_count: u64,
+    /// How the last challenge-fronted fetch went (SKADI-T-0833): `kept
+    /// clearance`, `new solve`, `solved by another search`, or `not solved:
+    /// <why>`.
+    pub last_challenge: Option<String>,
+    /// When [`last_challenge`](Self::last_challenge) was recorded.
+    pub last_challenge_at: Option<DateTime<Utc>>,
 }
 
 impl IndexerHealth {
@@ -95,6 +105,9 @@ pub enum SolvePath {
     Solved,
     /// A challenge was returned and nothing solved it.
     Unsolved,
+    /// The request carried a kept clearance and was not challenged
+    /// (SKADI-T-0833).
+    Kept,
 }
 
 /// One indexer's health, tagged with its id (the `/indexers/health` row).
@@ -187,7 +200,18 @@ impl IndexerHealthRegistry {
                 SolvePath::Direct => h.direct_count += 1,
                 SolvePath::Solved => h.solved_count += 1,
                 SolvePath::Unsolved => h.unsolved_count += 1,
+                SolvePath::Kept => h.kept_count += 1,
             }
+        }
+    }
+
+    /// Record how a challenge-fronted fetch went (SKADI-T-0833), for the
+    /// search trace and `/indexers/health`.
+    pub fn record_challenge(&self, id: IndexerId, outcome: impl Into<String>) {
+        if let Ok(mut m) = self.by_id.write() {
+            let h = m.entry(id).or_default();
+            h.last_challenge = Some(outcome.into());
+            h.last_challenge_at = Some(Utc::now());
         }
     }
 

@@ -165,6 +165,14 @@ pub async fn build_providers(store: &Store) -> Result<ProviderSet> {
     // solver container, and this reconcile is the single place that knows the
     // configured value.
     skadi_indexers::flaresolverr::set_max_concurrent(flaresolverr_max_concurrent(store).await);
+    // How long a solve may take (SKADI-T-0833); applies to the next solve.
+    skadi_indexers::flaresolverr::set_timeout(
+        crate::load_config_view(store)
+            .await
+            .ok()
+            .and_then(|v| v.get_u64("flaresolverr_timeout_secs").ok())
+            .unwrap_or(skadi_indexers::flaresolverr::DEFAULT_SOLVE_TIMEOUT_SECS),
+    );
     let proxy = cardigann_proxy_url(store).await;
     let mut catalog = None;
 
@@ -327,6 +335,9 @@ pub async fn provider_fingerprint(store: &Store) -> Result<u64> {
 const PROVIDER_CONFIG_KEYS: &[&str] = &[
     "cardigann_definitions_dir",
     "flaresolverr_url",
+    // Read by `build_providers` (SKADI-T-0833), so a change applies on the
+    // next reconcile.
+    "flaresolverr_timeout_secs",
     "cardigann_proxy_url",
 ];
 

@@ -115,6 +115,10 @@ impl World {
 
     pub async fn start_server(&mut self, name: &str) -> String {
         let s = MockServer::start().await;
+        // A clearance kept by an earlier scenario on a reused port is not this
+        // scenario's (the store is process-wide, SKADI-T-0833).
+        skadi_indexers::flaresolverr::clearances()
+            .forget(&format!("127.0.0.1:{}", s.address().port()));
         let uri = s.uri();
         self.servers.insert(name.to_string(), s);
         uri

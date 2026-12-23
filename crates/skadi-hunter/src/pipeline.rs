@@ -409,6 +409,21 @@ pub async fn search(state: &mut AcquireState, indexers: &[Arc<dyn Indexer>]) -> 
         );
     }
 
+    // How each challenge-fronted indexer's fetches went (SKADI-T-0833): the
+    // health registry keeps the last outcome per indexer; one recorded since
+    // this search started is this search's.
+    state.indexer_challenges = live
+        .iter()
+        .filter_map(|ix| {
+            let h = indexer_health().get(ix.id())?;
+            let at = h.last_challenge_at?;
+            (at >= now).then(|| crate::state::IndexerChallenge {
+                indexer: ix.name(),
+                outcome: h.last_challenge.unwrap_or_default(),
+            })
+        })
+        .collect();
+
     // Whether any indexer answered at all, even with nothing (SKADI-T-0672).
     let answered = results.iter().any(Result::is_ok);
     let mut found: Vec<skadi_indexers::Release> = Vec::new();
@@ -4177,6 +4192,62 @@ mod tests {
         assert!(err.to_string().contains("resting"), "{err}");
         assert!(alone.indexers_asked.is_empty());
         pacing.record_success(resting.id());
+    }
+
+    /// SKADI-T-0833: the search records how each challenge-fronted indexer
+    /// went, and only what happened during this search.
+    #[tokio::test]
+    async fn search_records_challenge_outcomes() {
+        struct Challenged(MockIndexer, &'static str);
+        #[async_trait]
+        impl Indexer for Challenged {
+            fn id(&self) -> IndexerId {
+                self.0.id
+            }
+            fn protocol(&self) -> Protocol {
+                Protocol::Torrent
+            }
+            fn supports(&self, kind: MediaKind) -> bool {
+                self.0.supports(kind)
+            }
+            async fn test(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn capabilities(&self) -> Result<IndexerCaps> {
+                self.0.capabilities().await
+            }
+            async fn search(&self, q: &dyn SearchQuery) -> Result<Vec<Release>> {
+                indexer_health().record_challenge(self.0.id, self.1);
+                self.0.search(q).await
+            }
+        }
+        let solved: Arc<dyn Indexer> = Arc::new(Challenged(
+            MockIndexer {
+                id: IndexerId::new(),
+                kind: MediaKind::Movie,
+                result: Ok(vec![release("Movie.2020.1080p.WEB-S", 5)]),
+            },
+            "new solve (183 s)",
+        ));
+        // An earlier challenge of a plain indexer is not this search's.
+        let plain = ix(MediaKind::Movie, vec![]);
+        indexer_health().record_challenge(plain.id(), "kept clearance");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+        let mut state = state_for(&[]);
+        search(&mut state, &[Arc::clone(&solved), Arc::clone(&plain)])
+            .await
+            .unwrap();
+        assert_eq!(
+            state.indexer_challenges,
+            vec![crate::state::IndexerChallenge {
+                indexer: solved.name(),
+                outcome: "new solve (183 s)".into(),
+            }]
+        );
+        let detail: serde_json::Value =
+            serde_json::from_str(&crate::trace::search_detail(&state).unwrap()).unwrap();
+        assert_eq!(detail["challenges"][0]["outcome"], "new solve (183 s)");
     }
 
     #[tokio::test]

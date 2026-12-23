@@ -7,7 +7,7 @@
 //! (rate-limit + health decorators wrap this like any other indexer); login runs
 //! lazily once before the first search.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,9 +34,6 @@ pub struct HttpFetcher {
     client: reqwest::Client,
     jar: Arc<reqwest::cookie::Jar>,
     flaresolverr: Option<FlareSolverr>,
-    /// Per-host user-agent to replay after a solve (the `cf_clearance` cookie is
-    /// bound to the browser UA FlareSolverr used).
-    solved_ua: Mutex<HashMap<String, String>>,
     /// Which indexer's fetches these are, so the solve path can be recorded
     /// against it (SKADI-T-0552). `None` for a fetcher not tied to one — the
     /// definition-refresh path, and tests.
@@ -188,28 +185,74 @@ impl HttpFetcher {
             client,
             jar,
             flaresolverr,
-            solved_ua: Mutex::new(HashMap::new()),
             indexer: std::sync::OnceLock::new(),
             setup_error,
         }
     }
 
-    /// Inject a solved challenge's cookies into the jar + remember its UA, so
-    /// later direct requests to the host carry a valid `cf_clearance`.
-    async fn apply_solution(&self, url: &str, solved: &flaresolverr::Solved) {
-        if let Ok(parsed) = url.parse::<reqwest::Url>() {
-            for (name, value) in &solved.cookies {
+    /// Record how a challenge-fronted fetch went (SKADI-T-0833).
+    fn record_challenge(&self, outcome: String) {
+        if let Some(id) = self.indexer.get() {
+            crate::health::indexer_health().record_challenge(*id, outcome);
+        }
+    }
+
+    /// Send `req` once, carrying `clearance` (its cookies go into this
+    /// indexer's jar, next to any login session; its user agent replaces the
+    /// definition's, since `cf_clearance` is bound to the solver's browser).
+    /// Returns `(status, final url, body)`.
+    async fn send(
+        &self,
+        req: &FetchReq,
+        clearance: Option<&flaresolverr::Clearance>,
+    ) -> std::result::Result<(u16, String, String), skadi_cardigann::FetchError> {
+        use skadi_cardigann::FetchError;
+        if let Some(c) = clearance
+            && let Ok(parsed) = req.url.parse::<reqwest::Url>()
+        {
+            for (name, value) in &c.cookies {
                 self.jar.add_cookie_str(&format!("{name}={value}"), &parsed);
             }
-            if !solved.user_agent.is_empty()
-                && let Some(host) = parsed.host_str()
-            {
-                self.solved_ua
-                    .lock()
-                    .await
-                    .insert(host.to_string(), solved.user_agent.clone());
-            }
         }
+        let clearance_ua = clearance
+            .map(|c| c.user_agent.as_str())
+            .filter(|ua| !ua.is_empty());
+        let mut rb = match req.method {
+            EngineMethod::Get => self.client.get(&req.url),
+            EngineMethod::Post => {
+                let b = self
+                    .client
+                    .post(&req.url)
+                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded");
+                match &req.body {
+                    Some(body) => b.body(body.clone()),
+                    None => b,
+                }
+            }
+        };
+        for (k, v) in &req.headers {
+            if clearance_ua.is_some() && k.eq_ignore_ascii_case("user-agent") {
+                continue;
+            }
+            rb = rb.header(k, v);
+        }
+        if let Some(ua) = clearance_ua {
+            rb = rb.header(USER_AGENT, ua);
+        }
+        let resp = send_with_retry(rb)
+            .await
+            .map_err(|e| FetchError(error_chain(&e)))?;
+        let status = resp.status().as_u16();
+        // A 429's `Retry-After` sets how long the indexer rests (SKADI-T-0831).
+        if status == 429
+            && let Some(id) = self.indexer.get()
+            && let Some(wait) = retry_after(resp.headers())
+        {
+            crate::pacing::indexer_pacing().note_retry_after(*id, wait);
+        }
+        let final_url = resp.url().to_string();
+        let body = resp.text().await.map_err(|e| FetchError(error_chain(&e)))?;
+        Ok((status, final_url, body))
     }
 }
 
@@ -225,87 +268,114 @@ impl EngineFetcher for HttpFetcher {
         &self,
         req: FetchReq,
     ) -> std::result::Result<FetchResp, skadi_cardigann::FetchError> {
+        use crate::health::SolvePath;
         use skadi_cardigann::FetchError;
         if let Some(e) = &self.setup_error {
             return Err(FetchError(e.clone()));
         }
-        // Replay the solved UA for this host (keeps cf_clearance valid).
-        let host = req
-            .url
-            .parse::<reqwest::Url>()
-            .ok()
-            .and_then(|u| u.host_str().map(String::from));
-        let replay_ua = match &host {
-            Some(h) => self.solved_ua.lock().await.get(h).cloned(),
-            None => None,
-        };
-
-        let mut rb = match req.method {
-            EngineMethod::Get => self.client.get(&req.url),
-            EngineMethod::Post => {
-                let b = self
-                    .client
-                    .post(&req.url)
-                    .header(CONTENT_TYPE, "application/x-www-form-urlencoded");
-                match &req.body {
-                    Some(body) => b.body(body.clone()),
-                    None => b,
-                }
-            }
-        };
-        if let Some(ua) = &replay_ua {
-            rb = rb.header(USER_AGENT, ua);
-        }
-        for (k, v) in &req.headers {
-            rb = rb.header(k, v);
-        }
-        let resp = send_with_retry(rb)
-            .await
-            .map_err(|e| FetchError(error_chain(&e)))?;
-        let status = resp.status().as_u16();
-        // A 429's `Retry-After` sets how long the indexer rests (SKADI-T-0831).
-        if status == 429
-            && let Some(id) = self.indexer.get()
-            && let Some(wait) = retry_after(resp.headers())
-        {
-            crate::pacing::indexer_pacing().note_retry_after(*id, wait);
-        }
-        let final_url = resp.url().to_string();
-        let body = resp.text().await.map_err(|e| FetchError(error_chain(&e)))?;
-
-        // On a CloudFlare/DDoS-Guard challenge, solve via FlareSolverr (if any)
-        // and return the rendered page; later requests reuse the injected cookie.
-        let challenged = flaresolverr::is_challenge(status, &body);
-        if challenged && let Some(fs) = &self.flaresolverr {
-            let post_data = match req.method {
-                EngineMethod::Post => req.body.as_deref(),
-                EngineMethod::Get => None,
-            };
-            match fs.solve(&req.url, post_data).await {
-                Ok(solved) => {
-                    self.apply_solution(&req.url, &solved).await;
-                    self.record_path(crate::health::SolvePath::Solved);
-                    return Ok(FetchResp {
-                        status: solved.status,
-                        final_url: req.url,
-                        body: solved.body,
-                    });
-                }
-                Err(e) => {
-                    tracing::warn!(url = %req.url, error = %e, "flaresolverr solve failed");
-                }
-            }
-        }
-        // Reached here either without a challenge, or with one nothing solved.
-        // The distinction is the whole point of the counters (SKADI-T-0552): a
-        // tracker that never challenges does not need the solver at all, and one
-        // whose challenges go unsolved is failing in a way the current setup
-        // cannot fix.
-        self.record_path(if challenged {
-            crate::health::SolvePath::Unsolved
-        } else {
-            crate::health::SolvePath::Direct
+        // Clearances are kept per host and port (a test tracker and a real one
+        // on the same host are different sites).
+        let host = req.url.parse::<reqwest::Url>().ok().and_then(|u| {
+            let h = u.host_str()?;
+            Some(match u.port_or_known_default() {
+                Some(p) => format!("{h}:{p}"),
+                None => h.to_string(),
+            })
         });
+        let store = flaresolverr::clearances();
+        // The host's kept clearance, from any indexer's earlier solve
+        // (SKADI-T-0833).
+        let kept = host.as_deref().and_then(|h| store.get(h, Utc::now()));
+        let (status, final_url, body) = self.send(&req, kept.as_ref()).await?;
+        let challenged = flaresolverr::is_challenge(status, &body);
+        if !challenged {
+            if kept.is_some() {
+                self.record_path(SolvePath::Kept);
+                self.record_challenge("kept clearance".into());
+            } else {
+                self.record_path(SolvePath::Direct);
+            }
+            return Ok(FetchResp {
+                status,
+                final_url,
+                body,
+            });
+        }
+
+        // Challenged. A kept clearance the tracker no longer accepts is
+        // dropped; the solve below refreshes it.
+        if kept.is_some()
+            && let Some(h) = &host
+        {
+            store.forget(h);
+        }
+        let why = match (&self.flaresolverr, &host) {
+            (Some(fs), Some(h)) => {
+                let fs = fs.clone();
+                let url = req.url.clone();
+                let post_data = match req.method {
+                    EngineMethod::Post => req.body.clone(),
+                    EngineMethod::Get => None,
+                };
+                let started = std::time::Instant::now();
+                // One solve per host; a search that finds one running waits
+                // for it, and the solve outlives a search that is dropped.
+                let (result, ran) = store
+                    .solve_once(h, async move { fs.solve(&url, post_data.as_deref()).await })
+                    .await;
+                match result {
+                    Ok(solved) if ran => {
+                        self.record_path(SolvePath::Solved);
+                        self.record_challenge(format!(
+                            "new solve ({} s)",
+                            started.elapsed().as_secs()
+                        ));
+                        let clearance = store.get(h, Utc::now());
+                        if let (Some(c), Ok(parsed)) = (&clearance, req.url.parse::<reqwest::Url>())
+                        {
+                            for (name, value) in &c.cookies {
+                                self.jar.add_cookie_str(&format!("{name}={value}"), &parsed);
+                            }
+                        }
+                        return Ok(FetchResp {
+                            status: solved.status,
+                            final_url: req.url,
+                            body: solved.body,
+                        });
+                    }
+                    // Another search's solve for this host: its page is for its
+                    // own URL, so send this request again with the clearance.
+                    Ok(_) => match store.get(h, Utc::now()) {
+                        Some(c) => {
+                            let (status, final_url, body) = self.send(&req, Some(&c)).await?;
+                            if !flaresolverr::is_challenge(status, &body) {
+                                self.record_path(SolvePath::Kept);
+                                self.record_challenge("solved by another search".into());
+                                return Ok(FetchResp {
+                                    status,
+                                    final_url,
+                                    body,
+                                });
+                            }
+                            "challenged again after another search's solve".to_string()
+                        }
+                        None => "another search's solve kept no clearance".to_string(),
+                    },
+                    Err(e) => {
+                        tracing::warn!(url = %req.url, error = %e, "flaresolverr solve failed");
+                        e
+                    }
+                }
+            }
+            (None, _) => "FlareSolverr is not configured".to_string(),
+            (_, None) => "the URL has no host".to_string(),
+        };
+        // A challenge nothing solved (SKADI-T-0552): the tracker fails in a way
+        // the current setup cannot fix. The challenged status goes back to the
+        // engine, which reports the refusal; the indexer backs off on it
+        // (SKADI-T-0831).
+        self.record_path(SolvePath::Unsolved);
+        self.record_challenge(format!("not solved: {why}"));
         Ok(FetchResp {
             status,
             final_url,
@@ -1522,6 +1592,228 @@ search:
             (rest.until - now).num_seconds(),
             90,
             "the tracker's Retry-After"
+        );
+    }
+}
+
+#[cfg(test)]
+mod clearance_tests {
+    //! SKADI-T-0833: a solve's clearance is kept per tracker and reused; a
+    //! re-challenge refreshes it; one solve runs per tracker at a time.
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    const CHALLENGE: &str = "<title>Just a moment...</title><div id=\"challenge-platform\"></div>";
+
+    /// A FlareSolverr stub: counts solves, answers after `delay` with a
+    /// `cf_clearance` cookie and its own user agent.
+    struct Solver {
+        solves: Arc<AtomicUsize>,
+        delay: Duration,
+    }
+    impl Respond for Solver {
+        fn respond(&self, _req: &Request) -> ResponseTemplate {
+            let n = self.solves.fetch_add(1, Ordering::SeqCst) + 1;
+            ResponseTemplate::new(200)
+                .set_delay(self.delay)
+                .set_body_json(serde_json::json!({
+                    "status": "ok",
+                    "solution": {
+                        "status": 200,
+                        "response": "solved page",
+                        "userAgent": "SolverBrowser/1.0",
+                        "cookies": [
+                            {"name": "cf_clearance", "value": format!("c{n}"), "expires": 4_102_444_800.0_f64}
+                        ]
+                    }
+                }))
+        }
+    }
+
+    async fn solver(delay: Duration) -> (MockServer, Arc<AtomicUsize>) {
+        let server = MockServer::start().await;
+        let solves = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/v1"))
+            .respond_with(Solver {
+                solves: solves.clone(),
+                delay,
+            })
+            .mount(&server)
+            .await;
+        (server, solves)
+    }
+
+    /// The store key of a mock server. Tests share the process-wide store
+    /// and a later test can get the same port, so each test forgets its key
+    /// before and after.
+    fn key(server: &MockServer) -> String {
+        format!("127.0.0.1:{}", server.address().port())
+    }
+
+    fn get(url: String) -> FetchReq {
+        FetchReq {
+            method: EngineMethod::Get,
+            url,
+            headers: vec![("User-Agent".into(), "DefinitionUA".into())],
+            body: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_clearance_is_kept_reused_with_its_user_agent_and_refreshed_on_a_new_challenge() {
+        let tracker = MockServer::start().await;
+        flaresolverr::clearances().forget(&key(&tracker));
+        // With the first clearance and the solver's browser: a normal page.
+        Mock::given(method("GET"))
+            .and(path("/page"))
+            .and(header("cookie", "cf_clearance=c1"))
+            .and(header("user-agent", "SolverBrowser/1.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("direct page"))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&tracker)
+            .await;
+        // Anything else: a challenge.
+        Mock::given(method("GET"))
+            .and(path("/page"))
+            .respond_with(ResponseTemplate::new(503).set_body_string(CHALLENGE))
+            .with_priority(5)
+            .mount(&tracker)
+            .await;
+        let (solver, solves) = solver(Duration::ZERO).await;
+        let fetcher = HttpFetcher::new(Some(&solver.uri()), None);
+        let id = IndexerId::new();
+        fetcher.track_as(id);
+        let url = format!("{}/page", tracker.uri());
+
+        // 1. Challenged, solved: the solver's page comes back.
+        let first = fetcher.fetch(get(url.clone())).await.unwrap();
+        assert_eq!(first.body, "solved page");
+        assert_eq!(solves.load(Ordering::SeqCst), 1);
+        let h = crate::health::indexer_health().get(id).unwrap();
+        assert!(
+            h.last_challenge
+                .as_deref()
+                .unwrap()
+                .starts_with("new solve")
+        );
+
+        // 2. A fresh fetcher for the same tracker (a rebuilt provider set)
+        //    reuses the kept clearance: no new solve.
+        let rebuilt = HttpFetcher::new(Some(&solver.uri()), None);
+        rebuilt.track_as(id);
+        let second = rebuilt.fetch(get(url.clone())).await.unwrap();
+        assert_eq!(second.body, "direct page");
+        assert_eq!(solves.load(Ordering::SeqCst), 1, "kept clearance, no solve");
+        let h = crate::health::indexer_health().get(id).unwrap();
+        assert_eq!(h.last_challenge.as_deref(), Some("kept clearance"));
+        assert_eq!(h.kept_count, 1);
+
+        // 3. Challenged again with the kept clearance: one new solve, and
+        //    the kept clearance is the new one.
+        let third = rebuilt.fetch(get(url.clone())).await.unwrap();
+        assert_eq!(third.body, "solved page");
+        assert_eq!(solves.load(Ordering::SeqCst), 2);
+        let host = format!("127.0.0.1:{}", tracker.address().port());
+        let kept = flaresolverr::clearances().get(&host, Utc::now()).unwrap();
+        assert_eq!(
+            kept.cookies,
+            vec![("cf_clearance".to_string(), "c2".to_string())]
+        );
+        flaresolverr::clearances().forget(&key(&tracker));
+    }
+
+    #[tokio::test]
+    async fn one_solve_per_tracker_and_others_wait_for_it() {
+        let tracker = MockServer::start().await;
+        flaresolverr::clearances().forget(&key(&tracker));
+        Mock::given(method("GET"))
+            .and(header("cookie", "cf_clearance=c1"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("direct page"))
+            .with_priority(1)
+            .mount(&tracker)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503).set_body_string(CHALLENGE))
+            .with_priority(5)
+            .mount(&tracker)
+            .await;
+        let (solver, solves) = solver(Duration::from_millis(300)).await;
+        let a = HttpFetcher::new(Some(&solver.uri()), None);
+        let b = HttpFetcher::new(Some(&solver.uri()), None);
+        let (ra, rb) = tokio::join!(
+            a.fetch(get(format!("{}/one", tracker.uri()))),
+            b.fetch(get(format!("{}/two", tracker.uri())))
+        );
+        assert_eq!(
+            solves.load(Ordering::SeqCst),
+            1,
+            "one solve for the tracker"
+        );
+        let bodies = [ra.unwrap().body, rb.unwrap().body];
+        assert!(bodies.contains(&"solved page".to_string()), "{bodies:?}");
+        assert!(
+            bodies.contains(&"direct page".to_string()),
+            "the waiter sent its own request with the clearance: {bodies:?}"
+        );
+        flaresolverr::clearances().forget(&key(&tracker));
+    }
+
+    #[tokio::test]
+    async fn a_solve_outlives_the_search_that_started_it() {
+        let tracker = MockServer::start().await;
+        flaresolverr::clearances().forget(&key(&tracker));
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503).set_body_string(CHALLENGE))
+            .mount(&tracker)
+            .await;
+        let (solver, solves) = solver(Duration::from_millis(300)).await;
+        let fetcher = HttpFetcher::new(Some(&solver.uri()), None);
+        // The hunter's per-indexer budget drops the search mid-solve.
+        let dropped = tokio::time::timeout(
+            Duration::from_millis(50),
+            fetcher.fetch(get(format!("{}/page", tracker.uri()))),
+        )
+        .await;
+        assert!(dropped.is_err(), "the search was cut off");
+        let host = format!("127.0.0.1:{}", tracker.address().port());
+        for _ in 0..50 {
+            if flaresolverr::clearances().get(&host, Utc::now()).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(solves.load(Ordering::SeqCst), 1);
+        assert!(
+            flaresolverr::clearances().get(&host, Utc::now()).is_some(),
+            "the solve finished and its clearance is kept for the next search"
+        );
+        flaresolverr::clearances().forget(&key(&tracker));
+    }
+
+    #[tokio::test]
+    async fn an_unsolved_challenge_says_why() {
+        let tracker = MockServer::start().await;
+        flaresolverr::clearances().forget(&key(&tracker));
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503).set_body_string(CHALLENGE))
+            .mount(&tracker)
+            .await;
+        let fetcher = HttpFetcher::new(None, None);
+        let id = IndexerId::new();
+        fetcher.track_as(id);
+        let resp = fetcher
+            .fetch(get(format!("{}/page", tracker.uri())))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 503);
+        let h = crate::health::indexer_health().get(id).unwrap();
+        assert_eq!(
+            h.last_challenge.as_deref(),
+            Some("not solved: FlareSolverr is not configured")
         );
     }
 }

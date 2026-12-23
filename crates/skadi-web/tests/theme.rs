@@ -54,6 +54,7 @@ const SOURCES: &[(&str, &str)] = sources![
     "persist",
     "player",
     "preferences",
+    "progress",
     "search",
     "settings",
     "setup",

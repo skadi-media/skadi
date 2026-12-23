@@ -2853,6 +2853,34 @@ pub async fn new_imports_count() -> Result<usize, ApiError> {
     Ok(resp.json::<NewImportsCount>().await?.count)
 }
 
+/// `GET /progress` — the caller's playback progress, the latest play first
+/// (SKADI-T-0813).
+pub async fn list_progress() -> Result<Vec<crate::progress::Progress>, ApiError> {
+    let resp = get(&format!("{API_BASE}/progress"))?.send().await?;
+    if !resp.ok() {
+        return Err(ApiError(format!("progress -> HTTP {}", resp.status())));
+    }
+    Ok(resp.json().await?)
+}
+
+/// `PUT /progress/{key}` — report where the caller is in a film or an
+/// episode. The server keeps the later play.
+pub async fn report_progress(key: &str, body: &crate::progress::Report) -> Result<(), ApiError> {
+    let resp = put(&format!("{API_BASE}/progress/{key}"))?
+        .json(body)?
+        .send()
+        .await?;
+    write_ok("report progress", resp).await
+}
+
+/// `DELETE /progress/{key}` — take an item off the caller's Home.
+pub async fn remove_progress(key: &str) -> Result<(), ApiError> {
+    let resp = delete(&format!("{API_BASE}/progress/{key}"))?
+        .send()
+        .await?;
+    write_ok("remove progress", resp).await
+}
+
 /// `GET /history?acquirable=&limit=` — the timeline for ONE acquirable (item), newest
 /// first: its grabbed / imported / failed events, with failure reason codes (SKADI-T-0315).
 pub async fn item_history(acquirable_ref: &str, limit: u32) -> Result<Vec<HistoryRow>, ApiError> {

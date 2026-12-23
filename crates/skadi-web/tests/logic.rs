@@ -4211,3 +4211,98 @@ fn the_search_finds_every_kind_with_what_is_on_disk_first() {
         "/add?kind=tv&q=Ash%20%26%20Ember"
     );
 }
+
+// ---- playback progress with the server (SKADI-T-0816) ----------------------------
+
+#[wasm_bindgen_test]
+fn the_later_play_decides_what_the_browser_holds() {
+    use skadi_web::progress::{Local, Progress, reconcile, to_ms};
+    let row = |position_ms: i64, played_at: &str, finished: bool, hidden: bool| -> Progress {
+        serde_json::from_value(json!({
+            "key": "movie:m1:e1", "kind": "movie", "parent_id": "m1", "item_id": "e1",
+            "position_ms": position_ms, "duration_ms": 6_000_000, "finished": finished,
+            "hidden": hidden, "played_at": played_at, "title": "Amber Tide",
+        }))
+        .unwrap()
+    };
+    let noon = js_sys::Date::parse("2026-12-01T12:00:00Z");
+    let server = row(2_470_000, "2026-12-01T12:00:00Z", false, false);
+
+    // Nothing held here: take the server's place.
+    assert_eq!(
+        reconcile(false, None, &server),
+        Local::Take {
+            secs: 2470.0,
+            at_ms: noon
+        }
+    );
+    // Held here from an earlier play: the server's is later, take it.
+    assert_eq!(
+        reconcile(true, Some(noon - 60_000.0), &server),
+        Local::Take {
+            secs: 2470.0,
+            at_ms: noon
+        }
+    );
+    // Held here from a later play (not yet reported): keep it.
+    assert_eq!(reconcile(true, Some(noon + 60_000.0), &server), Local::Keep);
+    // A place kept before the browser kept times loses to any row.
+    assert!(matches!(reconcile(true, None, &server), Local::Take { .. }));
+    // Finished or taken off Home on another device, later: hold no place.
+    let done = row(6_000_000, "2026-12-01T12:00:00Z", true, false);
+    assert_eq!(reconcile(true, Some(noon - 1.0), &done), Local::Clear);
+    assert_eq!(reconcile(false, None, &done), Local::Keep);
+    let gone = row(1_000, "2026-12-01T12:00:00Z", false, true);
+    assert_eq!(reconcile(true, None, &gone), Local::Clear);
+    // A time the browser cannot read changes nothing.
+    assert_eq!(
+        reconcile(true, None, &row(1, "not a time", false, false)),
+        Local::Keep
+    );
+
+    assert_eq!(to_ms(2470.04), 2_470_040);
+    assert_eq!(to_ms(f64::NAN), 0);
+    assert_eq!(to_ms(-3.0), 0);
+}
+
+#[wasm_bindgen_test]
+fn a_held_place_gets_its_card_from_the_library() {
+    use skadi_web::progress::{card_for, episode_subtitle};
+    let movies: Vec<Movie> = vec![
+        serde_json::from_value(json!({
+            "id": "m1", "title": "Amber Tide", "year": 1974, "monitored": true,
+            "poster_url": "http://example.test/amber.jpg", "editions": [],
+        }))
+        .unwrap(),
+    ];
+    let series: Vec<skadi_web::api::Series> = vec![
+        serde_json::from_value(json!({
+            "id": "s1", "title": "Ashfall", "monitored": true,
+            "episodes": [{ "id": "ep3", "season": 1, "number": 3, "title": "The Ferry",
+                           "monitored": true, "status": "Missing" }],
+        }))
+        .unwrap(),
+    ];
+    let film = card_for("movie:m1:e1", &movies, &series).unwrap();
+    assert_eq!(
+        (film.title.as_str(), film.subtitle.as_deref()),
+        ("Amber Tide", None)
+    );
+    assert_eq!(
+        film.poster_url.as_deref(),
+        Some("http://example.test/amber.jpg")
+    );
+
+    let ep = card_for("episode:s1:ep3", &movies, &series).unwrap();
+    assert_eq!(ep.title, "Ashfall");
+    assert_eq!(ep.subtitle.as_deref(), Some("S01E03 · The Ferry"));
+    assert_eq!((ep.season, ep.number), (Some(1), Some(3)));
+    // The show is there, the episode is not: the card is the show's.
+    let lost = card_for("episode:s1:nope", &movies, &series).unwrap();
+    assert_eq!((lost.subtitle, lost.season), (None, None));
+    // Not in the library any more, or not a place of a film or an episode.
+    assert!(card_for("movie:gone:e1", &movies, &series).is_none());
+    assert!(card_for("subtitles", &movies, &series).is_none());
+
+    assert_eq!(episode_subtitle(2, 11, Some("  ")), "S02E11");
+}

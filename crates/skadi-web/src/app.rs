@@ -164,6 +164,11 @@ fn Shell() -> impl IntoView {
         leptos::task::spawn_local(async move {
             if let Ok(m) = api::me().await {
                 role.set(Some(m.role));
+                // Playback progress (SKADI-T-0816): take what the server has
+                // that is later than this browser's copies, then send, once,
+                // what this browser held before it knew the server.
+                crate::progress::sync_down().await;
+                crate::progress::upload_local_once().await;
             }
         });
     });

@@ -311,6 +311,10 @@ pub fn episode_code(season: u16, number: u16) -> String {
     format!("S{season:02}E{number:02}")
 }
 
+/// While a video plays, the server hears its place at most this often
+/// (SKADI-T-0816).
+const REPORT_EVERY_MS: f64 = 15_000.0;
+
 /// Below this, resuming is noise rather than help (matches the phone).
 const MIN_RESUME_S: f64 = 15.0;
 /// Within this of the end, treat it as watched (matches the phone).
@@ -370,16 +374,56 @@ fn load_position(key: &str) -> Option<f64> {
     storage()?.get_item(&storage_key(key)).ok()??.parse().ok()
 }
 
+/// Where the browser keeps when a place was played (SKADI-T-0816):
+/// milliseconds since 1970. With it, a place can be weighed against the
+/// server's: the later play wins.
+fn at_key(key: &str) -> String {
+    format!("skadi.watch.{key}.at")
+}
+
 fn save_position(key: &str, secs: f64) {
-    if let Some(s) = storage() {
-        let _ = s.set_item(&storage_key(key), &format!("{secs:.1}"));
-    }
+    hold_position(key, secs, js_sys::Date::now());
 }
 
 fn clear_position(key: &str) {
+    forget_position(key);
+}
+
+/// Hold `secs` as the place in `key`, played at `at_ms`.
+pub fn hold_position(key: &str, secs: f64, at_ms: f64) {
+    if let Some(s) = storage() {
+        let _ = s.set_item(&storage_key(key), &format!("{secs:.1}"));
+        let _ = s.set_item(&at_key(key), &format!("{at_ms:.0}"));
+    }
+}
+
+/// Hold no place in `key`.
+pub fn forget_position(key: &str) {
     if let Some(s) = storage() {
         let _ = s.remove_item(&storage_key(key));
+        let _ = s.remove_item(&at_key(key));
     }
+}
+
+/// When the place this browser holds in `key` was played, in milliseconds
+/// since 1970. `None`: no place, or a place kept before SKADI-T-0816.
+#[must_use]
+pub fn saved_at_ms(key: &str) -> Option<f64> {
+    storage()?.get_item(&at_key(key)).ok()??.parse().ok()
+}
+
+/// The keys of the films and episodes this browser holds a place in.
+#[must_use]
+pub fn held_keys() -> Vec<String> {
+    let Some(s) = storage() else {
+        return Vec::new();
+    };
+    let n = s.length().unwrap_or(0);
+    (0..n)
+        .filter_map(|i| s.key(i).ok().flatten())
+        .filter_map(|k| k.strip_prefix("skadi.watch.").map(str::to_string))
+        .filter(|k| (k.starts_with("movie:") || k.starts_with("episode:")) && !k.ends_with(".at"))
+        .collect()
 }
 
 /// Ask the browser. A `<video>` element answers `canPlayType` for any MIME;
@@ -562,6 +606,9 @@ pub struct WatchItem {
     pub video_path: String,
     /// Resume key, shared with the phone's scheme.
     pub key: String,
+    /// What a Home card shows for the item, sent with each report of the
+    /// place (SKADI-T-0816).
+    pub card: crate::progress::Card,
     pub media_info: Option<api::MediaInfo>,
     /// (href, label) of the previous / next playable episode, for series.
     pub prev: Option<(String, String)>,
@@ -791,15 +838,61 @@ fn Watch(item: WatchItem) -> impl IntoView {
     // localStorage writes are synchronous.
     let last_saved = RwSignal::new(0.0_f64);
     let save_key = key.clone();
+    // The server hears where the member is (SKADI-T-0816): while it plays,
+    // at most each `REPORT_EVERY_MS`; at a pause; at the end; and when the
+    // page is left. The most recent play wins there, so a late or a repeated
+    // report does no harm, and one that fails is made up by the next.
+    let report_key = StoredValue::new(key.clone());
+    let report_card = StoredValue::new(item.card.clone());
+    let last_reported = StoredValue::new(0.0_f64);
+    let played = StoredValue::new(false);
+    let report_now = move |finished: bool| {
+        let Some(v) = video.get_untracked() else {
+            return;
+        };
+        let (t, total) = (v.current_time(), v.duration());
+        last_reported.set_value(js_sys::Date::now());
+        let (key, card) = (report_key.get_value(), report_card.get_value());
+        spawn_local(async move {
+            crate::progress::report(
+                &key,
+                if finished { total } else { t },
+                total,
+                finished,
+                &card,
+            )
+            .await;
+        });
+    };
     let on_time = move |_| {
         if let Some(v) = video.get() {
             let t = v.current_time();
             if (t - last_saved.get_untracked()).abs() >= 5.0 {
                 last_saved.set(t);
                 save_position(&save_key, t);
+                played.set_value(true);
+                if js_sys::Date::now() - last_reported.get_value() >= REPORT_EVERY_MS {
+                    report_now(false);
+                }
             }
         }
     };
+    let on_pause = move |_| {
+        // The end of a video pauses it too; `on_ended` reports that.
+        if played.get_value() && video.get_untracked().is_some_and(|v| !v.ended()) {
+            report_now(false);
+        }
+    };
+    on_cleanup(move || {
+        if played.get_value()
+            && video
+                .try_get_untracked()
+                .flatten()
+                .is_some_and(|v| !v.ended())
+        {
+            report_now(false);
+        }
+    });
     let end_key = key.clone();
     // When an episode ends, go to the next one. Exiting the player, finding
     // the show and clicking through was the whole reason this exists.
@@ -818,6 +911,7 @@ fn Watch(item: WatchItem) -> impl IntoView {
     let on_ended = {
         let advance = advance.clone();
         move |_| {
+            report_now(true);
             clear_position(&end_key);
             advance();
         }
@@ -894,6 +988,7 @@ fn Watch(item: WatchItem) -> impl IntoView {
                 preload="metadata"
                 on:loadedmetadata=on_loaded
                 on:timeupdate=on_time
+                on:pause=on_pause
                 on:ended=on_ended
             >
                 // Subtitle files beside the video (SKADI-T-0663), as WebVTT
@@ -985,11 +1080,20 @@ pub fn WatchMoviePage() -> impl IntoView {
                         src: api::movie_video_url(&id, &eid),
                         video_path: format!("{}/movies/{id}/editions/{eid}/video", api::API_BASE),
                         key: format!("movie:{id}:{eid}"),
+                        card: crate::progress::Card {
+                            title: m.title.clone(),
+                            poster_url: m.poster_url.clone(),
+                            ..Default::default()
+                        },
                         media_info: ed.media_info.clone(),
                         prev: None,
                         next: None,
                     })
                 });
+            // The place may be later on the server (a phone played on): the
+            // browser's copy takes it before the player reads it
+            // (SKADI-T-0816). With the server out of reach, the copy stands.
+            crate::progress::sync_down().await;
             item.try_set(Some(r));
         });
     });
@@ -1037,11 +1141,26 @@ pub fn WatchEpisodePage() -> impl IntoView {
                         src: api::episode_video_url(&sid, &eid),
                         video_path: format!("{}/series/{sid}/episodes/{eid}/video", api::API_BASE),
                         key: format!("episode:{sid}:{eid}"),
+                        card: crate::progress::Card {
+                            title: s.title.clone(),
+                            subtitle: Some(crate::progress::episode_subtitle(
+                                ep.season,
+                                ep.number,
+                                ep.title.as_deref(),
+                            )),
+                            poster_url: s.poster_url.clone(),
+                            season: Some(i32::from(ep.season)),
+                            number: Some(i32::from(ep.number)),
+                        },
                         media_info: ep.media_info.clone(),
                         prev: prev_episode(&s.episodes, ep.season, ep.number).map(link),
                         next: next_episode(&s.episodes, ep.season, ep.number).map(link),
                     })
                 });
+            // The place may be later on the server (a phone played on): the
+            // browser's copy takes it before the player reads it
+            // (SKADI-T-0816). With the server out of reach, the copy stands.
+            crate::progress::sync_down().await;
             item.try_set(Some(r));
         });
     });

@@ -229,6 +229,7 @@ test.describe("C31 a11y: axe on the main pages", () => {
     "/tv",
     "/audiobooks",
     "/activity",
+    "/overview",
     "/wanted",
     "/downloaders",
     "/indexers",

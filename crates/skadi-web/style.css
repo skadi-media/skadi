@@ -1734,3 +1734,56 @@ kbd {
 .ni-controls { display: flex; gap: 1rem; margin: 0 0 1rem; max-width: 16rem; }
 .ni-sentinel { height: 1px; }
 .ni-more { margin: 1rem 0; }
+
+/* Home: the resume page (SKADI-T-0815). A shelf scrolls sideways inside
+   itself; the page does not. */
+.home-status {
+  display: flex; align-items: baseline; gap: 0.8rem; flex-wrap: wrap;
+  margin: -0.4rem 0 1.2rem; padding: 0.5rem 0.8rem;
+  border: 1px solid var(--border-soft); border-radius: var(--radius-md);
+  background: var(--panel-2); color: inherit; text-decoration: none;
+}
+.home-status:hover { border-color: var(--ice); }
+.home-status-text { font-size: 12px; color: var(--fg-2); }
+.home-status-open { margin-left: auto; font-size: 12px; color: var(--muted); }
+.home-status:hover .home-status-open { color: var(--fg-2); }
+.home-shelf { margin-bottom: 1.6rem; min-width: 0; }
+.home-shelf-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 0.6rem; }
+.home-shelf-head h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.home-shelf-more { color: var(--muted); text-decoration: none; font-size: 12px; }
+.home-shelf-more:hover { color: var(--fg-2); }
+.home-row {
+  display: flex; gap: 14px; overflow-x: auto; overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity; padding: 2px 2px 10px;
+}
+.home-card { position: relative; flex: 0 0 152px; width: 152px; scroll-snap-align: start; }
+.home-card-link { display: flex; flex-direction: column; color: inherit; text-decoration: none; }
+.home-card-link:hover .poster-img, .home-card-link:focus-visible .poster-img { border-color: var(--ice); }
+.home-card-title {
+  margin-top: 0.45rem; font-size: 13px; font-weight: 600; line-height: 1.25;
+  overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
+.home-card-sub { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.home-card-left { font-size: 11px; color: var(--fg-2); margin-top: 0.15rem; }
+.home-bar { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: color-mix(in srgb, var(--fg) 22%, transparent); }
+.home-bar > span { display: block; height: 100%; background: var(--ice); }
+/* The card's menu: the button sits on the poster's corner, and the list
+   opens over the poster at the card's own width. The shelf clips what
+   leaves it, so the list must not be wider than its card. */
+.home-card > .cl-menu { position: static; }
+.home-card-more {
+  position: absolute; top: 6px; right: 6px;
+  width: 28px; height: 28px; padding: 0; border-radius: 50%; cursor: pointer;
+  border: 1px solid var(--border); color: var(--fg); font-size: 16px; line-height: 1;
+  background: color-mix(in srgb, var(--panel) 82%, transparent);
+}
+.home-card-more:hover, .home-card-more[aria-expanded="true"] { border-color: var(--ice); }
+.home-card .cl-menu__dropdown { top: 40px; left: 0; right: 0; min-width: 0; }
+.home-card .cl-menu__item { white-space: normal; }
+.home-empty-links { display: flex; gap: 1rem; justify-content: center; margin: 0.4rem 0 1.6rem; }
+.home-empty-link { color: var(--ice); text-decoration: none; }
+.home-empty-link:hover { text-decoration: underline; }
+@media (max-width: 767px) {
+  .home-row { gap: 10px; }
+  .home-card { flex-basis: 124px; width: 124px; }
+}

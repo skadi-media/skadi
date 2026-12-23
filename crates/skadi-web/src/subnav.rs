@@ -101,6 +101,8 @@ pub const ACTIVITY_SECTIONS: &[Section] = &[
     ("/activity", "Running"),
     ("/wanted", "Wanted"),
     ("/upload", "Upload"),
+    // The admin's dashboard. It was Home before SKADI-T-0815.
+    ("/overview", "Overview"),
 ];
 
 /// The signed-in role, published by the shell so every strip can filter itself
@@ -164,6 +166,7 @@ fn page_call(href: &str) -> Option<(&'static str, &'static str)> {
         "/system" => ("GET", "/system/status"),
         "/library-details" => ("GET", "/library/storage/summary"),
         "/activity" => ("GET", "/activity"),
+        "/overview" => ("GET", "/health/checks"),
         "/wanted" => ("GET", "/wanted"),
         "/upload" => ("POST", "/uploads"),
         _ => return None,

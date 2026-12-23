@@ -16,6 +16,7 @@ pub mod confirm;
 pub mod dashboard;
 pub mod detail;
 pub mod downloads;
+pub mod home;
 pub mod household;
 pub mod import_common;
 pub mod import_lists;

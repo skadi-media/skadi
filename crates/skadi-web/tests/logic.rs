@@ -4012,7 +4012,8 @@ fn a_tile_prefers_the_skadi_poster_and_keeps_the_provider_url() {
 #[wasm_bindgen_test]
 fn each_page_has_its_own_title() {
     use skadi_web::ui::{document_title, route_title};
-    assert_eq!(route_title("/"), Some("Overview"));
+    assert_eq!(route_title("/"), Some("Home"));
+    assert_eq!(route_title("/overview"), Some("Overview"));
     assert_eq!(route_title("/movies"), Some("Movies"));
     assert_eq!(route_title("/movies/"), Some("Movies"));
     // A detail page starts with the name of its library.
@@ -4038,7 +4039,7 @@ fn the_sidebar_word_is_the_page_word() {
     use skadi_web::ui::route_title;
     // The sidebar links (app.rs) and the name of the page each opens.
     for (href, label) in [
-        ("/", "Overview"),
+        ("/", "Home"),
         ("/new", "New"),
         ("/activity", "Activity"),
         ("/wanted", "Wanted"),
@@ -4319,4 +4320,212 @@ fn a_held_place_gets_its_card_from_the_library() {
     assert!(card_for("subtitles", &movies, &series).is_none());
 
     assert_eq!(episode_subtitle(2, 11, Some("  ")), "S02E11");
+}
+
+// ---- Home, the resume page (SKADI-T-0815) --------------------------------------
+
+/// The member's rows, the latest play first, as `GET /progress` gives them.
+fn home_rows() -> Vec<skadi_web::progress::Progress> {
+    serde_json::from_value(json!([
+        // Ashfall: the latest play is a finished S01E04.
+        { "key": "episode:s1:e104", "kind": "episode", "parent_id": "s1", "item_id": "e104",
+          "position_ms": 2_400_000, "duration_ms": 2_400_000, "finished": true,
+          "played_at": "2026-12-20T21:00:00Z", "title": "Ashfall", "subtitle": "S01E04 · The Ferry",
+          "season": 1, "number": 4 },
+        // A film part-way.
+        { "key": "movie:m1:ed1", "kind": "movie", "parent_id": "m1", "item_id": "ed1",
+          "position_ms": 2_470_000, "duration_ms": 6_000_000,
+          "played_at": "2026-12-20T20:00:00Z", "title": "Amber Tide" },
+        // Evenfall: part-way through S01E02.
+        { "key": "episode:s2:e202", "kind": "episode", "parent_id": "s2", "item_id": "e202",
+          "position_ms": 600_000, "duration_ms": 2_400_000,
+          "played_at": "2026-12-19T20:00:00Z", "title": "Evenfall", "subtitle": "S01E02 · Low Tide",
+          "season": 1, "number": 2 },
+        // An older, unfinished episode of Ashfall: the latest play decides.
+        { "key": "episode:s1:e102", "kind": "episode", "parent_id": "s1", "item_id": "e102",
+          "position_ms": 300_000, "duration_ms": 2_400_000,
+          "played_at": "2026-12-18T20:00:00Z", "title": "Ashfall", "season": 1, "number": 2 },
+        // A film that is finished, one taken off Home, one whose file is gone,
+        // and one that is not in the library the member sees.
+        { "key": "movie:m2:ed2", "kind": "movie", "parent_id": "m2", "item_id": "ed2",
+          "position_ms": 6_000_000, "duration_ms": 6_000_000, "finished": true,
+          "played_at": "2026-12-17T20:00:00Z", "title": "Kite Season" },
+        { "key": "movie:m3:ed3", "kind": "movie", "parent_id": "m3", "item_id": "ed3",
+          "position_ms": 900_000, "duration_ms": 6_000_000, "hidden": true,
+          "played_at": "2026-12-16T20:00:00Z", "title": "Red Clay" },
+        { "key": "movie:m4:ed4", "kind": "movie", "parent_id": "m4", "item_id": "ed4",
+          "position_ms": 900_000, "duration_ms": 6_000_000,
+          "played_at": "2026-12-15T20:00:00Z", "title": "Glass Orchard" },
+        { "key": "movie:m9:ed9", "kind": "movie", "parent_id": "m9", "item_id": "ed9",
+          "position_ms": 900_000, "duration_ms": 6_000_000,
+          "played_at": "2026-12-14T20:00:00Z", "title": "Not for a kid" },
+    ]))
+    .unwrap()
+}
+
+fn home_movies() -> Vec<Movie> {
+    let film = |id: &str, title: &str, edition: &str, status: &str| {
+        json!({ "id": id, "title": title, "year": 1974, "monitored": true,
+                "poster_url": "http://example.test/p.jpg",
+                "editions": [{ "id": edition, "kind": "k", "status": status }] })
+    };
+    serde_json::from_value(json!([
+        film("m1", "Amber Tide", "ed1", "Imported"),
+        film("m2", "Kite Season", "ed2", "Imported"),
+        film("m3", "Red Clay", "ed3", "Cutoff"),
+        film("m4", "Glass Orchard", "ed4", "Missing"),
+    ]))
+    .unwrap()
+}
+
+fn home_series() -> Vec<skadi_web::api::Series> {
+    let ep = |id: &str, season: u16, number: u16, title: &str, status: &str| {
+        json!({ "id": id, "season": season, "number": number, "title": title,
+                "monitored": true, "status": status })
+    };
+    serde_json::from_value(json!([
+        { "id": "s1", "title": "Ashfall", "monitored": true,
+          "episodes": [
+              ep("e001", 0, 1, "A special", "Imported"),
+              ep("e102", 1, 2, "The Quarry", "Imported"),
+              ep("e104", 1, 4, "The Ferry", "Imported"),
+              ep("e105", 1, 5, "Not here yet", "Missing"),
+              ep("e201", 2, 1, "A New Shore", "Cutoff"),
+              ep("e202x", 2, 2, "After", "Imported"),
+          ] },
+        { "id": "s2", "title": "Evenfall", "monitored": true,
+          "episodes": [ep("e202", 1, 2, "Low Tide", "Imported")] },
+    ]))
+    .unwrap()
+}
+
+#[wasm_bindgen_test]
+fn continue_watching_is_what_is_part_way_and_on_disk() {
+    use skadi_web::home::continue_cards;
+    let cards = continue_cards(&home_rows(), &home_movies(), &home_series());
+    let keys: Vec<&str> = cards.iter().map(|c| c.key.as_str()).collect();
+    // The film, then Evenfall's episode. Not Ashfall (its latest play is
+    // finished, and the older unfinished episode does not bring it back), not
+    // the finished or removed films, not the film with no file, not the film
+    // the lists leave out.
+    assert_eq!(keys, vec!["movie:m1:ed1", "episode:s2:e202"]);
+
+    let film = &cards[0];
+    assert_eq!(film.title, "Amber Tide");
+    assert_eq!(film.subtitle.as_deref(), Some("1974"));
+    assert_eq!(film.href, "/watch/movie/m1/ed1");
+    assert_eq!(film.left.as_deref(), Some("58 min left"));
+    assert!((film.fraction.unwrap() - 0.4117).abs() < 0.001);
+    assert_eq!(film.hide_key, film.key);
+
+    let episode = &cards[1];
+    assert_eq!(episode.subtitle.as_deref(), Some("S01E02 · Low Tide"));
+    assert_eq!(episode.href, "/watch/tv/s2/e202");
+    assert_eq!(episode.left.as_deref(), Some("30 min left"));
+}
+
+#[wasm_bindgen_test]
+fn the_next_episode_is_the_first_on_disk_after_the_finished_one() {
+    use skadi_web::home::{next_card, next_episode, next_from, watched_report};
+    let rows = home_rows();
+    let series = home_series();
+    let from = next_from(&rows);
+    // One show has a finished latest play.
+    assert_eq!(from.len(), 1);
+    assert_eq!(from[0].series_id, "s1");
+    assert_eq!(from[0].row_key, "episode:s1:e104");
+
+    // S01E05 is not on disk, the special is never next: S02E01.
+    let card = next_card(&from[0], &series[0]).unwrap();
+    assert_eq!(card.key, "episode:s1:e201");
+    assert_eq!(card.subtitle.as_deref(), Some("S02E01 · A New Shore"));
+    assert_eq!(card.href, "/watch/tv/s1/e201");
+    assert_eq!(card.fraction, None);
+    // "Remove from Home" hides the finished episode: the show leaves Home.
+    assert_eq!(card.hide_key, "episode:s1:e104");
+    // "Mark watched" finishes the next episode, with its card.
+    let report = watched_report(&card);
+    assert!(report.finished);
+    assert_eq!(report.card.season, Some(2));
+    assert_eq!(report.card.number, Some(1));
+
+    let eps = &series[0].episodes;
+    assert_eq!(
+        next_episode(eps, 2, 1).map(|e| e.id.as_str()),
+        Some("e202x")
+    );
+    assert!(next_episode(eps, 2, 2).is_none());
+    // A row with no season and number finds them from the episode.
+    let mut bare = from[0].clone();
+    bare.season = None;
+    bare.number = None;
+    assert_eq!(
+        next_card(&bare, &series[0]).map(|c| c.key),
+        Some("episode:s1:e201".to_string())
+    );
+
+    // A show taken off Home gives nothing, whatever was finished before.
+    let mut hidden = rows.clone();
+    hidden[0].hidden = true;
+    assert!(next_from(&hidden).is_empty());
+}
+
+#[wasm_bindgen_test]
+fn home_words() {
+    use skadi_web::home::{fraction, new_shelf, status_text, time_left, watch_href};
+    assert_eq!(time_left(0, 4_320_000).as_deref(), Some("1 h 12 min left"));
+    assert_eq!(time_left(0, 7_200_000).as_deref(), Some("2 h left"));
+    assert_eq!(
+        time_left(5_990_000, 6_000_000).as_deref(),
+        Some("under a minute left")
+    );
+    assert_eq!(time_left(10, 0), None);
+    assert_eq!(fraction(10, 0), None);
+    assert_eq!(fraction(9_000, 6_000), Some(1.0));
+    assert_eq!(watch_href("audiobook:b1:f1"), None);
+    assert_eq!(watch_href("movie:m1"), None);
+
+    let downloads: Vec<skadi_web::api::Download> = serde_json::from_value(json!([
+        { "id": "d1", "acquirable_ref": "a", "status": "downloading", "progress_bytes": 1,
+          "total_bytes": 2, "percent": 50.0, "down_speed_bps": 2_097_152 },
+        { "id": "d2", "acquirable_ref": "b", "status": "completed", "progress_bytes": 2,
+          "total_bytes": 2, "percent": 100.0 },
+    ]))
+    .unwrap();
+    let roots: Vec<skadi_web::api::RootFolder> = serde_json::from_value(json!([
+        { "path": "/media/a", "exists": true, "writable": true,
+          "free_bytes": 5_368_709_120u64, "total_bytes": 10_737_418_240u64 },
+        { "path": "/media/b", "exists": true, "writable": true,
+          "free_bytes": 2_147_483_648u64, "total_bytes": 10_737_418_240u64 },
+    ]))
+    .unwrap();
+    assert_eq!(
+        status_text(&downloads, &roots),
+        "1 downloading · 2.0 MB/s · 2.0 GB free"
+    );
+    assert_eq!(status_text(&[], &[]), "Nothing downloading");
+
+    // One card per item; this week's when there are any, else what there is.
+    let import = |id: &str, item: &str, at: &str| -> skadi_web::api::NewImport {
+        serde_json::from_value(
+            json!({ "id": id, "at": at, "kind": "series", "item_id": item,
+                                       "title": item }),
+        )
+        .unwrap()
+    };
+    let now = js_sys::Date::parse("2026-12-22T12:00:00Z");
+    let items = vec![
+        import("1", "s1", "2026-12-22T10:00:00Z"),
+        import("2", "s1", "2026-12-22T09:00:00Z"),
+        import("3", "s2", "2026-12-01T09:00:00Z"),
+    ];
+    let (title, week) = new_shelf(items.clone(), now);
+    assert_eq!(title, "New this week");
+    assert_eq!(
+        week.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+        vec!["1"]
+    );
+    let (title, all) = new_shelf(items[2..].to_vec(), now);
+    assert_eq!(title, "Latest additions");
+    assert_eq!(all.len(), 1);
 }

@@ -13,7 +13,7 @@ test.describe("C31 shell-and-auth.feature", () => {
   test("@passing the shell loads and the sidebar lists the enabled domains only", async ({ page, request }) => {
     await steps.givenDomainEnabled(request, "movies");
     await steps.whenOpens(page, "/");
-    await steps.thenSidebarLink(page, "Overview");
+    await steps.thenSidebarLink(page, "Home");
     await steps.thenSidebarLink(page, "Movies");
     await steps.thenSidebarLink(page, "Television", false);
   });
@@ -36,7 +36,7 @@ test.describe("C31 shell-and-auth.feature", () => {
   test("@passing an unknown client-side route renders the shell, not a daemon 404", async ({ page, request }) => {
     await steps.givenDomainEnabled(request, "movies");
     await steps.whenOpens(page, "/no/such/page");
-    await steps.thenSidebarLink(page, "Overview");
+    await steps.thenSidebarLink(page, "Home");
   });
 
   test.fixme("@gap an expired or rotated token is surfaced as a re-authenticate prompt", async () => {});
@@ -46,7 +46,7 @@ test.describe("C31 dashboard-health.feature", () => {
   test("@passing health badges render one row per check with a status dot", async ({ page, request }) => {
     await steps.givenDomainEnabled(request, "movies");
     await steps.givenHealthChecksRun(request);
-    await steps.whenOpens(page, "/");
+    await steps.whenOpens(page, "/overview");
     await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
     await steps.thenHealthBadge(page, "daemon", "ok");
     await steps.thenHealthBadge(page, "database", "ok");

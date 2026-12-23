@@ -171,7 +171,8 @@ pub fn route_title(path: &str) -> Option<&'static str> {
                 .is_some_and(|rest| rest.starts_with('/'))
     };
     Some(match path {
-        "/" => "Overview",
+        "/" => "Home",
+        "/overview" => "Overview",
         "/new" => "New",
         "/activity" => "Activity",
         "/wanted" => "Wanted",

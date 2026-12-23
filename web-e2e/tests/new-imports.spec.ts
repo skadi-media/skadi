@@ -1,4 +1,4 @@
-// New imports on the web (SKADI-T-0745): the Overview widget, "See all", the
+// New imports on the web (SKADI-T-0745): the Home shelf, the Overview widget, "See all", the
 // media filter, the Upgrade pill, a row that opens its item, and a kid who
 // sees only what their policy allows.
 import { test, expect, type APIRequestContext } from "@playwright/test";
@@ -61,7 +61,14 @@ test("the overview lists new imports and See all filters them by media", async (
 }) => {
   const { movieId, bookTitle } = await givenAFilmAndABookImported(request);
 
+  // Home has them as a shelf of posters (SKADI-T-0815).
   await steps.whenOpens(page, "/");
+  const shelf = page.getByRole("list", { name: "New this week" });
+  await expect(shelf).toContainText("The Matrix");
+  await expect(shelf).toContainText(bookTitle);
+
+  // The admin's Overview keeps the feed.
+  await steps.whenOpens(page, "/overview");
   const widget = page.getByRole("list", { name: "New imports" });
   await expect(widget).toContainText("The Matrix");
   await expect(widget).toContainText(bookTitle);
@@ -89,7 +96,7 @@ test("a kid's new imports leave out the book their policy hides", async ({ page,
   const restore = await steps.givenSignedInAs(request, page, "kid");
   try {
     await steps.whenOpens(page, "/");
-    const widget = page.getByRole("list", { name: "New imports" });
+    const widget = page.getByRole("list", { name: "New this week" });
     await expect(widget).toContainText("The Matrix");
     await expect(widget).not.toContainText(bookTitle);
     await steps.whenOpens(page, "/new");

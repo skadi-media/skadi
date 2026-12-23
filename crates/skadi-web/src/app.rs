@@ -27,7 +27,6 @@ use crate::audiobooks::{
 };
 use crate::config::ConfigPage;
 use crate::confirm::{ConfirmDialogHost, ConfirmSpec, confirm};
-use crate::dashboard::Dashboard;
 use crate::import::LibraryImportPage;
 use crate::library_toolbar::{local_get, local_set};
 use crate::loading::{ListLoad, SkeletonKind};
@@ -184,7 +183,8 @@ fn Shell() -> impl IntoView {
                 // A browser with no view transitions changes the page as
                 // before.
                 <Routes transition=true fallback=|| view! { <p>"Not found"</p> }>
-                    <Route path=path!("/") view=Dashboard/>
+                    <Route path=path!("/") view=crate::home::HomePage/>
+                    <Route path=path!("/overview") view=crate::dashboard::OverviewPage/>
                     <Route path=path!("/add") view=AddPage/>
                     <Route path=path!("/setup") view=crate::setup::SetupPage/>
                     <Route path=path!("/activity") view=ActivityPage/>
@@ -681,13 +681,18 @@ fn Sidebar() -> impl IntoView {
             // configures skadi sits behind Settings — each as a section
             // strip on the page itself, so deep links still work.
             <SideNavGroup>
-                <SideNavLink href="/" active=active("/")>"Overview"</SideNavLink>
+                <SideNavLink href="/" active=active("/")>"Home"</SideNavLink>
                 // What is new in the library, for every role (SKADI-T-0745).
                 <SideNavLink href="/new" active=active("/new")>"New"</SideNavLink>
                 // A contributor can see what is still missing but not the
                 // hunter's internals, so their Activity link is Wanted.
                 {move || is_admin().then(|| view! {
-                    <SideNavLink href="/activity" active=active("/activity")>"Activity"</SideNavLink>
+                    // Lit on every page of the Activity strip the admin gets
+                    // there from, the Overview too (SKADI-T-0815).
+                    <SideNavLink href="/activity" active=Signal::derive(move || {
+                        let path = location.pathname.get();
+                        nav_active("/activity", &path) || nav_active(crate::home::OVERVIEW_PATH, &path)
+                    })>"Activity"</SideNavLink>
                 })}
                 {move || (!is_admin() && can_contribute()).then(|| view! {
                     <SideNavLink href="/wanted" active=active("/wanted")>"Wanted"</SideNavLink>

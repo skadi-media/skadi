@@ -176,6 +176,11 @@ async fn report(
     // otherwise win over every report after it.
     let now = Utc::now();
     let played_at = body.played_at.map_or(now, |at| at.min(now));
+    // To the millisecond: the store keeps less than a clock gives (a
+    // nanosecond on Linux), and the answer to this call must be the value
+    // that a later read gives.
+    let played_at =
+        DateTime::from_timestamp_millis(played_at.timestamp_millis()).unwrap_or(played_at);
     let row = PlaybackProgress {
         member_id: member.id,
         item_key: key.clone(),

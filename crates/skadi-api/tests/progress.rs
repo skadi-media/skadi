@@ -159,7 +159,11 @@ async fn the_later_play_is_kept_and_a_report_can_carry_a_past_play_time() {
     let (st, kept) = call(&state, "PUT", FILM, robin, Some(old)).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(kept["position_ms"], 600_000);
+    // The answer to a report is the value a later read gives, to the letter:
+    // the server keeps the time to the millisecond (a Linux clock gives more
+    // than the store keeps).
     assert_eq!(kept["played_at"], now["played_at"]);
+    assert_eq!(list(&state, robin).await[0]["played_at"], now["played_at"]);
 
     // A play now, at an earlier place (a rewatch), replaces it.
     let (_, kept) = call(&state, "PUT", FILM, robin, Some(film(30_000))).await;

@@ -23,6 +23,13 @@ const ROLES: &[(&str, Role)] = &[
 /// before (an id that is really `lookup`, a list without its detail arm).
 const CASES: &[(&str, &str)] = &[
     ("GET", "/me"),
+    // The caller's own playback progress (SKADI-T-0813): every role.
+    ("GET", "/progress"),
+    ("PUT", "/progress/movie:m1:e1"),
+    ("DELETE", "/progress/movie:m1:e1"),
+    ("POST", "/progress/movie:m1:e1"),
+    ("PUT", "/progress"),
+    ("PUT", "/progress/movie:m1:e1/x"),
     ("GET", "/health"),
     ("GET", "/health/ready"),
     ("GET", "/health/checks"),

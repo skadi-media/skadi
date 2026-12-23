@@ -509,6 +509,25 @@ pub const ROUTES: &[(&str, &str, &str, &str)] = &[
         "history",
         "How many new imports of the last 7 days the member may see",
     ),
+    // Playback progress of the caller (SKADI-T-0813).
+    (
+        "GET",
+        "/progress",
+        "progress",
+        "The caller's playback progress, the latest play first",
+    ),
+    (
+        "PUT",
+        "/progress/{key}",
+        "progress",
+        "Report where the caller is in a film or an episode; the most recent play wins",
+    ),
+    (
+        "DELETE",
+        "/progress/{key}",
+        "progress",
+        "Take an item off the caller's Home",
+    ),
     ("GET", "/history/{id}", "history", "One history record"),
     (
         "GET",
@@ -1272,6 +1291,10 @@ const TAGS: &[(&str, &str)] = &[
     ),
     ("naming", "File and folder naming templates"),
     (
+        "progress",
+        "Playback progress of the caller: where they are in a film or an episode",
+    ),
+    (
         "importlists",
         "External lists synced into the library, and their exclusions",
     ),
@@ -1337,6 +1360,7 @@ const RESPONSE_SCHEMAS: &[(&str, &str, &str)] = &[
     ("GET", "/calendar", "CalendarEntryDto"),
     ("GET", "/new-imports", "NewImportsPage"),
     ("GET", "/new-imports/count", "NewImportsCount"),
+    ("PUT", "/progress/{key}", "ProgressDto"),
     ("GET", "/library/storage/summary", "StorageSummary"),
     ("GET", "/library/storage/files", "StorageFilesPage"),
     ("GET", "/library/storage/orphans", "StorageOrphansPage"),
@@ -1364,6 +1388,7 @@ fn builtin_schemas() -> Schemas {
     out.extend(schema_for::<crate::library::CalendarEntryDto>());
     out.extend(schema_for::<crate::new_imports::NewImportsPage>());
     out.extend(schema_for::<crate::new_imports::NewImportsCount>());
+    out.extend(schema_for::<crate::progress::ProgressDto>());
     out.extend(schema_for::<crate::library_storage::StorageSummary>());
     out.extend(schema_for::<crate::library_storage::StorageFilesPage>());
     out.extend(schema_for::<crate::library_storage::StorageOrphansPage>());

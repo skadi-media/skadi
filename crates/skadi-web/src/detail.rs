@@ -165,3 +165,24 @@ pub fn DetailPanel(
         </div>
     }
 }
+
+/// The shape of a detail page while its item loads (SKADI-T-0826): a poster
+/// and lines where the title, the facts and the text will be. Announced once
+/// as "Loading"; the shapes are hidden from assistive tech.
+#[component]
+pub fn DetailSkeleton() -> impl IntoView {
+    view! {
+        <div class="detail no-hero skeleton sk-detail" role="status" aria-label="Loading">
+            <div class="detail-body" aria-hidden="true">
+                <div class="detail-poster sk-block"></div>
+                <div class="detail-info">
+                    <div class="sk-line sk-title"></div>
+                    <div class="sk-line sk-short"></div>
+                    <div class="sk-line"></div>
+                    <div class="sk-line"></div>
+                    <div class="sk-line sk-short"></div>
+                </div>
+            </div>
+        </div>
+    }
+}

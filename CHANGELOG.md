@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 - Web: the gear in the top bar opens an account menu: who is signed in, Preferences, Change password and Sign out. The sidebar's footer shows disk usage only. The page for your own choices is named Preferences, not Settings (SKADI-T-0822).
 - Web: the top bar has one search for the whole library, on every page. It finds films, shows and audiobooks (a book also by its author and its series), with the titles on disk first. `/` and Ctrl or Cmd K put the focus in it; the arrows and Enter open a result. For an admin and a contributor, what the catalog has and the library does not follows, and opens the Add page with the search made. "Add media" in the bar is a "+" icon, and the Overview's "Search or add anything" field is gone (SKADI-T-0823).
 - Web: `/` goes to the search of the top bar, not to the filter of the page (SKADI-T-0823).
+- Web: a page change cross-fades, and the poster of the tile you press grows into the poster of its page and shrinks back on return. A film, show or book opened from its library is drawn at once from the list the library held. A detail page opened by its address shows the shape of the page while it loads, not a spinner. With reduced motion set there is no animation; a browser with no view transitions changes pages as before (SKADI-T-0826).
 
 ### Fixed
 - Web: a library reached from inside the app (a click in the sidebar) keeps its filter in the address, so Back returns to it. It did so only when the library was opened by its address (SKADI-T-0821).

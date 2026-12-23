@@ -255,6 +255,9 @@ fn poster_tile(m: api::Movie, sel: Option<Selection>) -> AnyView {
     };
     let space_href = href.clone();
     let click_href = href.clone();
+    // On the way back from its page, this tile's poster is the one the
+    // page's poster shrinks into (SKADI-T-0826).
+    let last_opened = crate::library_url::is_last_opened(&href);
     let base = if m.monitored {
         "poster-tile"
     } else {
@@ -311,7 +314,7 @@ fn poster_tile(m: api::Movie, sel: Option<Selection>) -> AnyView {
                 }
             }
         >
-            <div class="poster-img">
+            <div class="poster-img" class:vt-poster=last_opened>
                 <PosterImg src=poster_src fallback=poster_fallback alt=title.clone()/>
                 {check}
                 // Dot only for non-owned states — a wall of identical green
@@ -338,7 +341,15 @@ fn poster_tile(m: api::Movie, sel: Option<Selection>) -> AnyView {
 #[component]
 pub fn MovieDetailPage() -> impl IntoView {
     let params = use_params_map();
-    let movie = RwSignal::new(None::<api::Movie>);
+    // The film as the kept list has it, so the page is drawn at once and
+    // its poster is there for the tile's poster to grow into (SKADI-T-0826).
+    // The poll below then reads the film itself.
+    let kept = params.get_untracked().get("id").and_then(|id| {
+        crate::library_store::movies()?
+            .into_iter()
+            .find(|m| m.id == id)
+    });
+    let movie = RwSignal::new(kept);
     // The film's name in the browser tab (SKADI-T-0818).
     Effect::new(move |_| {
         if let Some(title) = movie.with(|m| m.as_ref().map(|m| m.title.clone())) {
@@ -422,7 +433,7 @@ pub fn MovieDetailPage() -> impl IntoView {
 
     let body = move || {
         let Some(m) = movie.get() else {
-            return view! { <Loading/> }.into_any();
+            return view! { <crate::detail::DetailSkeleton/> }.into_any();
         };
         // Each control is drawn only for a role that may make its call
         // (SKADI-T-0639): Monitor and Delete were offered to every role. The

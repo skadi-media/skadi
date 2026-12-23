@@ -414,6 +414,7 @@ test("Back returns a library to its filter and its scroll position", async ({ pa
   await expect.poll(() => scrollY(page)).toBe(400);
 
   // Open a film, then "← Library": back in history, not a new entry.
+  await steps.thenPageChangeIsOver(page);
   await page.locator(".poster-tile").nth(12).click();
   await expect(page).toHaveURL(/\/movies\/00000000-/);
   const onDetail = await page.evaluate(() => history.length);

@@ -341,6 +341,23 @@ details.manual-grab .releases-magnet { margin-top: 0.4rem; }
 .detail-state { font-size: 0.9rem; }
 .detail-tabs { margin-bottom: 0.9rem; }
 .detail-panel[hidden] { display: none; }
+
+/* Page changes (SKADI-T-0826). The router changes the page inside a view
+   transition: the page cross-fades, and the poster of the tile that was
+   pressed grows into the poster of its page, and shrinks back on return.
+   Only that one tile carries the name: a name on each of 1,800 tiles would
+   make each one a layer of the transition. */
+.detail-poster, .vt-poster { view-transition-name: detail-poster; }
+::view-transition-old(root), ::view-transition-new(root) { animation-duration: 140ms; }
+::view-transition-group(detail-poster) { animation-duration: 240ms; animation-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1); }
+::view-transition-old(detail-poster), ::view-transition-new(detail-poster) { height: 100%; object-fit: cover; }
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
+}
+/* A detail page that is still loading: its own shape. */
+.sk-detail .detail-poster { border: 0; }
+.sk-detail .detail-info .sk-line.sk-title { height: 1.6rem; width: 55%; margin-bottom: 0.8rem; }
+.sk-detail .sk-line { margin-bottom: 0.6rem; }
 .detail-panel .card-actions { margin-bottom: 0.9rem; }
 .detail-panel .overview:first-child { margin-top: 0; }
 .detail-info h2 .muted { font-weight: 400; }

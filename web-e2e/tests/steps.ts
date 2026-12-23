@@ -457,3 +457,16 @@ export async function whenOpensTab(page: Page, name: string) {
   await page.getByRole("tab", { name, exact: true }).click();
   await expect(page.getByRole("tab", { name, exact: true })).toHaveAttribute("aria-selected", "true");
 }
+
+/** Then the page change is over (SKADI-T-0826): the router changes the page
+ * inside a view transition, and while it runs the page is a picture that
+ * takes no click. A step that presses something right after a page change
+ * waits for this first. */
+export async function thenPageChangeIsOver(page: Page) {
+  await page.waitForFunction(
+    () =>
+      !document
+        .getAnimations()
+        .some((a) => (a.effect as KeyframeEffect | null)?.pseudoElement?.startsWith("::view-transition")),
+  );
+}

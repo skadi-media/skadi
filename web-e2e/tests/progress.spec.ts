@@ -22,7 +22,7 @@ async function film(request: APIRequestContext, title: string) {
   const f = films.find((m) => m.title === title)!;
   return { key: `movie:${f.id}:${f.editions[0].id}`, watch: `/watch/movie/${f.id}/${f.editions[0].id}`, id: f.id };
 }
-type Row = { key: string; position_ms: number; finished: boolean; hidden: boolean; played_at: string; title: string };
+type Row = { key: string; position_ms: number; duration_ms: number; finished: boolean; hidden: boolean; played_at: string; title: string };
 const serverRow = async (request: APIRequestContext, key: string) =>
   ((await (await request.get(`${steps.API}/progress`)).json()) as Row[]).find((r) => r.key === key);
 const localPlace = (page: Page, key: string) => page.evaluate((k) => localStorage.getItem(`skadi.watch.${k}`), key);
@@ -52,6 +52,12 @@ test("a place saved on another device resumes in the browser", async ({ page, re
   await page.goto("/movies");
   // The browser's copy takes the server's place when the app starts.
   await expect.poll(() => localPlace(page, f.key)).toBe("2470.0");
+  // A browser new to the server sends back nothing it just read: the row
+  // keeps its length.
+  await expect
+    .poll(() => page.evaluate(() => localStorage.getItem("skadi.progress.uploaded")))
+    .toBe("1");
+  expect((await serverRow(request, f.key))?.duration_ms).toBe(6_000_000);
   await page.locator('.poster-tile[aria-label^="Glass Orchard"]').click();
   await expect(page.locator(".detail-primary")).toHaveText("▶ Resume at 41:10");
 

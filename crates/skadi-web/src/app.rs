@@ -164,11 +164,14 @@ fn Shell() -> impl IntoView {
         leptos::task::spawn_local(async move {
             if let Ok(m) = api::me().await {
                 role.set(Some(m.role));
-                // Playback progress (SKADI-T-0816): take what the server has
-                // that is later than this browser's copies, then send, once,
-                // what this browser held before it knew the server.
-                crate::progress::sync_down().await;
+                // Playback progress (SKADI-T-0816): send, once, what this
+                // browser held before it knew the server, then take what the
+                // server has that is later than this browser's copies. In
+                // that order: after the read the browser also holds the
+                // server's own places, and to send those back would write
+                // over a row with less (no length, a shorter card).
                 crate::progress::upload_local_once().await;
+                crate::progress::sync_down().await;
             }
         });
     });

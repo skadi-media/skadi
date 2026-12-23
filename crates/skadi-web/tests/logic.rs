@@ -1115,6 +1115,19 @@ fn detail_facts_reads_a_search_payload() {
     assert!(fact(&facts, "scope").is_none());
 }
 
+/// SKADI-T-0830: the search payload names the indexers asked and skipped.
+#[wasm_bindgen_test]
+fn detail_facts_lists_asked_and_skipped_indexers() {
+    let facts = detail_facts(
+        r#"{"searched":["Show"],"asked":["EZTV","1337x"],"skipped":[{"indexer":"AudioBook Bay","reason":"category"}]}"#,
+    );
+    assert_eq!(fact(&facts, "asked"), Some("EZTV · 1337x"));
+    assert_eq!(fact(&facts, "skipped"), Some("AudioBook Bay (category)"));
+    // An empty list adds no fact.
+    let none = detail_facts(r#"{"searched":["Show"],"asked":[],"skipped":[]}"#);
+    assert!(fact(&none, "asked").is_none() && fact(&none, "skipped").is_none());
+}
+
 #[wasm_bindgen_test]
 fn detail_facts_formats_tv_scope() {
     let ep = detail_facts(r#"{"searched":["Lioness"],"season":2,"episode":6}"#);

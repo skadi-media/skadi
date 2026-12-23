@@ -173,6 +173,9 @@ impl Indexer for RateLimited {
     fn id(&self) -> IndexerId {
         self.inner.id()
     }
+    fn name(&self) -> String {
+        self.inner.name()
+    }
     fn protocol(&self) -> Protocol {
         self.inner.protocol()
     }

@@ -72,7 +72,8 @@ pub async fn emit(
 /// A wrong-title grab (searching "101 Dalmatians", grabbing "101 Dalmatians II")
 /// is invisible until the query and the ids behind it are on the record.
 #[must_use]
-pub fn search_detail(spec: &crate::state::SearchSpec) -> Option<String> {
+pub fn search_detail(state: &crate::state::AcquireState) -> Option<String> {
+    let spec = &state.request;
     let ids = &spec.external_ids;
     let mut id_map = serde_json::Map::new();
     if let Some(i) = &ids.imdb {
@@ -90,6 +91,10 @@ pub fn search_detail(spec: &crate::state::SearchSpec) -> Option<String> {
         "ids": id_map,
         "season": spec.tv.map(|t| t.season),
         "episode": spec.tv.and_then(|t| t.episode),
+        // Which indexers were asked and which were left out, and why
+        // (SKADI-T-0830).
+        "asked": state.indexers_asked,
+        "skipped": state.indexers_skipped,
     });
     serde_json::to_string(&payload).ok()
 }

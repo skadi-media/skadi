@@ -147,6 +147,28 @@ pub fn detail_facts(detail: &str) -> Vec<DetailFact> {
         push("scope", scope, false);
     }
 
+    // Which indexers the search asked and which it left out (SKADI-T-0830).
+    if let Some(asked) = v.get("asked").and_then(|a| a.as_array()) {
+        let joined = asked
+            .iter()
+            .filter_map(|t| t.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        push("asked", joined, false);
+    }
+    if let Some(skipped) = v.get("skipped").and_then(|a| a.as_array()) {
+        let joined = skipped
+            .iter()
+            .filter_map(|s| {
+                let name = s.get("indexer")?.as_str()?;
+                let reason = s.get("reason")?.as_str()?;
+                Some(format!("{name} ({reason})"))
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        push("skipped", joined, false);
+    }
+
     // --- decision tally payload ---
     if let Some(n) = v.get("considered").and_then(serde_json::Value::as_u64) {
         push("considered", n.to_string(), false);

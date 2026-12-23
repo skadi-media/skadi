@@ -191,9 +191,11 @@ export async function whenClicks(page: Page, label: string | RegExp) {
   await page.getByRole("button", { name: label }).first().click();
 }
 
-/** When the person opens their own settings with the gear in the top bar (SKADI-T-0723) */
+/** When the person opens their own preferences from the account menu in the
+ * top bar (SKADI-T-0723; a menu since SKADI-T-0822) */
 export async function whenOpensSettingsByGear(page: Page) {
   await gear(page).click();
+  await page.getByRole("menuitem", { name: "Preferences" }).click();
   await expect(page).toHaveURL(/\/preferences$/);
   await expect(page.getByRole("heading", { name: "Appearance" })).toBeVisible();
 }
@@ -230,6 +232,7 @@ export async function whenOpensFirstTile(page: Page, title: string) {
 /** When the person searches releases on a detail page and grabs the first
  * result whose title contains <release>. */
 export async function whenGrabsFirstRelease(page: Page, release: string) {
+  await whenOpensTab(page, "Manage");
   await page.getByRole("button", { name: /Search releases/ }).click();
   const row = page.locator(".releases-table tbody tr").first();
   await expect(row.locator(".release-title")).toContainText(release);
@@ -258,15 +261,15 @@ export async function thenNoErrorDialog(page: Page) {
   await expect(page.getByRole("alertdialog")).toHaveCount(0);
 }
 
-/** The gear in the top bar, to your own settings (SKADI-T-0723). */
+/** The account menu's button in the top bar (SKADI-T-0822): the gear that
+ * went to your own settings (SKADI-T-0723) opens a menu now. */
 export function gear(page: Page) {
-  return page.locator(".cl-appshell__header").getByRole("link", { name: "Settings", exact: true });
+  return page.locator(".cl-appshell__header").getByRole("button", { name: "Account", exact: true });
 }
 
 /** Then the top bar shows the gear, and Tab reaches it */
 export async function thenGearShown(page: Page) {
   await expect(gear(page)).toBeVisible();
-  await expect(gear(page)).toHaveAttribute("href", "/preferences");
   // From the top of the page, Tab gets there: the skip link, the brand and
   // the bar's own controls come first.
   await page.locator("body").focus();
@@ -446,4 +449,24 @@ export async function whenPicksGenre(page: Page, genre: string) {
 /** The chip of the picked genre; a click on it removes the genre filter. */
 export function genreChip(page: Page, genre: string) {
   return page.getByRole("button", { name: new RegExp(`^${genre}: remove`) });
+}
+
+/** When the person opens the <name> tab of a detail page (SKADI-T-0821):
+ * About, Files, History or Manage. */
+export async function whenOpensTab(page: Page, name: string) {
+  await page.getByRole("tab", { name, exact: true }).click();
+  await expect(page.getByRole("tab", { name, exact: true })).toHaveAttribute("aria-selected", "true");
+}
+
+/** Then the page change is over (SKADI-T-0826): the router changes the page
+ * inside a view transition, and while it runs the page is a picture that
+ * takes no click. A step that presses something right after a page change
+ * waits for this first. */
+export async function thenPageChangeIsOver(page: Page) {
+  await page.waitForFunction(
+    () =>
+      !document
+        .getAnimations()
+        .some((a) => (a.effect as KeyframeEffect | null)?.pseudoElement?.startsWith("::view-transition")),
+  );
 }

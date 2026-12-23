@@ -33,6 +33,7 @@ use skadi_core::{AppError, Result};
 
 pub mod breaker;
 pub mod pipeline;
+pub mod rest;
 pub mod services;
 pub mod state;
 pub mod status;

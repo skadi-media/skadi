@@ -359,6 +359,13 @@ fn storage_key(key: &str) -> String {
     format!("skadi.watch.{key}")
 }
 
+/// The place this browser holds in the film or episode `key`
+/// (`movie:<id>:<edition>`, `episode:<series>:<episode>`), in seconds.
+#[must_use]
+pub fn saved_position(key: &str) -> Option<f64> {
+    load_position(key)
+}
+
 fn load_position(key: &str) -> Option<f64> {
     storage()?.get_item(&storage_key(key)).ok()??.parse().ok()
 }

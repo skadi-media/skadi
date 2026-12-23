@@ -188,7 +188,7 @@ pub fn route_title(path: &str) -> Option<&'static str> {
         "/importlists" => "Import lists",
         "/system" => "System",
         "/library-details" => "Library details",
-        "/preferences" => "Settings",
+        "/preferences" => "Preferences",
         "/movies/import" => "Library import",
         "/movies/config" => "Movies settings",
         "/tv/import" => "TV import",

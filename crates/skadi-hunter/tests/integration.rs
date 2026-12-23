@@ -1827,6 +1827,180 @@ async fn new_grain_no_suitable_release_launches_no_workflow() {
     runner.shutdown().await.unwrap();
 }
 
+/// An indexer that answers every search with nothing, and counts the searches
+/// (SKADI-T-0832).
+struct CountingEmptyIndexer {
+    id: IndexerId,
+    searches: Arc<std::sync::atomic::AtomicUsize>,
+}
+#[async_trait]
+impl Indexer for CountingEmptyIndexer {
+    fn id(&self) -> IndexerId {
+        self.id
+    }
+    fn protocol(&self) -> Protocol {
+        Protocol::Torrent
+    }
+    fn supports(&self, _kind: MediaKind) -> bool {
+        true
+    }
+    async fn test(&self) -> SkadiResult<()> {
+        Ok(())
+    }
+    async fn capabilities(&self) -> SkadiResult<IndexerCaps> {
+        Ok(IndexerCaps {
+            supports_rss: true,
+            supports_search: true,
+            id_params: std::collections::BTreeSet::new(),
+            supports_aggregate_ids: false,
+            text_search: TextSearch::Raw,
+            categories: vec![],
+        })
+    }
+    async fn search(&self, _q: &dyn SearchQuery) -> SkadiResult<Vec<Release>> {
+        self.searches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(vec![])
+    }
+}
+
+/// A status sink with no row for a season-pack ref, like the TV domain's
+/// (SKADI-T-0590): writes to `season-…` refs are dropped.
+#[derive(Default)]
+struct NoPackRowSink(InMemoryStatusSink);
+#[async_trait]
+impl skadi_hunter::StatusSink for NoPackRowSink {
+    async fn set_status(&self, a: &AcquirableRef, s: AcquisitionStatus) -> SkadiResult<()> {
+        if a.0.starts_with("season-") {
+            return Ok(());
+        }
+        self.0.set_status(a, s).await
+    }
+    async fn get_status(&self, a: &AcquirableRef) -> SkadiResult<Option<AcquisitionStatus>> {
+        if a.0.starts_with("season-") {
+            return Ok(None);
+        }
+        self.0.get_status(a).await
+    }
+}
+
+/// SKADI-T-0832: an upgrade and a season pack keep no `Failed` row, so
+/// nothing held them back and every sweep searched them again. After a search
+/// that finds nothing they rest; the next sweep skips them; a search a person
+/// starts still runs at once; a changed item ends the rest.
+#[tokio::test]
+#[serial_test::serial(hunter_registry)]
+async fn an_upgrade_and_a_season_pack_rest_after_nothing_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let skadi_url = format!("sqlite://{}", dir.path().join("skadi.db").display());
+    let store = skadi_store::Store::connect(&skadi_url).unwrap();
+    store.run_migrations().await.unwrap();
+
+    let defs = default_definitions();
+    let any_q = defs[0].id;
+    let profile = QualityProfile {
+        id: ProfileId::new(),
+        name: "rest".into(),
+        allowed: vec![any_q],
+        cutoff: any_q,
+        upgrade_allowed: true,
+        formats: vec![],
+        min_format_score: 0,
+    };
+    let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let services = Arc::new(HunterServices {
+        kind: skadi_core::MediaKind::Series,
+        store,
+        status: Arc::new(NoPackRowSink::default()),
+        indexers: vec![Arc::new(CountingEmptyIndexer {
+            id: IndexerId::new(),
+            searches: searches.clone(),
+        })],
+        downloaders: vec![],
+        importer: Arc::new(DefaultImporter::new(PlaceInDir::new(
+            dir.path().to_path_buf(),
+        ))) as Arc<dyn Importer>,
+        importer_factory: None,
+        notifiers: vec![],
+        scoring: ScoringConfig {
+            definitions: defs,
+            profile: profile.clone(),
+            formats: vec![],
+            min_seeders: 0,
+            audiobook: None,
+        },
+    });
+    reset_services();
+    set_services(services);
+    let target = cloacina_target_for(&skadi_url).unwrap();
+    let runner = build_runner_for(&target).await.unwrap();
+
+    let spec = |season: u16, episode: Option<u16>| SearchSpec {
+        original_language: None,
+        trigger: Default::default(),
+        kind: MediaKind::Series,
+        titles: vec!["Rest Show".into()],
+        year: Some(2020),
+        external_ids: ExternalIds::default(),
+        categories: vec![Category(5000)],
+        tv: Some(skadi_hunter::TvScope {
+            season,
+            episode,
+            absolute: None,
+            air_date: None,
+        }),
+        series: None,
+        tags: None,
+    };
+    let upgrade = AcquireSeed {
+        acquirable: AcquirableRef("ep-rest-upgrade".into()),
+        request: spec(1, Some(1)),
+        profile: profile.id,
+        current_quality: Some(any_q),
+        current_format_score: Some(0),
+        current_unplayable: false,
+    };
+    let pack = AcquireSeed {
+        acquirable: AcquirableRef("season-rest-2".into()),
+        request: spec(2, None),
+        profile: profile.id,
+        current_quality: None,
+        current_format_score: None,
+        current_unplayable: false,
+    };
+    let n = || searches.load(std::sync::atomic::Ordering::SeqCst);
+
+    // First sweep: both search, find nothing.
+    sweep_once(&runner, &StubQuery(vec![upgrade.clone(), pack.clone()]), 2)
+        .await
+        .unwrap();
+    assert_eq!(n(), 2, "both searched once");
+    assert!(upgrade.resting(Utc::now()) && pack.resting(Utc::now()));
+
+    // Second sweep: both rest, nothing is searched.
+    sweep_once(&runner, &StubQuery(vec![upgrade.clone(), pack.clone()]), 2)
+        .await
+        .unwrap();
+    assert_eq!(n(), 2, "a resting item is not searched by the sweep");
+
+    // A search a person starts runs at once.
+    start_acquire_2(&runner, upgrade.clone()).await.unwrap();
+    assert_eq!(n(), 3, "a manual search ignores the rest");
+
+    // The held quality changed (an import happened): the rest ends.
+    let mut changed = upgrade.clone();
+    changed.current_format_score = Some(10);
+    assert!(!changed.resting(Utc::now()));
+    sweep_once(&runner, &StubQuery(vec![changed]), 2)
+        .await
+        .unwrap();
+    assert_eq!(n(), 4, "a changed item is searched again");
+
+    skadi_hunter::rest::search_rest().clear("ep-rest-upgrade");
+    skadi_hunter::rest::search_rest().clear("season-rest-2");
+    runner.shutdown().await.unwrap();
+}
+
 /// A downloader whose `add` always fails — the chosen release can't be snatched.
 struct AddFailsDownloader {
     id: DownloaderId,

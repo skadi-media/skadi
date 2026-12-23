@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 ### Added
 - Web: Home is the page to pick up what you left off (SKADI-T-0815). It shows Continue watching, Next episode and New this week, from your own progress on the server, so a play on the phone shows in the browser. A card has "Mark watched" and "Remove from Home". An admin has one status line above the shelves; it opens the Overview, which is now a page under Activity (`/overview`).
 - The server keeps playback progress for each household member: where they are in a film or an episode, and whether they finished it. A client reports with `PUT /api/v1/progress/{key}`, reads the member's list with `GET /api/v1/progress`, and takes an item off Home with `DELETE /api/v1/progress/{key}`. Of two reports for one item the later play is kept. Every role may use the routes, for its own progress only; a server with no members keeps one shared list; deleting a member deletes their progress. This adds the table `playback_progress` (a migration runs at start). No client reports yet (SKADI-T-0813).

@@ -59,6 +59,16 @@ pub struct IndexerHealth {
     /// Fetches that hit a challenge nothing could solve — the solver was
     /// unconfigured, unreachable, or failed.
     pub unsolved_count: u64,
+    /// Fetches that carried a kept clearance and were not challenged
+    /// (SKADI-T-0833).
+    #[serde(default)]
+    pub kept_count: u64,
+    /// How the last challenge-fronted fetch went (SKADI-T-0833): `kept
+    /// clearance`, `new solve`, `solved by another search`, or `not solved:
+    /// <why>`.
+    pub last_challenge: Option<String>,
+    /// When [`last_challenge`](Self::last_challenge) was recorded.
+    pub last_challenge_at: Option<DateTime<Utc>>,
 }
 
 impl IndexerHealth {
@@ -95,6 +105,9 @@ pub enum SolvePath {
     Solved,
     /// A challenge was returned and nothing solved it.
     Unsolved,
+    /// The request carried a kept clearance and was not challenged
+    /// (SKADI-T-0833).
+    Kept,
 }
 
 /// One indexer's health, tagged with its id (the `/indexers/health` row).
@@ -187,7 +200,18 @@ impl IndexerHealthRegistry {
                 SolvePath::Direct => h.direct_count += 1,
                 SolvePath::Solved => h.solved_count += 1,
                 SolvePath::Unsolved => h.unsolved_count += 1,
+                SolvePath::Kept => h.kept_count += 1,
             }
+        }
+    }
+
+    /// Record how a challenge-fronted fetch went (SKADI-T-0833), for the
+    /// search trace and `/indexers/health`.
+    pub fn record_challenge(&self, id: IndexerId, outcome: impl Into<String>) {
+        if let Ok(mut m) = self.by_id.write() {
+            let h = m.entry(id).or_default();
+            h.last_challenge = Some(outcome.into());
+            h.last_challenge_at = Some(Utc::now());
         }
     }
 
@@ -250,11 +274,23 @@ impl HealthTracked {
         match &r {
             Ok(_) => {
                 indexer_health().record_success(id);
+                crate::pacing::indexer_pacing().record_success(id);
                 tracing::debug!(indexer = %id, op, latency_ms, count = count.unwrap_or(0), "indexer call ok");
             }
             Err(e) => {
                 indexer_health().record_failure(id, e.to_string());
                 tracing::warn!(indexer = %id, op, latency_ms, error = %e, "indexer call failed");
+                // Back off after a 429 or repeated failures (SKADI-T-0831).
+                if let Some(rest) =
+                    crate::pacing::indexer_pacing().record_failure(id, &e.to_string(), Utc::now())
+                {
+                    tracing::warn!(
+                        indexer = %id,
+                        until = %rest.until,
+                        reason = rest.reason.as_str(),
+                        "indexer resting"
+                    );
+                }
             }
         }
         r
@@ -306,12 +342,19 @@ impl Indexer for HealthTracked {
         self.inner.capabilities().await
     }
     async fn search(&self, query: &dyn SearchQuery) -> Result<Vec<Release>> {
+        // Keep the indexer's minimum gap (SKADI-T-0831), before the clock starts.
+        crate::pacing::indexer_pacing()
+            .wait_turn(self.inner.id())
+            .await;
         let start = std::time::Instant::now();
         let r = self.inner.search(query).await;
         let count = r.as_ref().ok().map(Vec::len);
         self.finish("search", start, count, r)
     }
     async fn rss(&self) -> Result<Vec<Release>> {
+        crate::pacing::indexer_pacing()
+            .wait_turn(self.inner.id())
+            .await;
         let start = std::time::Instant::now();
         let r = self.inner.rss().await;
         let count = r.as_ref().ok().map(Vec::len);

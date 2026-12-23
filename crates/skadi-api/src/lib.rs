@@ -41,6 +41,7 @@ pub mod new_imports;
 pub mod openapi;
 pub mod pair;
 pub mod posters;
+pub mod progress;
 pub mod providers;
 pub mod quality;
 pub mod ranged;

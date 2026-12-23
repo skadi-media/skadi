@@ -633,6 +633,22 @@ pub fn path_allowed(role: Role, method: &axum::http::Method, path: &str) -> bool
     if method == axum::http::Method::POST && is_stream_end(path) {
         return true;
     }
+    // Your own playback progress (SKADI-T-0813): report where you are, and
+    // take an item off your Home. Every role, kids included: the handlers
+    // act on the caller's own rows only. A PUT and a DELETE, so named before
+    // the read-only rule; the list is with the reads below.
+    if (method == axum::http::Method::PUT || method == axum::http::Method::DELETE)
+        && matches!(
+            path.trim_matches('/')
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .as_slice(),
+            ["progress", _]
+        )
+    {
+        return true;
+    }
     // A contributor's extra surface (SKADI-T-0625): add a thing, and ask skadi
     // to find it. Named before the read-only rule because both are POSTs.
     if role.can_contribute() {
@@ -720,6 +736,8 @@ pub fn path_allowed(role: Role, method: &axum::http::Method, path: &str) -> bool
         // What is new in the library (SKADI-T-0744). Every role: the handler
         // filters each row by the member's policy, like `/movies`.
         ["new-imports"] | ["new-imports", "count"] => true,
+        // The caller's own playback progress (SKADI-T-0813).
+        ["progress"] => true,
         // Which media kinds exist and are enabled. Not sensitive, and the
         // sidebar builds its library links from it — so gating this to the
         // admin meant a read-only member saw **no Movies, TV or Audiobooks
@@ -1036,6 +1054,8 @@ async fn delete_member(
         )));
     }
     store(&state)?.delete_setting(MEMBERS_KIND, &id).await?;
+    // A member's playback progress goes with the member (SKADI-A-0006).
+    skadi_store::PlaybackProgressRepo::delete_progress_for(store(&state)?, &id).await?;
     state.refresh_members().await;
     Ok(StatusCode::NO_CONTENT)
 }

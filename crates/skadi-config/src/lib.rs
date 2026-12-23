@@ -157,6 +157,15 @@ pub const REGISTRY: &[ConfigKeySpec] = &[
         default: "2",
         tier: Tier::Tier1,
     },
+    // How long one FlareSolverr solve may take, in seconds (SKADI-T-0833). The
+    // solver gets all of it for the challenge; at least 30. Live, a solve
+    // through the VPN took over three minutes and succeeded.
+    ConfigKeySpec {
+        key: "flaresolverr_timeout_secs",
+        kind: ValueKind::U64,
+        default: "180",
+        tier: Tier::Tier1,
+    },
     // HTTP proxy for native cardigann tracker requests (SKADI-I-0036). In the
     // deploy stack this points at gluetun's HTTP proxy so indexer searches egress
     // via the VPN — the same exit IP FlareSolverr solves from, keeping
@@ -326,6 +335,14 @@ pub const REGISTRY: &[ConfigKeySpec] = &[
         key: "indexer_breaker_cooldown_secs",
         kind: ValueKind::U64,
         default: "300",
+        tier: Tier::Tier1,
+    },
+    // Seconds between two requests to one indexer (SKADI-T-0831), unless the
+    // indexer sets its own `min_gap_secs`. `0` turns the gap off.
+    ConfigKeySpec {
+        key: "indexer_min_gap_secs",
+        kind: ValueKind::U64,
+        default: "2",
         tier: Tier::Tier1,
     },
     // The single library root (SKADI-T-0302). skadi owns the layout under this one
@@ -975,8 +992,16 @@ pub const HELP: &[(&str, &str)] = &[
         "The fewest seeders a torrent release can have and still be grabbed. 0 turns the filter off.",
     ),
     (
+        "indexer_min_gap_secs",
+        "Seconds between two searches of one indexer, unless the indexer sets its own min_gap_secs. 0 turns the gap off. After HTTP 429 or three failures in a row an indexer also rests for a while.",
+    ),
+    (
         "flaresolverr_url",
         "The URL of FlareSolverr, for trackers behind CloudFlare. Empty means no FlareSolverr.",
+    ),
+    (
+        "flaresolverr_timeout_secs",
+        "How long one FlareSolverr solve may take, in seconds (at least 30). Its cookies are then kept for that tracker until they expire or the tracker asks again.",
     ),
     (
         "cardigann_proxy_url",

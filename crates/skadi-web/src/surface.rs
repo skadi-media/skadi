@@ -48,6 +48,19 @@ pub fn allowed(role: Role, method: &str, path: &str) -> bool {
     if path == "/auth/logout" || path == "/auth/password" {
         return true;
     }
+    // Your own playback progress (SKADI-T-0813): every role.
+    if (method == "PUT" || method == "DELETE")
+        && matches!(
+            path.trim_matches('/')
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .as_slice(),
+            ["progress", _]
+        )
+    {
+        return true;
+    }
     let seg: Vec<&str> = path
         .trim_matches('/')
         .split('/')
@@ -114,6 +127,7 @@ pub fn allowed(role: Role, method: &str, path: &str) -> bool {
         ["books", _, "files", _, "audio"] | ["books", _, "files", _, "chapters"] => true,
         ["library", "genres"] => true,
         ["new-imports"] | ["new-imports", "count"] => true,
+        ["progress"] => true,
         ["domains"] => true,
         ["events"] => true,
         ["edition-kinds"] => true,

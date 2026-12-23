@@ -212,6 +212,27 @@ it down — use the GUI if that happens. Containers with
 solver is down: check `flaresolverr` in `docker compose ps`; autoheal restarts
 it when its healthcheck fails, the vpn-watchdog restarts it with gluetun.
 
+**How FlareSolverr is used.** A solve may take `flaresolverr_timeout_secs`
+(default 180 s; through the VPN one took over three minutes). Its cookies and
+browser user agent are kept for that tracker and sent on later requests until
+the cookies expire or the tracker challenges again, which starts one new
+solve. Only one solve runs per tracker; other searches of it wait for that
+solve. A solve that outlasts a search (the hunter gives one indexer 90 s) still
+finishes, and the next search uses its clearance. The search trace says per
+indexer `kept clearance`, `new solve (N s)`, `solved by another search` or
+`not solved: <why>`.
+
+**An indexer is resting.** Skadi waits at least 2 s between two searches of
+one indexer (config `indexer_min_gap_secs`, or `min_gap_secs` in the indexer's
+own settings). After an HTTP 429 the indexer rests for the tracker's
+`Retry-After`, or 1, 2, 4 … minutes (at most an hour) without one; after three
+failures in a row (403, TLS errors, timeouts) it rests 5, 15, 45 minutes and
+so on, at most 6 h. A success ends the back-off. A resting indexer is not
+searched; the search trace lists it as `resting until … (rate limited)` or
+`(failing)`, and `GET /api/v1/indexers/health` shows `resting_until`,
+`rest_reason` and `rest_error`. The rest is stored, so a restart does not end
+it.
+
 **How often an item is searched.** After a search finds nothing suitable, an
 item waits 6 h, then 12 h, 24 h, and 72 h after each further miss before the
 sweep searches it again. An upgrade search and a season-pack search wait on the

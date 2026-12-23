@@ -1,6 +1,12 @@
 # role	method	path	verdict — generated from household::path_allowed
 # (SKADI-T-0642). Regenerate: see crates/skadi-api/tests/role_surface.rs.
 admin	GET	/me	allow
+admin	GET	/progress	allow
+admin	PUT	/progress/movie:m1:e1	allow
+admin	DELETE	/progress/movie:m1:e1	allow
+admin	POST	/progress/movie:m1:e1	allow
+admin	PUT	/progress	allow
+admin	PUT	/progress/movie:m1:e1/x	allow
 admin	GET	/health	allow
 admin	GET	/health/ready	allow
 admin	GET	/health/checks	allow
@@ -94,6 +100,12 @@ admin	POST	/uploads/u1/complete	allow
 admin	DELETE	/uploads/u1	allow
 admin	GET	/uploads/u1	allow
 member	GET	/me	allow
+member	GET	/progress	allow
+member	PUT	/progress/movie:m1:e1	allow
+member	DELETE	/progress/movie:m1:e1	allow
+member	POST	/progress/movie:m1:e1	deny
+member	PUT	/progress	deny
+member	PUT	/progress/movie:m1:e1/x	deny
 member	GET	/health	allow
 member	GET	/health/ready	allow
 member	GET	/health/checks	deny
@@ -187,6 +199,12 @@ member	POST	/uploads/u1/complete	deny
 member	DELETE	/uploads/u1	deny
 member	GET	/uploads/u1	deny
 contributor	GET	/me	allow
+contributor	GET	/progress	allow
+contributor	PUT	/progress/movie:m1:e1	allow
+contributor	DELETE	/progress/movie:m1:e1	allow
+contributor	POST	/progress/movie:m1:e1	deny
+contributor	PUT	/progress	deny
+contributor	PUT	/progress/movie:m1:e1/x	deny
 contributor	GET	/health	allow
 contributor	GET	/health/ready	allow
 contributor	GET	/health/checks	deny
@@ -280,6 +298,12 @@ contributor	POST	/uploads/u1/complete	allow
 contributor	DELETE	/uploads/u1	allow
 contributor	GET	/uploads/u1	allow
 kid	GET	/me	allow
+kid	GET	/progress	allow
+kid	PUT	/progress/movie:m1:e1	allow
+kid	DELETE	/progress/movie:m1:e1	allow
+kid	POST	/progress/movie:m1:e1	deny
+kid	PUT	/progress	deny
+kid	PUT	/progress/movie:m1:e1/x	deny
 kid	GET	/health	allow
 kid	GET	/health/ready	allow
 kid	GET	/health/checks	deny

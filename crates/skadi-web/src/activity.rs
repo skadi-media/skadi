@@ -168,6 +168,22 @@ pub fn detail_facts(detail: &str) -> Vec<DetailFact> {
             .join(" · ");
         push("skipped", joined, false);
     }
+    // How each challenge-fronted indexer went (SKADI-T-0833); a challenge
+    // nothing solved is worth a look.
+    if let Some(challenges) = v.get("challenges").and_then(|a| a.as_array()) {
+        let mut unsolved = false;
+        let joined = challenges
+            .iter()
+            .filter_map(|c| {
+                let name = c.get("indexer")?.as_str()?;
+                let outcome = c.get("outcome")?.as_str()?;
+                unsolved |= outcome.starts_with("not solved");
+                Some(format!("{name}: {outcome}"))
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        push("challenges", joined, unsolved);
+    }
 
     // --- decision tally payload ---
     if let Some(n) = v.get("considered").and_then(serde_json::Value::as_u64) {

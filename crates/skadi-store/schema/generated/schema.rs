@@ -317,3 +317,26 @@ diesel::table! {
         unmonitored -> Bool,
     }
 }
+
+diesel::table! {
+    use diesel::sql_types::{BigInt, Bool, Integer, Nullable, Text};
+    use diesel_dualdb::sql_types::Timestamp;
+
+    playback_progress (member_id, item_key) {
+        member_id -> Text,
+        item_key -> Text,
+        kind -> Text,
+        parent_id -> Text,
+        item_id -> Text,
+        position_ms -> BigInt,
+        duration_ms -> BigInt,
+        finished -> Bool,
+        hidden -> Bool,
+        played_at -> Timestamp,
+        title -> Text,
+        subtitle -> Nullable<Text>,
+        poster_url -> Nullable<Text>,
+        season -> Nullable<Integer>,
+        number -> Nullable<Integer>,
+    }
+}

@@ -28,6 +28,7 @@ pub mod live_poll;
 pub mod loading;
 pub mod movies;
 pub mod new_imports;
+pub mod progress;
 pub mod search;
 pub mod tv;
 pub mod tv_import;

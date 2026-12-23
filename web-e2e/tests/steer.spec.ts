@@ -37,6 +37,6 @@ test("steer-it: add → search → grab → import → dashboard", async ({
   }).toPass({ timeout: 90_000 }); // the first import on a cold harness takes ~45 s (SKADI-T-0722)
 
   // --- the Overview renders ---
-  await steps.sidebarLink(page, "Overview").click();
+  await page.goto("/overview");
   await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
 });

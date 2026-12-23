@@ -1,4 +1,5 @@
-//! Home system dashboard (SKADI-T-0072).
+//! The Overview: the system dashboard (SKADI-T-0072). It was Home; Home is
+//! the resume page now and this is `/overview`, under Activity (SKADI-T-0815).
 //!
 //! An at-a-glance view grouped into **System / Health / Operational / Domains**
 //! sections. Wires the metrics that are cheap today — daemon version
@@ -193,6 +194,22 @@ fn domain_title(kind: &str, name: &str) -> String {
         "audiobook" => "Audiobooks".into(),
         "series" => "Television".into(),
         _ => name.to_string(),
+    }
+}
+
+/// `/overview`: the dashboard under the Activity strip, for the admin
+/// (SKADI-T-0815). A role that is not known yet gets the page, as it gets
+/// the strip: the admin-only panels wait for the role.
+#[component]
+pub fn OverviewPage() -> impl IntoView {
+    let role = use_context::<crate::subnav::RoleCtx>().map(|r| r.0);
+    move || match role.and_then(|r| r.get()).as_deref() {
+        Some("admin") | None => view! {
+            <crate::subnav::SubNav/>
+            <Dashboard/>
+        }
+        .into_any(),
+        Some(_) => view! { <Empty message="The Overview is for admins."/> }.into_any(),
     }
 }
 

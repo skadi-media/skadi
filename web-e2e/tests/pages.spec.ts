@@ -144,7 +144,7 @@ test("Library details: the library check shows its runs, the files waiting, and 
 test("the overview shows a failing check as a warning", async ({ page, request }) => {
   // The harness runs no download worker, so the worker check fails.
   await steps.givenHealthChecksRun(request);
-  await steps.whenOpens(page, "/");
+  await steps.whenOpens(page, "/overview");
   await steps.thenHealthBadge(page, "worker", "bad");
 });
 

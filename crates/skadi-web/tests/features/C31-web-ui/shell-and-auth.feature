@@ -8,7 +8,7 @@ Feature: C31 app shell, navigation and token injection
   Scenario: the shell loads and the sidebar lists the enabled domains only
     Given the harness daemon with the movies domain enabled
     When the operator opens "/"
-    Then the sidebar shows a link "Overview"
+    Then the sidebar shows a link "Home"
     And the sidebar shows a link "Movies"
     And the sidebar does not show a link "Television"
 
@@ -22,7 +22,7 @@ Feature: C31 app shell, navigation and token injection
   Scenario: an unknown client-side route renders the shell, not a daemon 404
     Given the harness daemon with the movies domain enabled
     When the operator opens "/no/such/page"
-    Then the sidebar shows a link "Overview"
+    Then the sidebar shows a link "Home"
 
   @C31 @passing @SKADI-T-0474
   Scenario: an expired or rotated token is surfaced as a re-authenticate prompt

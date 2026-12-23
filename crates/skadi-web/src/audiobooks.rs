@@ -1088,6 +1088,9 @@ fn cover_tile_in(b: api::Book, sel: Option<Selection>) -> AnyView {
     };
     let space_href = href.clone();
     let click_href = href.clone();
+    // On the way back from its page, this tile's poster is the one the
+    // page's poster shrinks into (SKADI-T-0826).
+    let last_opened = crate::library_url::is_last_opened(&href);
     let base = if b.monitored {
         "poster-tile book"
     } else {
@@ -1142,7 +1145,7 @@ fn cover_tile_in(b: api::Book, sel: Option<Selection>) -> AnyView {
                 }
             }
         >
-            <div class="poster-img book-cover">
+            <div class="poster-img book-cover" class:vt-poster=last_opened>
                 <PosterImg src=cover_src fallback=cover_fallback alt=title.clone()/>
                 {check}
                 {(status != "owned")
@@ -1460,7 +1463,15 @@ pub fn AudiobookDiscoverPage() -> impl IntoView {
 #[component]
 pub fn BookDetailPage() -> impl IntoView {
     let params = use_params_map();
-    let book = RwSignal::new(None::<api::Book>);
+    // The book as the kept list has it, so the page is drawn at once and its
+    // cover is there for the tile's cover to grow into (SKADI-T-0826). The
+    // poll below then reads the book itself.
+    let kept = params.get_untracked().get("id").and_then(|id| {
+        crate::library_store::books()?
+            .into_iter()
+            .find(|b| b.id == id)
+    });
+    let book = RwSignal::new(kept);
     // The tab on show, kept outside the body: the body is rebuilt when the
     // book changes (SKADI-T-0821).
     let tab = crate::detail::tab_state();
@@ -1576,7 +1587,7 @@ pub fn BookDetailPage() -> impl IntoView {
 
     let body = move || {
         let Some(b) = book.get() else {
-            return view! { <Loading/> }.into_any();
+            return view! { <crate::detail::DetailSkeleton/> }.into_any();
         };
         // Each control only for a role that may make its call, read in the
         // reactive body (SKADI-T-0639), as on the movie page.

@@ -209,6 +209,46 @@ thread_local! {
     /// while that detail page is the page on screen.
     static OPENED_FROM: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
+    /// The detail path the last tile opened: on the way back, that tile's
+    /// poster is the one the detail page's poster shrinks into
+    /// (SKADI-T-0826).
+    static LAST_DETAIL: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The class of the one poster that takes part in the page change: its
+/// `view-transition-name` is the detail page's poster's.
+pub const POSTER_CLASS: &str = "vt-poster";
+
+/// Whether the tile to `detail_path` is the one last opened. Its poster
+/// then takes [`POSTER_CLASS`] when the wall is drawn again, so Back shrinks
+/// the detail page's poster into it.
+#[must_use]
+pub fn is_last_opened(detail_path: &str) -> bool {
+    LAST_DETAIL.with(|l| l.borrow().as_deref() == Some(detail_path))
+}
+
+/// Give [`POSTER_CLASS`] to the poster of the tile that was pressed, and to
+/// no other: two elements with one `view-transition-name` stop the
+/// transition.
+fn mark_poster(ev: &web_sys::MouseEvent, detail_path: &str) {
+    LAST_DETAIL.with(|l| *l.borrow_mut() = Some(detail_path.to_string()));
+    if let Ok(marked) = document().query_selector_all(&format!(".{POSTER_CLASS}")) {
+        for i in 0..marked.length() {
+            if let Some(el) = marked
+                .item(i)
+                .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
+            {
+                let _ = el.class_list().remove_1(POSTER_CLASS);
+            }
+        }
+    }
+    if let Some(poster) = ev
+        .current_target()
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        .and_then(|tile| tile.query_selector(".poster-img").ok().flatten())
+    {
+        let _ = poster.class_list().add_1(POSTER_CLASS);
+    }
 }
 
 /// Note each Back / Forward. Call once, before the router mounts, so this
@@ -315,6 +355,7 @@ pub fn mark_opened_from_wall(ev: &web_sys::MouseEvent, detail_path: &str) {
         return;
     }
     OPENED_FROM.with(|o| *o.borrow_mut() = Some((here(), detail_path.to_string())));
+    mark_poster(ev, detail_path);
 }
 
 /// The page changed to `path`. A page that is not the detail page a tile

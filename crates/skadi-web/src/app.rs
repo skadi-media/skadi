@@ -170,7 +170,12 @@ fn Shell() -> impl IntoView {
     view! {
         <Router>
             <AppFrame>
-                <Routes fallback=|| view! { <p>"Not found"</p> }>
+                // `transition`: the router changes the page inside a view
+                // transition, so a page change cross-fades and a tile's
+                // poster grows into the poster of its page (SKADI-T-0826).
+                // A browser with no view transitions changes the page as
+                // before.
+                <Routes transition=true fallback=|| view! { <p>"Not found"</p> }>
                     <Route path=path!("/") view=Dashboard/>
                     <Route path=path!("/add") view=AddPage/>
                     <Route path=path!("/setup") view=crate::setup::SetupPage/>

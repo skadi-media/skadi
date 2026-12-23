@@ -60,6 +60,22 @@ pub struct AcquireSeed {
 }
 
 impl AcquireSeed {
+    /// Whether the sweep should leave this seed alone for now: it found
+    /// nothing last time and rests in [`crate::rest`] (SKADI-T-0832).
+    #[must_use]
+    pub fn resting(&self, now: chrono::DateTime<Utc>) -> bool {
+        let fingerprint = crate::rest::fingerprint(
+            &self.request,
+            self.profile,
+            self.current_quality,
+            self.current_format_score,
+            self.current_unplayable,
+        );
+        crate::rest::search_rest()
+            .resting_until(&self.acquirable.0, fingerprint, now)
+            .is_some()
+    }
+
     /// Build the run's initial Cloacina context from this seed, stamped with
     /// the tracker `run_id` it was launched under (SKADI-T-0388 ownership).
     pub fn into_context(self, run_id: Option<String>) -> Result<Context<serde_json::Value>> {
@@ -190,12 +206,25 @@ fn reattached_message(job: &skadi_store::DownloadJob) -> String {
     )
 }
 
-async fn prepare_acquire(seed: AcquireSeed) -> Result<Prepared> {
+async fn prepare_acquire(seed: AcquireSeed, swept: bool) -> Result<Prepared> {
     let acquirable_ref = seed.acquirable.0.clone();
     let kind = seed.request.kind;
     let run_id = uuid::Uuid::new_v4().to_string();
+    // A swept run also waits out a run of the same season: a season pack and
+    // an episode of that season do not search at the same time (SKADI-T-0832).
+    // A run a person starts is not held back.
+    let group = if swept {
+        seed.request.season_group()
+    } else {
+        None
+    };
     // Claim the in-flight slot; bail (not an error) if a run already holds it.
-    if !crate::tracker::tracker().try_start(run_id.clone(), kind, acquirable_ref.clone()) {
+    if !crate::tracker::tracker().try_start_grouped(
+        run_id.clone(),
+        kind,
+        acquirable_ref.clone(),
+        group,
+    ) {
         tracing::info!(acquirable = %acquirable_ref, "acquire already in flight; skipping duplicate");
         return Ok(Prepared::Early(AcquireOutcome::AlreadyInFlight));
     }
@@ -359,19 +388,84 @@ async fn prepare_acquire(seed: AcquireSeed) -> Result<Prepared> {
 /// and tests want the workflow's result. A sweep lane must not use this: the
 /// wait spans the whole download (see [`start_acquire_detached`]).
 pub async fn start_acquire(runner: &DefaultRunner, seed: AcquireSeed) -> Result<AcquireOutcome> {
-    let (ctx, acquirable_ref) = match prepare_acquire(seed).await? {
+    start_acquire_with(runner, seed, false).await
+}
+
+/// [`start_acquire`] for a sweep: `swept` adds the season-group guard.
+async fn start_acquire_with(
+    runner: &DefaultRunner,
+    seed: AcquireSeed,
+    swept: bool,
+) -> Result<AcquireOutcome> {
+    let (ctx, acquirable_ref) = match prepare_acquire(seed, swept).await? {
         Prepared::Early(outcome) => return Ok(outcome),
         Prepared::Ready {
             ctx,
             acquirable_ref,
         } => (ctx, acquirable_ref),
     };
-    let result = runner
-        .execute("acquire_release", ctx)
-        .await
-        .map_err(|e| AppError::Internal(format!("acquire_release workflow execute: {e}")));
+    let result = run_to_end(runner, ctx).await;
     crate::tracker::tracker().finish(&acquirable_ref);
     result.map(AcquireOutcome::Started)
+}
+
+/// How often [`run_to_end`] reads the workflow's status: every half second at
+/// first, as `execute` did, doubling to at most every 10 s, so a download that
+/// takes hours costs one read per 10 s, not two per second.
+const RUN_STATUS_POLL_FIRST: Duration = Duration::from_millis(500);
+const RUN_STATUS_POLL_MAX: Duration = Duration::from_secs(10);
+/// The longest [`run_to_end`] waits: past the monitor's whole retry budget
+/// (2400 × 30 s = 20 h), with room for snatch and import. A workflow that is
+/// still not over by then is left to Cloacina and the slot is freed, as the
+/// one-hour cap did before.
+const RUN_MAX_WAIT: Duration = Duration::from_secs(
+    crate::steps::MONITOR_RETRY_ATTEMPTS as u64 * crate::steps::MONITOR_RETRY_DELAY_SECS + 4 * 3600,
+);
+
+/// Start the `acquire_release` workflow and wait for it to end, **however
+/// long it takes** (SKADI-T-0832).
+///
+/// `DefaultRunner::execute` gives up after the runner's workflow timeout
+/// (one hour by default) while the workflow goes on: the download monitor
+/// polls for up to 20 hours. The caller then released the in-flight slot, the
+/// next sweep started a second run for the same item, and the first run's
+/// every monitor poll logged "another run for this acquirable is already in
+/// flight" (239 times in 2 hours live).
+async fn run_to_end(
+    runner: &DefaultRunner,
+    ctx: Context<serde_json::Value>,
+) -> Result<WorkflowExecutionResult> {
+    let execution = runner
+        .execute_async("acquire_release", ctx)
+        .await
+        .map_err(|e| AppError::Internal(format!("acquire_release workflow execute: {e}")))?;
+    let mut poll = RUN_STATUS_POLL_FIRST;
+    let started = std::time::Instant::now();
+    loop {
+        if started.elapsed() > RUN_MAX_WAIT {
+            tracing::warn!(
+                execution = %execution.execution_id,
+                hours = RUN_MAX_WAIT.as_secs() / 3600,
+                "acquire_release still running past the longest wait; freeing its slot"
+            );
+            return Err(AppError::Internal(format!(
+                "acquire_release workflow still running after {} h",
+                RUN_MAX_WAIT.as_secs() / 3600
+            )));
+        }
+        match execution.get_status().await {
+            Ok(status) if status.is_terminal() => break,
+            Ok(_) => {}
+            // A status read can fail on a busy database; try again next poll.
+            Err(e) => tracing::debug!(error = %e, "acquire_release status read failed"),
+        }
+        tokio::time::sleep(poll).await;
+        poll = (poll * 2).min(RUN_STATUS_POLL_MAX);
+    }
+    runner
+        .get_execution_result(execution.execution_id)
+        .await
+        .map_err(|e| AppError::Internal(format!("acquire_release workflow result: {e}")))
 }
 
 /// Start one acquire run and hand it off (SKADI-T-0595): search and decide run
@@ -388,7 +482,7 @@ pub async fn start_acquire_detached(
     runner: Arc<DefaultRunner>,
     seed: AcquireSeed,
 ) -> Result<AcquireOutcome> {
-    let (ctx, acquirable_ref) = match prepare_acquire(seed).await? {
+    let (ctx, acquirable_ref) = match prepare_acquire(seed, true).await? {
         Prepared::Early(outcome) => return Ok(outcome),
         Prepared::Ready {
             ctx,
@@ -401,7 +495,7 @@ pub async fn start_acquire_detached(
         // task on shutdown — otherwise the acquirable reads "already in flight"
         // and the release title stays claimed until the next restart.
         let _guard = FinishOnDrop(acquirable_ref.clone());
-        match runner.execute("acquire_release", ctx).await {
+        match run_to_end(&runner, ctx).await {
             Ok(res) => {
                 if !matches!(res.status, cloacina::WorkflowStatus::Completed) {
                     tracing::warn!(
@@ -459,10 +553,7 @@ pub async fn start_grab(
     };
     // Manual grab begins past search/decide (`chosen` is pre-set), so it launches
     // the per-release workflow directly (SKADI-T-0042).
-    let result = runner
-        .execute("acquire_release", ctx)
-        .await
-        .map_err(|e| AppError::Internal(format!("grab workflow execute: {e}")));
+    let result = run_to_end(runner, ctx).await;
     crate::tracker::tracker().finish(&acquirable_ref);
     result
 }
@@ -510,7 +601,10 @@ pub async fn sweep_once(
     query: &dyn WantedQuery,
     max_concurrent: usize,
 ) -> Result<usize> {
-    sweep_with(query, max_concurrent, |seed| start_acquire(runner, seed)).await
+    sweep_with(query, max_concurrent, |seed| {
+        start_acquire_with(runner, seed, true)
+    })
+    .await
 }
 
 /// [`sweep_once`] with detached launches (SKADI-T-0595): the lanes bound the
@@ -562,9 +656,13 @@ where
     // also guards concurrent/cross-tick duplicates via the in-flight tracker,
     // but this drops obvious in-tick duplicates before we even launch.
     let mut seen = HashSet::new();
+    let now = Utc::now();
     let unique: Vec<AcquireSeed> = seeds
         .into_iter()
         .filter(|s| seen.insert(s.acquirable.0.clone()))
+        // An upgrade or a season pack that found nothing rests in memory
+        // (SKADI-T-0832); their status keeps no `retry_at` for `wanted()`.
+        .filter(|s| !s.resting(now))
         .collect();
 
     // Launch runs bounded-concurrently (SKADI-T-0040): at most `max_concurrent`
@@ -801,6 +899,7 @@ where
                 .any(|t| present.contains(&normalize_title(t)))
         })
         .filter(|s| seen.insert(s.acquirable.0.clone()))
+        .filter(|s| !s.resting(Utc::now()))
         .collect();
     if matched.is_empty() {
         return Ok(0);

@@ -11,13 +11,12 @@
 
 use std::collections::HashMap;
 
-use aurora_leptos::components::{Button, Card, Empty, PageHeader, Pill, StatTile};
+use aurora_leptos::components::{Card, Empty, PageHeader, Pill, StatTile};
 use aurora_leptos::tokens::token;
 use aurora_leptos::widgets::Meter;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::components::A;
-use leptos_router::hooks::use_navigate;
 
 use crate::api;
 use crate::movies::size_human;
@@ -443,35 +442,11 @@ pub fn Dashboard() -> impl IntoView {
         view! { <>{infra_chips}{rollup}</> }.into_any()
     };
 
-    let navigate = use_navigate();
-    let go_add = Callback::new(move |()| navigate("/add", Default::default()));
-
-    // "Search or add anything" is the *catalog* search — the first step of
-    // adding, which needs `can_contribute()`. A read-only member who clicked
-    // it landed on a page that answered 403 to every query (operator report,
-    // 2026-09-24). Searching your own library is a local filter on each
-    // library page and is unaffected.
-    let role_ctx = use_context::<crate::subnav::RoleCtx>().map(|r| r.0);
-    let can_contribute = move || {
-        matches!(
-            role_ctx.and_then(|r| r.get()).as_deref(),
-            // `None` while `/me` is in flight: show it rather than flash it
-            // away under an operator who can use it.
-            None | Some("admin") | Some("contributor")
-        )
-    };
-
+    // The field that read "Search or add anything…" here was a button to the
+    // Add page. The top bar has the search now (SKADI-T-0823).
     view! {
         // Aurora's PageHeader and StatTiles (SKADI-T-0719).
-        <PageHeader title="Overview" sub="all media" class:page-header=true
-            actions=Box::new(move || view! {
-                {move || can_contribute().then(|| view! {
-                    <Button variant="default" class:ov-search=true on_click=go_add>
-                        <span class="ov-search-icon" aria-hidden="true">"⌕"</span>
-                        "Search or add anything…"
-                    </Button>
-                })}
-            }.into_any())/>
+        <PageHeader title="Overview" sub="all media" class:page-header=true/>
 
         <div class="metrics-row">
             <StatTile class:ov-metric=true label="Library"

@@ -125,6 +125,23 @@ fn build_series_titles(series: &Series) -> Vec<String> {
 /// Whether the sweep should (re-)acquire an episode in this status: `Missing`, or
 /// a transfer-`Failed` episode whose `retry_at` backoff has elapsed. A
 /// `Failed{retry_at: None}` (no-suitable-release) is NOT auto-retried.
+/// End a season pack's rest when the season has more episodes to fill than
+/// when it was last seen — a new episode aired (SKADI-T-0832). The hunter
+/// rests a pack that found nothing ([`skadi_hunter::rest`]); its fingerprint
+/// cannot see a new episode, so the sweep says so here. In memory, like the
+/// rest itself.
+fn reset_pack_rest_on_growth(pack_ref: &str, unsatisfied: usize) {
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    let Ok(mut seen) = SEEN.get_or_init(Mutex::default).lock() else {
+        return;
+    };
+    let before = seen.insert(pack_ref.to_string(), unsatisfied);
+    if before.is_some_and(|n| unsatisfied > n) {
+        skadi_hunter::rest::search_rest().clear(pack_ref);
+    }
+}
+
 fn wants_acquire(status: &AcquisitionStatus, now: chrono::DateTime<Utc>) -> bool {
     match status {
         AcquisitionStatus::Missing => true,
@@ -345,10 +362,11 @@ impl WantedQuery for SeriesWantedQuery {
             due_seasons.dedup();
 
             for season in due_seasons {
-                if season != 0
-                    && unsatisfied.get(&season).copied().unwrap_or(0) >= SEASON_PACK_THRESHOLD
-                {
-                    out.push(self.season_pack_seed(series, season, None));
+                let count = unsatisfied.get(&season).copied().unwrap_or(0);
+                if season != 0 && count >= SEASON_PACK_THRESHOLD {
+                    let seed = self.season_pack_seed(series, season, None);
+                    reset_pack_rest_on_growth(&seed.acquirable.0, count);
+                    out.push(seed);
                 }
             }
 
@@ -549,6 +567,32 @@ mod tests {
     use skadi_core::{FileRef, ProfileId, RootFolder, TvdbId};
     use skadi_indexers::SearchQuery;
     use skadi_quality::default_definitions;
+
+    /// SKADI-T-0832: a resting season pack is searched again once a new
+    /// episode of the season is due, not before.
+    #[test]
+    fn a_new_episode_ends_a_season_pack_rest() {
+        let rest = skadi_hunter::rest::search_rest();
+        let key = format!("season-{}-4", skadi_core::SeriesId::new());
+        let now = chrono::Utc::now();
+        reset_pack_rest_on_growth(&key, 3);
+        rest.record_not_found(&key, 7, now);
+        reset_pack_rest_on_growth(&key, 3);
+        assert!(
+            rest.resting_until(&key, 7, now).is_some(),
+            "same count: still resting"
+        );
+        reset_pack_rest_on_growth(&key, 2);
+        assert!(
+            rest.resting_until(&key, 7, now).is_some(),
+            "fewer: still resting"
+        );
+        reset_pack_rest_on_growth(&key, 4);
+        assert!(
+            rest.resting_until(&key, 7, now).is_none(),
+            "a new episode: rest over"
+        );
+    }
     use skadi_testsupport::TestDb;
     use std::path::PathBuf;
 

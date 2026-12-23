@@ -232,10 +232,16 @@ impl MetadataProvider for FakeTmdb {
             images: if plain {
                 vec![]
             } else {
-                vec![ImageRef {
-                    kind: ImageKind::Poster,
-                    path: catalog::poster_url(f.title),
-                }]
+                vec![
+                    ImageRef {
+                        kind: ImageKind::Poster,
+                        path: catalog::poster_url(f.title),
+                    },
+                    ImageRef {
+                        kind: ImageKind::Backdrop,
+                        path: catalog::poster_url(f.title),
+                    },
+                ]
             },
             genres: if plain {
                 vec![]

@@ -1088,6 +1088,9 @@ fn cover_tile_in(b: api::Book, sel: Option<Selection>) -> AnyView {
     };
     let space_href = href.clone();
     let click_href = href.clone();
+    // On the way back from its page, this tile's poster is the one the
+    // page's poster shrinks into (SKADI-T-0826).
+    let last_opened = crate::library_url::is_last_opened(&href);
     let base = if b.monitored {
         "poster-tile book"
     } else {
@@ -1142,7 +1145,7 @@ fn cover_tile_in(b: api::Book, sel: Option<Selection>) -> AnyView {
                 }
             }
         >
-            <div class="poster-img book-cover">
+            <div class="poster-img book-cover" class:vt-poster=last_opened>
                 <PosterImg src=cover_src fallback=cover_fallback alt=title.clone()/>
                 {check}
                 {(status != "owned")
@@ -1460,7 +1463,18 @@ pub fn AudiobookDiscoverPage() -> impl IntoView {
 #[component]
 pub fn BookDetailPage() -> impl IntoView {
     let params = use_params_map();
-    let book = RwSignal::new(None::<api::Book>);
+    // The book as the kept list has it, so the page is drawn at once and its
+    // cover is there for the tile's cover to grow into (SKADI-T-0826). The
+    // poll below then reads the book itself.
+    let kept = params.get_untracked().get("id").and_then(|id| {
+        crate::library_store::books()?
+            .into_iter()
+            .find(|b| b.id == id)
+    });
+    let book = RwSignal::new(kept);
+    // The tab on show, kept outside the body: the body is rebuilt when the
+    // book changes (SKADI-T-0821).
+    let tab = crate::detail::tab_state();
     // The book's name in the browser tab (SKADI-T-0818).
     Effect::new(move |_| {
         if let Some(title) = book.with(|b| b.as_ref().map(|b| b.title.clone())) {
@@ -1573,7 +1587,7 @@ pub fn BookDetailPage() -> impl IntoView {
 
     let body = move || {
         let Some(b) = book.get() else {
-            return view! { <Loading/> }.into_any();
+            return view! { <crate::detail::DetailSkeleton/> }.into_any();
         };
         // Each control only for a role that may make its call, read in the
         // reactive body (SKADI-T-0639), as on the movie page.
@@ -1581,7 +1595,6 @@ pub fn BookDetailPage() -> impl IntoView {
         let item = format!("/books/{}", b.id);
         let may_monitor = crate::surface::offered(role.as_deref(), "PATCH", &item);
         let may_delete = crate::surface::offered(role.as_deref(), "DELETE", &item);
-        let year = b.year.map(|y| format!(" ({y})")).unwrap_or_default();
         let monitored = b.monitored;
         let overview = b.overview.clone().filter(|o| !o.is_empty());
         let cover = b.cover_url.clone().filter(|u| !u.is_empty());
@@ -1618,180 +1631,213 @@ pub fn BookDetailPage() -> impl IntoView {
             });
         };
 
-        let file_rows = b
-            .files
-            .iter()
-            .map(|f| {
-                let label = api::status_label(&f.status);
-                let cls = status_class(&label);
-                let progress = api::download_progress(&f.status)
-                    .map(|p| format!(" {:.0}%", (p * 100.0).clamp(0.0, 100.0)));
-                let book_id = b.id.clone();
-                let file_id = f.id.clone();
+        // One pass over the files gives each tab its rows (SKADI-T-0821), as
+        // on the film page: Files (what is on disk, Listen, Save, where it
+        // is), History, and Manage.
+        let mut file_rows = Vec::new();
+        let mut history_rows = Vec::new();
+        let mut manage_rows = Vec::new();
+        let mut listen: Option<String> = None;
+        let mut get_it: Option<Callback<()>> = None;
+        let mut may_manage = may_monitor || may_delete;
+        let mut in_flight: Option<String> = None;
+        for f in &b.files {
+            let label = api::status_label(&f.status);
+            let cls = status_class(&label);
+            let progress = api::download_progress(&f.status)
+                .map(|p| format!(" {:.0}%", (p * 100.0).clamp(0.0, 100.0)));
+            let book_id = b.id.clone();
+            let file_id = f.id.clone();
 
-                let acq_bid = book_id.clone();
-                let acq_fid = file_id.clone();
-                let on_acquire = Callback::new(move |()| {
-                    let book_id = acq_bid.clone();
-                    let file_id = acq_fid.clone();
+            let acq_bid = book_id.clone();
+            let acq_fid = file_id.clone();
+            let on_acquire = Callback::new(move |()| {
+                let book_id = acq_bid.clone();
+                let file_id = acq_fid.clone();
+                acquire_status.update(|x| {
+                    x.insert(file_id.clone(), Ok("…".into()));
+                });
+                spawn_local(async move {
+                    let r = api::acquire_book_file(&book_id, &file_id).await;
                     acquire_status.update(|x| {
-                        x.insert(file_id.clone(), Ok("…".into()));
-                    });
-                    spawn_local(async move {
-                        let r = api::acquire_book_file(&book_id, &file_id).await;
-                        acquire_status.update(|x| {
-                            x.insert(
-                                file_id.clone(),
-                                r.map(|()| "acquire started".into())
-                                    .map_err(|e| e.to_string()),
-                            );
-                        });
+                        x.insert(
+                            file_id.clone(),
+                            r.map(|()| "acquire started".into())
+                                .map_err(|e| e.to_string()),
+                        );
                     });
                 });
+            });
 
-                let rst_bid = book_id.clone();
-                let rst_fid = file_id.clone();
-                let resettable = file_resettable(&label);
-                let at = api::AcquirablePath::book_file(&book_id, &file_id);
-                let may_acquire = at.offered(role.as_deref(), "POST", "acquire");
-                let may_reset = at.offered(role.as_deref(), "POST", "reset");
-                let on_reset = Callback::new(move |()| {
-                    let book_id = rst_bid.clone();
-                    let file_id = rst_fid.clone();
-                    acquire_status.update(|x| {
-                        x.insert(file_id.clone(), Ok("resetting…".into()));
-                    });
-                    spawn_local(async move {
-                        let r = api::reset_book_file(&book_id, &file_id).await;
-                        acquire_status.update(|x| {
-                            x.insert(
-                                file_id.clone(),
-                                r.map(|()| "reset to Missing".into())
-                                    .map_err(|e| e.to_string()),
-                            );
-                        });
-                        reload.run(());
-                    });
+            let rst_bid = book_id.clone();
+            let rst_fid = file_id.clone();
+            let resettable = file_resettable(&label);
+            let at = api::AcquirablePath::book_file(&book_id, &file_id);
+            let may_acquire = at.offered(role.as_deref(), "POST", "acquire");
+            let may_reset = at.offered(role.as_deref(), "POST", "reset");
+            let on_reset = Callback::new(move |()| {
+                let book_id = rst_bid.clone();
+                let file_id = rst_fid.clone();
+                acquire_status.update(|x| {
+                    x.insert(file_id.clone(), Ok("resetting…".into()));
                 });
+                spawn_local(async move {
+                    let r = api::reset_book_file(&book_id, &file_id).await;
+                    acquire_status.update(|x| {
+                        x.insert(
+                            file_id.clone(),
+                            r.map(|()| "reset to Missing".into())
+                                .map_err(|e| e.to_string()),
+                        );
+                    });
+                    reload.run(());
+                });
+            });
 
-                let fid_for_view = f.id.clone();
-                let acq_view = move || {
-                    acquire_status.with(|x| match x.get(&fid_for_view) {
-                        Some(Ok(msg)) => view! { <span class="ok">{msg.clone()}</span> }.into_any(),
-                        Some(Err(msg)) => {
-                            view! { <span class="bad">{msg.clone()}</span> }.into_any()
-                        }
-                        None => ().into_any(),
-                    })
-                };
+            let fid_for_view = f.id.clone();
+            let acq_view = move || {
+                acquire_status.with(|x| match x.get(&fid_for_view) {
+                    Some(Ok(msg)) => view! { <span class="ok">{msg.clone()}</span> }.into_any(),
+                    Some(Err(msg)) => view! { <span class="bad">{msg.clone()}</span> }.into_any(),
+                    None => ().into_any(),
+                })
+            };
 
-                // Where this imported file lives on disk (folder + size/count),
-                // so people can actually get to the book (SKADI-T-0147).
-                let fid_loc = f.id.clone();
-                let label_loc = label.clone();
-                // Save the file itself (SKADI-T-0635). Reactive on `locations`
-                // because that is the only place the container comes from:
-                // audiobooks are not probed, so `media_info` is null and the
-                // library scan never fills it in. Until the location loads the
-                // link still works, just without an extension — which is the
-                // honest fallback rather than guessing `.m4b` onto an `.mp3`.
-                let save_bid = book_id.clone();
-                let save_fid = file_id.clone();
-                let save_label = label.clone();
-                let save_title = b.title.clone();
-                let save_author = b.authors.first().cloned().unwrap_or_default();
-                let save_view = move || {
-                    if save_label != "imported" && save_label != "cutoff" {
-                        return ().into_any();
-                    }
-                    let ext = locations.with(|m| m.get(&save_fid).map(|l| l.format.clone()));
-                    let stem = if save_author.is_empty() {
-                        save_title.clone()
-                    } else {
-                        format!("{save_author} - {save_title}")
-                    };
-                    let name = api::download_filename(&stem, ext.as_deref());
-                    let href = api::book_audio_download_url(&save_bid, &save_fid);
-                    view! {
-                        <Button variant="default" size="xs" href=href attr:download=name
-                            title="Save this audiobook to your computer">"⇩ Save"</Button>
-                    }
-                    .into_any()
-                };
-
-                let location_view = move || {
-                    if label_loc != "imported" && label_loc != "cutoff" {
-                        return ().into_any();
-                    }
-                    match locations.with(|m| m.get(&fid_loc).cloned()) {
-                        Some(loc) => {
-                            let meta = format!(
-                                "{} · {} file{} · {}",
-                                loc.format,
-                                loc.file_count,
-                                if loc.file_count == 1 { "" } else { "s" },
-                                crate::movies::size_human(loc.total_bytes),
-                            );
-                            let folder = loc.folder.clone();
-                            let folder_text = folder.clone();
-                            let imported = loc
-                                .imported_at
-                                .as_deref()
-                                .and_then(|s| s.get(0..10))
-                                .unwrap_or("")
-                                .to_string();
-                            view! {
-                                <div class="file-location">
-                                    <div class="muted file-meta">{meta}</div>
-                                    // Aurora's Code and CopyButton (SKADI-T-0719).
-                                    <div class="path-row">
-                                        <Code>{folder_text}</Code>
-                                        <CopyButton value=Signal::stored(folder)/>
-                                    </div>
-                                    {(!imported.is_empty())
-                                        .then(|| view! { <div class="muted">"imported "{imported}</div> })}
-                                </div>
-                            }
-                            .into_any()
-                        }
-                        None => ().into_any(),
-                    }
-                };
-
-                let pill_text = format!("{label}{}", progress.unwrap_or_default());
-                view! {
-                    <div class="edition-block">
-                        <div class="edition-row">
-                            <span class="muted">"audiobook"</span>
-                            <Pill color=tone(cls)>{pill_text}</Pill>
-                            {(label == "imported" || label == "cutoff").then(|| {
-                                // Offline player entry point (SKADI-T-0331).
-                                let href = format!("/listen/{book_id}/{file_id}");
-                                view! {
-                                    <Button variant="light" size="xs" href=href class:listen-link=true>
-                                        "▶ Listen"
-                                    </Button>
-                                }
-                            })}
-                            {save_view}
-                            <BookFileActions resettable=resettable may_acquire=may_acquire may_reset=may_reset
-                                on_acquire=on_acquire on_reset=on_reset/>
-                            {acq_view}
-                        </div>
-                        {location_view}
-                        <ReleasesPanel
-                            at=api::AcquirablePath::book_file(&book_id, &file_id)
-                            acquirable=file_id.clone()
-                            reload=reload
-                        />
-                        <HistoryPanel acquirable=file_id.clone()/>
-                        {(!(label == "imported" || label == "cutoff"))
-                            .then(|| view! { <DiagnosticsPanel acquirable=file_id.clone()/> })}
-                    </div>
+            // Where this imported file lives on disk (folder + size/count),
+            // so people can actually get to the book (SKADI-T-0147).
+            let fid_loc = f.id.clone();
+            let label_loc = label.clone();
+            // Save the file itself (SKADI-T-0635). Reactive on `locations`
+            // because that is the only place the container comes from:
+            // audiobooks are not probed, so `media_info` is null and the
+            // library scan never fills it in. Until the location loads the
+            // link still works, just without an extension — which is the
+            // honest fallback rather than guessing `.m4b` onto an `.mp3`.
+            let save_bid = book_id.clone();
+            let save_fid = file_id.clone();
+            let save_label = label.clone();
+            let save_title = b.title.clone();
+            let save_author = b.authors.first().cloned().unwrap_or_default();
+            let save_view = move || {
+                if save_label != "imported" && save_label != "cutoff" {
+                    return ().into_any();
                 }
-            })
-            .collect_view();
+                let ext = locations.with(|m| m.get(&save_fid).map(|l| l.format.clone()));
+                let stem = if save_author.is_empty() {
+                    save_title.clone()
+                } else {
+                    format!("{save_author} - {save_title}")
+                };
+                let name = api::download_filename(&stem, ext.as_deref());
+                let href = api::book_audio_download_url(&save_bid, &save_fid);
+                view! {
+                    <Button variant="default" size="xs" href=href attr:download=name
+                        title="Save this audiobook to your computer">"⇩ Save"</Button>
+                }
+                .into_any()
+            };
 
+            let location_view = move || {
+                if label_loc != "imported" && label_loc != "cutoff" {
+                    return ().into_any();
+                }
+                match locations.with(|m| m.get(&fid_loc).cloned()) {
+                    Some(loc) => {
+                        let meta = format!(
+                            "{} · {} file{} · {}",
+                            loc.format,
+                            loc.file_count,
+                            if loc.file_count == 1 { "" } else { "s" },
+                            crate::movies::size_human(loc.total_bytes),
+                        );
+                        let folder = loc.folder.clone();
+                        let folder_text = folder.clone();
+                        let imported = loc
+                            .imported_at
+                            .as_deref()
+                            .and_then(|s| s.get(0..10))
+                            .unwrap_or("")
+                            .to_string();
+                        view! {
+                            <div class="file-location">
+                                <div class="muted file-meta">{meta}</div>
+                                // Aurora's Code and CopyButton (SKADI-T-0719).
+                                <div class="path-row">
+                                    <Code>{folder_text}</Code>
+                                    <CopyButton value=Signal::stored(folder)/>
+                                </div>
+                                {(!imported.is_empty())
+                                    .then(|| view! { <div class="muted">"imported "{imported}</div> })}
+                            </div>
+                        }
+                        .into_any()
+                    }
+                    None => ().into_any(),
+                }
+            };
+
+            let on_disk = label == "imported" || label == "cutoff";
+            let pill_text = format!("{label}{}", progress.unwrap_or_default());
+            may_manage |= may_acquire || may_reset;
+            if in_flight.is_none()
+                && matches!(label.as_str(), "searching" | "snatched" | "downloading")
+            {
+                in_flight = Some(pill_text.clone());
+            }
+            // Offline player entry point (SKADI-T-0331).
+            let listen_href = on_disk.then(|| format!("/listen/{book_id}/{file_id}"));
+            if listen.is_none() {
+                listen.clone_from(&listen_href);
+            }
+            if get_it.is_none() && !on_disk && may_acquire {
+                get_it = Some(on_acquire);
+            }
+            let file_pill = pill_text.clone();
+            file_rows.push(view! {
+                <div class="edition-block">
+                    <div class="edition-row">
+                        <span class="muted">"audiobook"</span>
+                        <Pill color=tone(cls)>{file_pill}</Pill>
+                        {listen_href.map(|href| view! {
+                            <Button variant="light" size="xs" href=href class:listen-link=true>
+                                "▶ Listen"
+                            </Button>
+                        })}
+                        {save_view}
+                    </div>
+                    {location_view}
+                </div>
+            });
+            history_rows.push(view! { <HistoryPanel acquirable=file_id.clone()/> });
+            manage_rows.push(view! {
+                <div class="edition-block">
+                    <div class="edition-row">
+                        <span class="muted">"audiobook"</span>
+                        <Pill color=tone(cls)>{pill_text}</Pill>
+                        <BookFileActions resettable=resettable may_acquire=may_acquire may_reset=may_reset
+                            on_acquire=on_acquire on_reset=on_reset/>
+                        {acq_view}
+                    </div>
+                    <ReleasesPanel
+                        at=api::AcquirablePath::book_file(&book_id, &file_id)
+                        acquirable=file_id.clone()
+                        reload=reload
+                    />
+                    {(!on_disk).then(|| view! { <DiagnosticsPanel acquirable=file_id.clone()/> })}
+                </div>
+            });
+        }
+
+        let meta = crate::detail::meta_line([
+            b.year.map(|y| y.to_string()),
+            Some(byline).filter(|l| !l.is_empty()),
+        ]);
+        let tabs = crate::detail::tab_list(Some("Files"), true, may_manage);
+        crate::detail::settle_tab(tab, &tabs, role.is_some());
+        let shown = {
+            let tabs = tabs.clone();
+            Signal::derive(move || crate::detail::shown_tab(&tab.get(), &tabs))
+        };
         view! {
             <div class="detail no-hero book">
                 <div class="detail-body">
@@ -1800,27 +1846,62 @@ pub fn BookDetailPage() -> impl IntoView {
                         None => view! { <div class="detail-poster poster-ph">{b.title.clone()}</div> }.into_any(),
                     }}
                     <div class="detail-info">
-                        <h2>{b.title.clone()}<span class="muted">{year}</span></h2>
-                        {subtitle.map(|s| view! { <p class="muted">{s}</p> })}
-                        {(!byline.is_empty()).then(|| view! { <p class="muted">{byline}</p> })}
+                        <h2>{b.title.clone()}</h2>
+                        {subtitle.map(|s| view! { <p class="muted detail-subtitle">{s}</p> })}
+                        <p class="detail-meta">{meta}</p>
                         {series.map(|s| view! { <p><Pill color=token::TEAL>{s}</Pill></p> })}
-                        <div class="card-actions">
-                            {may_monitor.then(|| view! {
-                                <Button variant="default" size="xs" disabled=busy
-                                    on_click=Callback::new(toggle_monitor)>
-                                    {if monitored { "Unmonitor" } else { "Monitor" }}
-                                </Button>
-                            })}
-                            {may_delete.then(|| view! {
-                                <Button variant="default" size="xs" bad=true disabled=busy
-                                    on_click=Callback::new(on_delete)>"Delete"</Button>
-                            })}
+                        <div class="detail-actions">
+                            {match (listen, get_it) {
+                                (Some(href), _) => view! {
+                                    <Button href=href class:detail-primary=true>"▶ Listen"</Button>
+                                }.into_any(),
+                                (None, _) if in_flight.is_some() => view! {
+                                    <span class="detail-state muted">
+                                        "On its way: "{in_flight.clone().unwrap_or_default()}
+                                    </span>
+                                }.into_any(),
+                                (None, Some(get)) => view! {
+                                    <Button on_click=get class:detail-primary=true>"Get it"</Button>
+                                }.into_any(),
+                                (None, None) => view! {
+                                    <span class="detail-state muted">"Not in the library yet."</span>
+                                }.into_any(),
+                            }}
                         </div>
-                        {overview.map(|o| clean_overview(&o)
-                            .into_iter()
-                            .map(|p| view! { <p class="overview">{p}</p> })
-                            .collect_view())}
-                        <div class="card-editions">{file_rows}</div>
+                        <crate::detail::DetailTabs tabs=tabs value=tab/>
+                        <crate::detail::DetailPanel tab=crate::detail::ABOUT label="About" shown=shown>
+                            {match overview {
+                                Some(o) => clean_overview(&o)
+                                    .into_iter()
+                                    .map(|p| view! { <p class="overview">{p}</p> })
+                                    .collect_view()
+                                    .into_any(),
+                                None => view! { <p class="muted">"No summary."</p> }.into_any(),
+                            }}
+                        </crate::detail::DetailPanel>
+                        <crate::detail::DetailPanel tab=crate::detail::FILES label="Files" shown=shown>
+                            <div class="card-editions">{file_rows}</div>
+                        </crate::detail::DetailPanel>
+                        <crate::detail::DetailPanel tab=crate::detail::HISTORY label="History" shown=shown>
+                            {history_rows}
+                        </crate::detail::DetailPanel>
+                        {may_manage.then(|| view! {
+                            <crate::detail::DetailPanel tab=crate::detail::MANAGE label="Manage" shown=shown>
+                                <div class="card-actions">
+                                    {may_monitor.then(|| view! {
+                                        <Button variant="default" size="xs" disabled=busy
+                                            on_click=Callback::new(toggle_monitor)>
+                                            {if monitored { "Unmonitor" } else { "Monitor" }}
+                                        </Button>
+                                    })}
+                                    {may_delete.then(|| view! {
+                                        <Button variant="default" size="xs" bad=true disabled=busy
+                                            on_click=Callback::new(on_delete)>"Delete"</Button>
+                                    })}
+                                </div>
+                                <div class="card-editions">{manage_rows}</div>
+                            </crate::detail::DetailPanel>
+                        })}
                     </div>
                 </div>
             </div>

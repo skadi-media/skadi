@@ -233,6 +233,14 @@ searched; the search trace lists it as `resting until … (rate limited)` or
 `rest_reason` and `rest_error`. The rest is stored, so a restart does not end
 it.
 
+**How often an item is searched.** After a search finds nothing suitable, an
+item waits 6 h, then 12 h, 24 h, and 72 h after each further miss before the
+sweep searches it again. An upgrade search and a season-pack search wait on the
+same ladder; their wait is kept in memory, so a restart ends it, and a change
+to the item (its titles, ids, profile or the quality it holds) or a new episode
+in the season ends it too. A search you start by hand runs at once. A season
+pack and an episode of the same season are not searched at the same time.
+
 **Database backup / restore.**
 
 ```sh

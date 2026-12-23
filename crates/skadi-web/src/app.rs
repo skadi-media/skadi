@@ -6,8 +6,9 @@
 //! bin stays a thin mount point.
 
 use aurora_leptos::components::{
-    AppShell, AuthCard, Button, Card, CenterScreen, Chip, Modal, PageHeader, PasswordInput, Pill,
-    Select, SideNav, SideNavGroup, SideNavLink, SortHeader, Table, TextInput,
+    AppShell, AuthCard, Button, Card, CenterScreen, Chip, Menu, MenuDivider, MenuItem, MenuLabel,
+    Modal, PageHeader, PasswordInput, Pill, Select, SideNav, SideNavGroup, SideNavLink, SortHeader,
+    Table, TextInput,
 };
 use aurora_leptos::tokens::token;
 use aurora_leptos::widgets::Meter;
@@ -169,7 +170,12 @@ fn Shell() -> impl IntoView {
     view! {
         <Router>
             <AppFrame>
-                <Routes fallback=|| view! { <p>"Not found"</p> }>
+                // `transition`: the router changes the page inside a view
+                // transition, so a page change cross-fades and a tile's
+                // poster grows into the poster of its page (SKADI-T-0826).
+                // A browser with no view transitions changes the page as
+                // before.
+                <Routes transition=true fallback=|| view! { <p>"Not found"</p> }>
                     <Route path=path!("/") view=Dashboard/>
                     <Route path=path!("/add") view=AddPage/>
                     <Route path=path!("/setup") view=crate::setup::SetupPage/>
@@ -336,8 +342,8 @@ pub fn AppFrame(children: Children) -> impl IntoView {
 }
 
 /// The right of the top bar: the daemon's health, for an account that may
-/// add the primary "+ Add media", and for every role the gear to your own
-/// settings (SKADI-T-0723).
+/// add the primary "+ Add media", and for every role the account menu
+/// (SKADI-T-0822).
 #[component]
 fn TopBarTools() -> impl IntoView {
     let role_ctx = use_context::<crate::subnav::RoleCtx>().map(|r| r.0);
@@ -354,61 +360,70 @@ fn TopBarTools() -> impl IntoView {
     let go_add = Callback::new(move |()| navigate("/add", Default::default()));
     view! {
         <div class="topbar-tools">
+            // One search for the whole library (SKADI-T-0823). It also
+            // offers what the catalog has to add, so "Add media" is a
+            // plain icon now.
+            <crate::search::GlobalSearch/>
             <HealthBadge/>
             {move || can_contribute().then(|| view! {
-                <Button on_click=go_add class:add-media=true>"+ Add media"</Button>
+                <Button variant="subtle" on_click=go_add class:add-media=true
+                    title="Add media" aria_label="Add media">"+"</Button>
             })}
-            // Workaround, Aurora defect: Aurora 0.6 has no gear icon, so the
-            // glyph the library pages use, named for screen readers.
-            <Button variant="subtle" href=crate::preferences::PREFERENCES_PATH
-                title="Settings" aria_label="Settings" class:topbar-gear=true>"⚙"</Button>
+            <AccountMenu/>
         </div>
     }
 }
 
-/// Who is signed in, and the way out (SKADI-T-0621).
+/// The account menu (SKADI-T-0822): who is signed in, your own preferences,
+/// your password, and the way out, in one place.
 ///
-/// Absent in open mode, where `/me` answers as the synthetic operator and there
-/// is no credential to drop.
+/// Before it, the bar had a gear to a page called "Settings" that held only
+/// the theme, the sidebar had another "Settings" for the admin, and the
+/// password and "Sign out" sat in the sidebar's footer (SKADI-T-0621,
+/// SKADI-T-0723).
+///
+/// In open mode `/me` answers as the synthetic operator and there is no
+/// credential to change or drop: the menu then holds the name and the
+/// preferences only.
 #[component]
-fn AccountStrip() -> impl IntoView {
+fn AccountMenu() -> impl IntoView {
     let me = RwSignal::new(None::<crate::api::Member>);
     Effect::new(move |_| {
         leptos::task::spawn_local(async move {
             if let Ok(m) = crate::api::me().await {
-                me.set(Some(m));
+                let _ = me.try_set(Some(m));
             }
         });
     });
     let changing = RwSignal::new(false);
-    move || {
-        let signed_in = crate::api::is_signed_in();
-        me.get().map(|m| {
-            view! {
-                <div class="nav-account">
-                    <span title=m.role.clone()>{m.name.clone()}</span>
-                    {signed_in.then(|| view! {
-                        <Button variant="subtle" size="xs"
-                            on_click=Callback::new(move |()| changing.set(true))>
-                            "Password"
-                        </Button>
-                        <Button variant="subtle" size="xs" bad=true
-                            on_click=Callback::new(move |()| {
-                                leptos::task::spawn_local(async move {
-                                    crate::api::logout().await;
-                                    let _ = window().location().reload();
-                                });
-                            })>
-                            "Sign out"
-                        </Button>
-                    })}
-                </div>
-                // Aurora's Modal (SKADI-T-0719); the form starts fresh each time.
-                <Modal open=changing title="Change password" size="sm">
-                    {move || changing.get().then(|| view! { <ChangePassword on_done=move || changing.set(false)/> })}
-                </Modal>
-            }
-        })
+    let signed_in = crate::api::is_signed_in();
+    view! {
+        // Workaround, Aurora defect: Aurora 0.6 has no gear or person icon,
+        // so the glyph the library pages use, named for screen readers.
+        <Menu aria_label="Account" align="end" trigger_class="cl-btn cl-btn--subtle topbar-account"
+            trigger=Box::new(|| view! { <span aria-hidden="true">"⚙"</span> }.into_any())>
+            {move || me.get().map(|m| view! {
+                <MenuLabel>
+                    <span class="account-name">{m.name.clone()}</span>
+                    <span class="account-role mono">{m.role.clone()}</span>
+                </MenuLabel>
+            })}
+            <MenuItem href=crate::preferences::PREFERENCES_PATH>"Preferences"</MenuItem>
+            {signed_in.then(|| view! {
+                <MenuItem on_click=Callback::new(move |()| changing.set(true))>"Change password"</MenuItem>
+                <MenuDivider/>
+                <MenuItem danger=true on_click=Callback::new(move |()| {
+                    leptos::task::spawn_local(async move {
+                        crate::api::logout().await;
+                        let _ = window().location().reload();
+                    });
+                })>"Sign out"</MenuItem>
+            })}
+        </Menu>
+        // Aurora's Modal (SKADI-T-0719); the form starts fresh each time.
+        <Modal open=changing title="Change password" size="sm">
+            {move || changing.get().then(|| view! { <ChangePassword on_done=move || changing.set(false)/> })}
+        </Modal>
     }
 }
 
@@ -643,8 +658,9 @@ fn Sidebar() -> impl IntoView {
         <SideNav
             label="Main"
             footer=Box::new(move || view! {
+                // Disk usage only: who is signed in, the password and the way
+                // out are in the account menu of the top bar (SKADI-T-0822).
                 <div class="nav-footer">
-                    <AccountStrip/>
                     {storage}
                 </div>
             }.into_any())

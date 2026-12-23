@@ -131,8 +131,12 @@ test.describe("C31 a11y: keyboard-only pass", () => {
     await expectRing(page, "skip link");
     await page.keyboard.press("Enter");
     await expect(page.locator("main")).toBeFocused();
-    // `/` jumps to the search field.
+    // `/` jumps to the search of the top bar (SKADI-T-0823).
     await page.keyboard.press("/");
+    await expect(page.getByRole("combobox", { name: "Search the library" })).toBeFocused();
+    await expectRing(page, "the search of the top bar");
+    // Tab goes on to the Add page's own field.
+    await tabTo(page, "main .add-search input");
     await expect(page.getByRole("textbox", { name: "Search" })).toBeFocused();
     await page.keyboard.type("Matrix");
     await page.keyboard.press("Enter");
@@ -151,6 +155,11 @@ test.describe("C31 a11y: keyboard-only pass", () => {
     await page.keyboard.press("Enter");
     await expect(page).toHaveURL(/\/movies\/[0-9a-f-]+$/);
     await settled(page);
+    // The release search is under the Manage tab (SKADI-T-0821): Tab stops
+    // on the tab list, End selects its last tab.
+    await tabTo(page, '[role="tab"]');
+    await page.keyboard.press("End");
+    await expect(page.getByRole("tab", { name: "Manage" })).toHaveAttribute("aria-selected", "true");
     await tabTo(page, "button", { text: /^Search releases$/ });
     await page.keyboard.press("Enter");
     await expect(page.getByRole("button", { name: /^Grab The\.Matrix/ }).first()).toBeVisible({ timeout: 20_000 });
@@ -260,6 +269,7 @@ test.describe("C31 a11y: axe on the main pages", () => {
     await expect(page).toHaveURL(/\/movies\/[0-9a-f-]+$/);
     await settled(page);
     await audit(page, "/movies/:id");
+    await page.getByRole("tab", { name: "Manage" }).click();
     await page.getByRole("button", { name: "Search releases" }).click();
     await expect(page.locator(".releases-table").first()).toBeVisible({ timeout: 20_000 });
     await audit(page, "/movies/:id (releases)");

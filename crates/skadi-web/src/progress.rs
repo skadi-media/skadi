@@ -154,16 +154,16 @@ pub async fn report(key: &str, secs: f64, duration_secs: f64, finished: bool, ca
 }
 
 /// The flag that says this browser's places from before it knew the server
-/// were sent, for the session signed in now.
-fn uploaded_key() -> String {
-    format!("skadi.progress.uploaded:{}", api::session_key())
-}
+/// were sent. One per browser, not per account: a sign-in and a sign-out
+/// clear the places held here, so only the account that was signed in when
+/// the browser first knew the server has any to send.
+const UPLOADED_KEY: &str = "skadi.progress.uploaded";
 
 /// The time given to a place the browser kept with no time of play: old
 /// enough that any play the server knows is later.
 const UNDATED: &str = "2020-01-01T00:00:00Z";
 
-/// Send, once per browser and account, the places this browser held before
+/// Send, once per browser, the places this browser held before
 /// it knew the server (SKADI-T-0816). Each goes with the time of its play
 /// where the browser kept one, so it does not undo a later play made on
 /// another device. The titles come from the library lists; a place whose
@@ -172,8 +172,8 @@ pub async fn upload_local_once() {
     let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else {
         return;
     };
-    let flag = uploaded_key();
-    if storage.get_item(&flag).ok().flatten().is_some() {
+    let flag = UPLOADED_KEY;
+    if storage.get_item(flag).ok().flatten().is_some() {
         return;
     }
     let keys = crate::watch::held_keys();
@@ -209,7 +209,7 @@ pub async fn upload_local_once() {
             }
         }
     }
-    let _ = storage.set_item(&flag, "1");
+    let _ = storage.set_item(flag, "1");
 }
 
 /// The card of a held place, from the library lists. `None`: the key is not

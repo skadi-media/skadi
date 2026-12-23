@@ -50,6 +50,8 @@ pub fn store_token(token: &str) {
     clear_auth_expired();
     // A new sign-in starts with no kept lists (SKADI-T-0808).
     crate::library_store::clear();
+    // And with no places held for the account before it (SKADI-T-0816).
+    crate::watch::forget_all_positions();
 }
 
 /// Forget the token this browser holds, the role it was signed in as, and
@@ -60,6 +62,8 @@ pub fn forget_token() {
     }
     set_role(None);
     crate::library_store::clear();
+    // The places held here were this member's (SKADI-T-0816).
+    crate::watch::forget_all_positions();
 }
 
 /// Who the library lists kept in memory belong to (SKADI-T-0808): the token

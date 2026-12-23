@@ -405,6 +405,16 @@ pub fn forget_position(key: &str) {
     }
 }
 
+/// Hold no place at all (a sign-in, a sign-out). The places are a member's:
+/// the next member to use the browser must not resume from them, and must
+/// not have them reported as their own (SKADI-A-0006). What was played is on
+/// the server already; at most the seconds since the last report are lost.
+pub fn forget_all_positions() {
+    for key in held_keys() {
+        forget_position(&key);
+    }
+}
+
 /// When the place this browser holds in `key` was played, in milliseconds
 /// since 1970. `None`: no place, or a place kept before SKADI-T-0816.
 #[must_use]

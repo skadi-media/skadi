@@ -144,3 +144,28 @@ test("with the server out of reach, the browser's place still resumes", async ({
   expect(await localPlace(page, f.key)).toBe("800.0");
   await steps.thenNoErrorDialog(page);
 });
+
+test("signing out clears the places held in the browser", async ({ page, request }) => {
+  // The places are a member's: the next member to use the browser must not
+  // resume from them, nor have them reported as their own.
+  const f = await film(request, "Red Clay");
+  const restore = await steps.givenSignedInAs(request, page, "member");
+  try {
+    await page.goto("/movies");
+    await expect(page.locator(".poster-tile").first()).toBeVisible();
+    await page.evaluate((k) => {
+      localStorage.setItem(`skadi.watch.${k}`, "615.0");
+      localStorage.setItem(`skadi.watch.${k}.at`, String(Date.now()));
+      localStorage.setItem("skadi.watch.subtitles", "forced");
+    }, f.key);
+    await steps.gear(page).click();
+    await page.getByRole("menuitem", { name: "Sign out" }).click();
+    await expect(page.locator("#login-pass")).toBeVisible();
+    expect(await localPlace(page, f.key)).toBeNull();
+    expect(await page.evaluate((k) => localStorage.getItem(`skadi.watch.${k}.at`), f.key)).toBeNull();
+    // A preference is not a place: it stays.
+    expect(await page.evaluate(() => localStorage.getItem("skadi.watch.subtitles"))).toBe("forced");
+  } finally {
+    await restore();
+  }
+});

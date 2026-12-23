@@ -263,6 +263,17 @@ pub(crate) fn circuit_open(
         .is_some_and(|lf| now.signed_duration_since(lf) < chrono::Duration::seconds(cooldown))
 }
 
+/// The trace's skip reason for a resting indexer (SKADI-T-0831):
+/// `resting until 14:05 UTC (rate limited)`.
+#[must_use]
+pub fn resting_reason(rest: &skadi_indexers::RestRecord) -> String {
+    format!(
+        "resting until {} ({})",
+        rest.until.format("%Y-%m-%d %H:%M UTC"),
+        rest.reason.as_str()
+    )
+}
+
 /// `search`: query every enabled indexer that serves the request's kind and
 /// collect candidate releases into `state.candidates` (de-duplicated across
 /// indexers). Indexers are queried **concurrently** but bounded by
@@ -298,6 +309,10 @@ pub async fn search(state: &mut AcquireState, indexers: &[Arc<dyn Indexer>]) -> 
     for ix in indexers {
         if !ix.supports(kind) {
             skip(ix, "category");
+        } else if let Some(rest) = skadi_indexers::indexer_pacing().resting(ix.id(), now) {
+            // Resting after a 429 or repeated failures (SKADI-T-0831): not
+            // asked, not even by the all-circuit-open fallback below.
+            skip(ix, &resting_reason(&rest));
         } else if automatic && !ix.enable_automatic_search() {
             skip(ix, "automatic search off");
         } else if let Some(tags) = &item_tags
@@ -367,6 +382,7 @@ pub async fn search(state: &mut AcquireState, indexers: &[Arc<dyn Indexer>]) -> 
                     // decorator never sees the failure; record it here or
                     // `/indexers/health` shows the slowest indexer as healthy.
                     indexer_health().record_failure(ix.id(), msg.clone());
+                    skadi_indexers::indexer_pacing().record_failure(ix.id(), &msg, Utc::now());
                     Err(AppError::Network(msg))
                 }
             }
@@ -385,6 +401,7 @@ pub async fn search(state: &mut AcquireState, indexers: &[Arc<dyn Indexer>]) -> 
     if attempted >= 2 && results.iter().all(|r| r.is_err()) {
         for ix in &live {
             indexer_health().forgive(ix.id());
+            skadi_indexers::indexer_pacing().forgive(ix.id());
         }
         tracing::warn!(
             attempted,
@@ -442,6 +459,18 @@ pub async fn search(state: &mut AcquireState, indexers: &[Arc<dyn Indexer>]) -> 
                      indexer to match, or clear an indexer's tags so it applies \
                      to everything"
                 )));
+            }
+            // Every indexer that would serve it is resting (SKADI-T-0831).
+            if state
+                .indexers_skipped
+                .iter()
+                .any(|s| s.reason.starts_with("resting"))
+            {
+                return Err(AppError::Network(
+                    "every indexer that serves this media kind is resting after \
+                     rate limits or failures"
+                        .into(),
+                ));
             }
             return Err(AppError::Config(
                 "no enabled indexer serves this media kind".into(),
@@ -4117,6 +4146,37 @@ mod tests {
             serde_json::from_str(&crate::trace::search_detail(&state).unwrap()).unwrap();
         assert_eq!(detail["asked"][0], film.name());
         assert_eq!(detail["skipped"][0]["reason"], "category");
+    }
+
+    /// SKADI-T-0831: a resting indexer is not asked, and the trace says until
+    /// when and why.
+    #[tokio::test]
+    async fn search_skips_a_resting_indexer_and_says_until_when() {
+        let mut state = state_for(&[]);
+        let resting = ix(MediaKind::Movie, vec![release("Movie.2020.1080p.WEB-R", 5)]);
+        let live = ix(MediaKind::Movie, vec![release("Movie.2020.1080p.WEB-L", 5)]);
+        let pacing = skadi_indexers::indexer_pacing();
+        let rest = pacing
+            .record_failure(resting.id(), "HTTP 429 Too Many Requests", Utc::now())
+            .unwrap();
+        search(&mut state, &[Arc::clone(&resting), Arc::clone(&live)])
+            .await
+            .unwrap();
+        assert_eq!(state.candidates.len(), 1);
+        assert_eq!(state.indexers_asked, vec![live.name()]);
+        assert_eq!(state.indexers_skipped.len(), 1);
+        assert_eq!(state.indexers_skipped[0].indexer, resting.name());
+        assert_eq!(state.indexers_skipped[0].reason, resting_reason(&rest));
+        assert!(state.indexers_skipped[0].reason.contains("rate limited"));
+
+        // Resting alone: not asked even as the all-open fallback.
+        let mut alone = state_for(&[]);
+        let err = search(&mut alone, &[Arc::clone(&resting)])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("resting"), "{err}");
+        assert!(alone.indexers_asked.is_empty());
+        pacing.record_success(resting.id());
     }
 
     #[tokio::test]

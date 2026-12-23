@@ -397,3 +397,57 @@ async fn a_dead_worker_next_to_a_finished_one_shot_still_restarts_the_domain() {
     assert_eq!(sup.worker_failures().await.get("counter"), Some(&1));
     sup.stop_all().await;
 }
+
+/// SKADI-T-0831: an indexer's rest is stored so a restart does not end it,
+/// and removed when the rest is over.
+#[tokio::test]
+async fn indexer_rests_are_stored_and_restored() {
+    use skadi_store::SettingsRepo;
+    let (store, _db) = temp_store().await;
+    let pacing = skadi_indexers::indexer_pacing();
+    let now = chrono::Utc::now();
+
+    // A rest from before a restart is loaded on the first sync.
+    let stored = skadi_core::IndexerId::new();
+    store
+        .put_setting(
+            skadi_api::supervisor::INDEXER_REST_KIND,
+            &stored.to_string(),
+            &serde_json::json!({
+                "until": now + chrono::Duration::minutes(30),
+                "reason": "rate_limited",
+                "step": 0,
+                "last_error": "HTTP 429",
+            }),
+        )
+        .await
+        .unwrap();
+    let sup = Supervisor::new(store.clone(), vec![]);
+    sup.sync_indexer_rests().await;
+    assert!(
+        pacing.resting(stored, now).is_some(),
+        "restored after a restart"
+    );
+
+    // A new rest is written; its end deletes the row.
+    let fresh = skadi_core::IndexerId::new();
+    pacing.record_failure(fresh, "HTTP 429 Too Many Requests", now);
+    sup.sync_indexer_rests().await;
+    let row = store
+        .get_setting(skadi_api::supervisor::INDEXER_REST_KIND, &fresh.to_string())
+        .await
+        .unwrap()
+        .expect("the rest is stored");
+    assert_eq!(row.body["reason"], "rate_limited");
+    pacing.record_success(fresh);
+    sup.sync_indexer_rests().await;
+    assert!(
+        store
+            .get_setting(skadi_api::supervisor::INDEXER_REST_KIND, &fresh.to_string())
+            .await
+            .unwrap()
+            .is_none(),
+        "an ended rest is removed"
+    );
+    pacing.record_success(stored);
+}

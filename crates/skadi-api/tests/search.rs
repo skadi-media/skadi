@@ -123,3 +123,38 @@ async fn indexer_health_reflects_a_search() {
     assert!(entry["success_count"].as_u64().unwrap() >= 1);
     assert_eq!(entry["consecutive_failures"], 0);
 }
+
+/// SKADI-T-0831: the health view shows a resting indexer, why and until when.
+#[tokio::test]
+async fn indexer_health_shows_a_rest() {
+    let (state, _db, ix_id) = state_with_stub_indexer().await;
+    let id: skadi_core::IndexerId = serde_json::from_value(serde_json::json!(ix_id)).unwrap();
+    let pacing = skadi_indexers::indexer_pacing();
+    pacing.record_failure(
+        id,
+        "every search path was refused (HTTP 429)",
+        chrono::Utc::now(),
+    );
+
+    let (s, body) = get(&state, "/api/v1/indexers/health").await;
+    assert_eq!(s, StatusCode::OK);
+    let entry = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["indexer"] == serde_json::json!(ix_id))
+        .expect("a resting indexer appears in the health view");
+    assert_eq!(entry["rest_reason"], "rate_limited");
+    assert!(entry["resting_until"].is_string());
+    assert!(entry["rest_error"].as_str().unwrap().contains("HTTP 429"));
+
+    // A resting indexer is not asked by the manual search.
+    let (s, body) = get(&state, "/api/v1/search?q=Sintel").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        body.as_array().unwrap().is_empty(),
+        "the only indexer rests"
+    );
+
+    pacing.record_success(id);
+}

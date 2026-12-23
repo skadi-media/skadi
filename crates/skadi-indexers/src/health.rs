@@ -250,11 +250,23 @@ impl HealthTracked {
         match &r {
             Ok(_) => {
                 indexer_health().record_success(id);
+                crate::pacing::indexer_pacing().record_success(id);
                 tracing::debug!(indexer = %id, op, latency_ms, count = count.unwrap_or(0), "indexer call ok");
             }
             Err(e) => {
                 indexer_health().record_failure(id, e.to_string());
                 tracing::warn!(indexer = %id, op, latency_ms, error = %e, "indexer call failed");
+                // Back off after a 429 or repeated failures (SKADI-T-0831).
+                if let Some(rest) =
+                    crate::pacing::indexer_pacing().record_failure(id, &e.to_string(), Utc::now())
+                {
+                    tracing::warn!(
+                        indexer = %id,
+                        until = %rest.until,
+                        reason = rest.reason.as_str(),
+                        "indexer resting"
+                    );
+                }
             }
         }
         r
@@ -306,12 +318,19 @@ impl Indexer for HealthTracked {
         self.inner.capabilities().await
     }
     async fn search(&self, query: &dyn SearchQuery) -> Result<Vec<Release>> {
+        // Keep the indexer's minimum gap (SKADI-T-0831), before the clock starts.
+        crate::pacing::indexer_pacing()
+            .wait_turn(self.inner.id())
+            .await;
         let start = std::time::Instant::now();
         let r = self.inner.search(query).await;
         let count = r.as_ref().ok().map(Vec::len);
         self.finish("search", start, count, r)
     }
     async fn rss(&self) -> Result<Vec<Release>> {
+        crate::pacing::indexer_pacing()
+            .wait_turn(self.inner.id())
+            .await;
         let start = std::time::Instant::now();
         let r = self.inner.rss().await;
         let count = r.as_ref().ok().map(Vec::len);

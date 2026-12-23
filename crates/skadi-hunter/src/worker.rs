@@ -847,6 +847,13 @@ where
         if crate::pipeline::search_circuit_open(indexer_health().get(idx.id()).as_ref(), now) {
             continue;
         }
+        // Resting after a 429 or repeated failures (SKADI-T-0831).
+        if skadi_indexers::indexer_pacing()
+            .resting(idx.id(), now)
+            .is_some()
+        {
+            continue;
+        }
         probed.push(idx.id());
         match idx.rss().await {
             Ok(rs) => feed.extend(rs),
@@ -862,6 +869,7 @@ where
     if probed.len() >= 2 && failed == probed.len() {
         for id in &probed {
             indexer_health().forgive(*id);
+            skadi_indexers::indexer_pacing().forgive(*id);
         }
     }
     if feed.is_empty() {
@@ -1038,6 +1046,12 @@ impl Worker for HunterWorker {
                             // tick so it tunes live like the other two.
                             let rate_pct = get("indexer_breaker_rate_pct").unwrap_or(60).clamp(0, 100) as u32;
                             crate::pipeline::set_circuit_config_full(threshold, cooldown, rate_pct);
+                            // Minimum gap between two requests to one indexer
+                            // (SKADI-T-0831), live-tunable.
+                            skadi_indexers::pacing::set_default_gap(
+                                get("indexer_min_gap_secs")
+                                    .map_or(skadi_indexers::pacing::DEFAULT_MIN_GAP_SECS, |s| s.clamp(0, 600) as u64),
+                            );
                             // Reachability-over-quality policy (SKADI-T-0598), live-tunable.
                             let prefer = entries
                                 .iter()

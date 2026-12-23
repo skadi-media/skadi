@@ -89,6 +89,20 @@ async fn send_with_retry(
     }
 }
 
+/// A `Retry-After` header as a wait: seconds, or an HTTP date.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let when = DateTime::parse_from_rfc2822(raw).ok()?;
+    (when.with_timezone(&Utc) - Utc::now()).to_std().ok()
+}
+
 impl HttpFetcher {
     /// Tie this fetcher's counters to an indexer (SKADI-T-0552).
     pub fn track_as(&self, id: skadi_core::IndexerId) {
@@ -249,6 +263,13 @@ impl EngineFetcher for HttpFetcher {
             .await
             .map_err(|e| FetchError(error_chain(&e)))?;
         let status = resp.status().as_u16();
+        // A 429's `Retry-After` sets how long the indexer rests (SKADI-T-0831).
+        if status == 429
+            && let Some(id) = self.indexer.get()
+            && let Some(wait) = retry_after(resp.headers())
+        {
+            crate::pacing::indexer_pacing().note_retry_after(*id, wait);
+        }
         let final_url = resp.url().to_string();
         let body = resp.text().await.map_err(|e| FetchError(error_chain(&e)))?;
 
@@ -608,6 +629,8 @@ impl Indexer for CardigannIndexer {
         }
         let mut out: Vec<Release> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut answered = false;
+        let mut last_err: Option<AppError> = None;
         for title in titles {
             // One alias failing (a tracker hiccup, a 403 on a odd query) must not
             // lose the results the others found — the whole point is more
@@ -621,18 +644,43 @@ impl Indexer for CardigannIndexer {
                 .await
             {
                 Ok(rels) => {
+                    answered = true;
                     for r in rels {
                         if seen.insert(crate::release_key(&r)) {
                             out.push(r);
                         }
                     }
                 }
-                Err(e) => tracing::warn!(
-                    indexer = %self.def.id,
-                    alias = %title,
-                    "cardigann alias search failed (continuing): {e}"
-                ),
+                Err(e) => {
+                    // A tracker that refused (403) or rate-limited (429) one
+                    // alias refuses the next one too: stop asking it and
+                    // report the refusal, so the indexer backs off
+                    // (SKADI-T-0831). Live, The Pirate Bay answered 429 and
+                    // every further alias added to the count. What earlier
+                    // aliases found is dropped with it: an empty success
+                    // would clear the back-off.
+                    if crate::pacing::is_refused(&e.to_string()) {
+                        tracing::warn!(
+                            indexer = %self.def.id,
+                            alias = %title,
+                            "cardigann alias search refused (stopping): {e}"
+                        );
+                        return Err(e);
+                    }
+                    tracing::warn!(
+                        indexer = %self.def.id,
+                        alias = %title,
+                        "cardigann alias search failed (continuing): {e}"
+                    );
+                    last_err = Some(e);
+                }
             }
+        }
+        // Every alias failed: report it, so health and pacing see the failure
+        // instead of an empty success (SKADI-T-0831). One alias that answered
+        // keeps the partial result.
+        if !answered && let Some(e) = last_err {
+            return Err(e);
         }
         Ok(out)
     }
@@ -1417,6 +1465,64 @@ search:
             "both alias searches carried the episode code"
         );
         assert!(releases.iter().all(|r| r.title.contains("S04E35")));
+    }
+
+    /// SKADI-T-0831: a 429 on one alias stops the alias loop, fails the search
+    /// and notes the tracker's `Retry-After` for the indexer's rest.
+    #[tokio::test]
+    async fn a_rate_limited_alias_stops_the_search_and_notes_retry_after() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .and(query_param("q", "First"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "90"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .and(query_param("q", "Second"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[]"))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let def_yaml = r#"
+id: synthrl
+name: SynthRL
+type: public
+caps:
+  categorymappings: [{id: "1", cat: Movies}]
+  modes: {search: [q]}
+search:
+  paths:
+    - path: "search?q={{ .Keywords }}"
+      response: {type: json}
+  rows: {selector: "$"}
+  fields:
+    title: {selector: name}
+    infohash: {selector: info_hash}
+"#;
+        let mut def = skadi_cardigann::parse_definition(def_yaml).unwrap();
+        def.links = vec![server.uri()];
+        let id = IndexerId::new();
+        let idx = CardigannIndexer::new(id, Arc::new(def), &BTreeMap::new(), None, None, None);
+        let err = idx
+            .search(&q(&["First", "Second"], vec![]))
+            .await
+            .expect_err("a refused alias fails the search");
+        assert!(crate::pacing::is_rate_limited(&err.to_string()), "{err}");
+        let now = Utc::now();
+        let rest = crate::pacing::indexer_pacing()
+            .record_failure(id, &err.to_string(), now)
+            .expect("a 429 rests the indexer");
+        assert_eq!(
+            (rest.until - now).num_seconds(),
+            90,
+            "the tracker's Retry-After"
+        );
     }
 }
 

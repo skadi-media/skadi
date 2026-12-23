@@ -229,7 +229,13 @@ impl WantedQuery for AudiobookWantedQuery {
                 if !file.monitored {
                     continue;
                 }
-                if wants_acquire(&file.status, now) {
+                // Due, or failed and changed since in what the search asks
+                // for (SKADI-T-0834).
+                if wants_acquire(&file.status, now)
+                    || skadi_hunter::rest::search_changed(&file.status, || {
+                        self.seed_for(book, file, None)
+                    })
+                {
                     // First acquisition: no held quality/score to upgrade over.
                     out.push(self.seed_for(book, file, None));
                 }
@@ -526,6 +532,55 @@ mod tests {
         assert_ne!(work_key(&book("Blood of Elves", "Someone Else")), base);
     }
 
+    /// A failed book waits out its backoff unless what its search asks for
+    /// changed since (SKADI-T-0834).
+    #[tokio::test]
+    async fn a_change_to_what_the_search_asks_for_ends_a_failed_wait() {
+        let (_d, store) = fresh_store().await;
+        let (profile, _, _) = audiobook_profile();
+        let mut book = Book::new(
+            ExternalIds {
+                asin: Some(AsinId("B1".into())),
+                ..Default::default()
+            },
+            "The Way of Kings",
+            ProfileId::new(),
+            RootFolder::new("/audiobooks"),
+        );
+        book.year = Some(2010);
+        book.authors = vec!["Brandon Sanderson".into()];
+        store.upsert_book(&book).await.unwrap();
+        let file = BookFile::missing(book.id);
+        store.upsert_book_file(&file).await.unwrap();
+        let store = Arc::new(store);
+        let q = AudiobookWantedQuery::new(store.clone(), WantedScoring { profile });
+        let seeds = q.wanted().await.unwrap();
+        assert_eq!(seeds.len(), 1);
+        let fp = skadi_hunter::rest::fingerprint_text(seeds[0].fingerprint());
+        store
+            .set_book_file_status(
+                file.id,
+                AcquisitionStatus::Failed {
+                    reason: skadi_core::FailureReason::NoSuitableRelease,
+                    retry_at: Some(chrono::Utc::now() + chrono::Duration::hours(24)),
+                    attempts: 2,
+                    searched_for: Some(fp),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(q.wanted().await.unwrap().is_empty(), "unchanged: it waits");
+
+        let mut renamed = book.clone();
+        renamed.authors = vec!["B. Sanderson".into()];
+        store.upsert_book(&renamed).await.unwrap();
+        assert_eq!(
+            q.wanted().await.unwrap().len(),
+            1,
+            "a new alias ends the wait"
+        );
+    }
+
     #[tokio::test]
     async fn wanted_returns_missing_files_on_monitored_books_only() {
         let (_d, store) = fresh_store().await;
@@ -568,6 +623,7 @@ mod tests {
                 reason: skadi_core::FailureReason::DownloadFailed("flaky".into()),
                 retry_at: Some(now - chrono::Duration::minutes(1)),
                 attempts: 0,
+                searched_for: None,
             },
         )
         .await;
@@ -580,6 +636,7 @@ mod tests {
                 reason: skadi_core::FailureReason::DownloadFailed("flaky".into()),
                 retry_at: Some(now + chrono::Duration::hours(1)),
                 attempts: 0,
+                searched_for: None,
             },
         )
         .await;
@@ -592,6 +649,7 @@ mod tests {
                 reason: skadi_core::FailureReason::NoSuitableRelease,
                 retry_at: None,
                 attempts: 0,
+                searched_for: None,
             },
         )
         .await;
@@ -718,6 +776,7 @@ mod tests {
             reason: skadi_core::FailureReason::ImportFailed("no placed files".into()),
             retry_at: Some(Utc::now() - chrono::Duration::minutes(1)),
             attempts: 3,
+            searched_for: None,
         };
         // Demoted with the file present + a recorded quality → restored as-is.
         seed(

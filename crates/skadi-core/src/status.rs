@@ -155,6 +155,13 @@ pub enum AcquisitionStatus {
         /// `#[serde(default)]` so pre-existing persisted statuses load as `0`.
         #[serde(default)]
         attempts: u32,
+        /// A fingerprint of what the failed run searched for: titles, year,
+        /// external ids, quality profile, held quality (SKADI-T-0834). The
+        /// sweep ends the wait early when the item's fingerprint no longer
+        /// matches. `None` on rows written before it existed, and on statuses
+        /// not written by a run: those wait out `retry_at`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        searched_for: Option<String>,
     },
 }
 
@@ -184,6 +191,28 @@ impl AcquisitionStatus {
                 Self::Imported { file: b, quality: qb, .. },
             ) if a == b && qa == qb
         )
+    }
+
+    /// This status with its wait ended: a `Failed` whose `retry_at` is still
+    /// ahead becomes due at `now`, its attempt count kept so the next failure
+    /// still climbs the ladder (SKADI-T-0834). `None` when there is no wait to
+    /// end.
+    #[must_use]
+    pub fn with_wait_ended(&self, now: DateTime<Utc>) -> Option<Self> {
+        match self {
+            Self::Failed {
+                reason,
+                retry_at: Some(t),
+                attempts,
+                searched_for,
+            } if *t > now => Some(Self::Failed {
+                reason: reason.clone(),
+                retry_at: Some(now),
+                attempts: *attempts,
+                searched_for: searched_for.clone(),
+            }),
+            _ => None,
+        }
     }
 
     fn kind(&self) -> StatusKind {
@@ -248,6 +277,39 @@ mod tests {
         assert!(!imported("/a.mkv", q, 0).is_same_import(&imported("/b.mkv", q, 0)));
         assert!(!imported("/a.mkv", q, 0).is_same_import(&imported("/a.mkv", QualityId::new(), 0)));
         assert!(!AcquisitionStatus::Missing.is_same_import(&imported("/a.mkv", q, 0)));
+    }
+
+    #[test]
+    fn ending_a_wait_keeps_the_attempts() {
+        let now = Utc::now();
+        let failed = |retry_at: Option<DateTime<Utc>>| AcquisitionStatus::Failed {
+            reason: FailureReason::NoSuitableRelease,
+            retry_at,
+            attempts: 3,
+            searched_for: Some("ab".into()),
+        };
+        let ahead = failed(Some(now + chrono::Duration::hours(24)));
+        assert_eq!(ahead.with_wait_ended(now), Some(failed(Some(now))));
+        // Already due, no wait at all, or not failed: nothing to end.
+        assert_eq!(failed(Some(now)).with_wait_ended(now), None);
+        assert_eq!(failed(None).with_wait_ended(now), None);
+        assert_eq!(AcquisitionStatus::Missing.with_wait_ended(now), None);
+    }
+
+    #[test]
+    fn a_failed_row_without_a_fingerprint_still_loads() {
+        let json = r#"{"Failed":{"reason":"NoSuitableRelease","retry_at":null,"attempts":2}}"#;
+        let s: AcquisitionStatus = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            s,
+            AcquisitionStatus::Failed {
+                attempts: 2,
+                searched_for: None,
+                ..
+            }
+        ));
+        // And `None` is not written, so the row reads as before.
+        assert!(!serde_json::to_string(&s).unwrap().contains("searched_for"));
     }
 
     fn searching() -> AcquisitionStatus {

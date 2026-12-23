@@ -100,6 +100,7 @@ async fn failed_past(w: &mut World, title: String, author: String, asin: String,
         reason: FailureReason::DownloadFailed("flaky".into()),
         retry_at: Some(Utc::now() - chrono::Duration::minutes(m)),
         attempts: 1,
+        searched_for: None,
     };
     w.save_book_with_file(&title, &author, &asin, true, status)
         .await;
@@ -113,6 +114,7 @@ async fn failed_future(w: &mut World, title: String, author: String, asin: Strin
         reason: FailureReason::DownloadFailed("flaky".into()),
         retry_at: Some(Utc::now() + chrono::Duration::minutes(m)),
         attempts: 1,
+        searched_for: None,
     };
     w.save_book_with_file(&title, &author, &asin, true, status)
         .await;
@@ -126,6 +128,7 @@ async fn failed_terminal(w: &mut World, title: String, author: String, asin: Str
         reason: FailureReason::NoSuitableRelease,
         retry_at: None,
         attempts: 3,
+        searched_for: None,
     };
     w.save_book_with_file(&title, &author, &asin, true, status)
         .await;
@@ -201,6 +204,7 @@ async fn overwritten_failed(w: &mut World, asin: String) {
                 reason: FailureReason::ImportFailed("no placed files".into()),
                 retry_at: Some(Utc::now() - chrono::Duration::minutes(1)),
                 attempts: 3,
+                searched_for: None,
             },
         )
         .await

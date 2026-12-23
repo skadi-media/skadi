@@ -117,6 +117,7 @@ pub fn status_named(name: &str) -> AcquisitionStatus {
             reason: FailureReason::NoSuitableRelease,
             retry_at: None,
             attempts: 0,
+            searched_for: None,
         },
         other => panic!("unknown status {other}"),
     }

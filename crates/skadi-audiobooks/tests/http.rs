@@ -1230,3 +1230,56 @@ async fn the_book_cover_is_listed_and_served_by_skadi() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(fetch.calls(), 1);
 }
+
+/// SKADI-T-0834: setting a book to monitored again ends the wait of a failed
+/// file and keeps its attempt count. Unmonitoring it does not.
+#[tokio::test]
+async fn monitoring_a_book_again_ends_a_failed_wait() {
+    let h = harness().await;
+    let book = skadi_audiobooks::Book::new(
+        skadi_core::ExternalIds::default(),
+        "The Way of Kings",
+        skadi_core::ProfileId::new(),
+        skadi_core::RootFolder::new("/library/audiobook"),
+    );
+    h.store.upsert_book(&book).await.unwrap();
+    let file = skadi_audiobooks::BookFile::missing(book.id);
+    h.store.upsert_book_file(&file).await.unwrap();
+    let failed = AcquisitionStatus::Failed {
+        reason: skadi_core::FailureReason::NoSuitableRelease,
+        retry_at: Some(chrono::Utc::now() + chrono::Duration::hours(24)),
+        attempts: 3,
+        searched_for: Some("0123456789abcdef".into()),
+    };
+    h.store
+        .set_book_file_status(file.id, failed.clone())
+        .await
+        .unwrap();
+    let status = || async {
+        h.store
+            .get_book_file(file.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+    };
+    let path = format!("/books/{}", book.id);
+    let patch = |m: bool| {
+        call(
+            h.http.routes(),
+            "PATCH",
+            &path,
+            Some(json!({ "monitored": m })),
+        )
+    };
+
+    assert_eq!(patch(true).await.0, StatusCode::OK);
+    assert_eq!(status().await, failed, "already monitored: no change");
+    assert_eq!(patch(false).await.0, StatusCode::OK);
+    assert_eq!(status().await, failed);
+    assert_eq!(patch(true).await.0, StatusCode::OK);
+    assert!(matches!(
+        status().await,
+        AcquisitionStatus::Failed { retry_at: Some(t), attempts: 3, .. } if t <= chrono::Utc::now()
+    ));
+}

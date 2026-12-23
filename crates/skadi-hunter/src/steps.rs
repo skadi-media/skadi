@@ -389,11 +389,13 @@ fn failed_after_search_error(
     prior_attempts: u32,
     message: String,
     now: chrono::DateTime<Utc>,
+    searched_for: Option<String>,
 ) -> AcquisitionStatus {
     AcquisitionStatus::Failed {
         reason: FailureReason::Other(message),
         retry_at: Some(now + search_error_retry()),
         attempts: prior_attempts,
+        searched_for,
     }
 }
 
@@ -406,6 +408,22 @@ fn rest_fingerprint(state: &AcquireState) -> u64 {
         state.current_format_score,
         state.current_unplayable,
     )
+}
+
+/// The fingerprint a `Failed` row of this run keeps, so the sweep can end
+/// its wait when the item changes (SKADI-T-0834). The same test as the rest,
+/// taken in the shape the sweep's `wanted()` seed has: a failed item is
+/// offered as a first acquisition, with no held quality or score. An upgrade
+/// whose transfer failed writes `Failed` too, and with its held quality in
+/// the fingerprint the next sweep would see a change and search it at once.
+fn searched_for(state: &AcquireState) -> String {
+    crate::rest::fingerprint_text(crate::rest::fingerprint(
+        &state.request,
+        state.profile,
+        None,
+        None,
+        state.current_unplayable,
+    ))
 }
 
 /// Rest a run's item after "no suitable release" (SKADI-T-0832).
@@ -433,7 +451,12 @@ async fn record_search_failed(state: &AcquireState, message: String) {
         .status
         .set_status(
             &state.acquirable,
-            failed_after_search_error(state.prior_not_found_attempts, message, Utc::now()),
+            failed_after_search_error(
+                state.prior_not_found_attempts,
+                message,
+                Utc::now(),
+                Some(searched_for(state)),
+            ),
         )
         .await;
     if !keeps_failed(&svc, state).await {
@@ -507,6 +530,7 @@ async fn write_retry_failed_with(
                 reason,
                 retry_at: Some(retry_at),
                 attempts,
+                searched_for: Some(searched_for(state)),
             },
         )
         .await;
@@ -949,6 +973,7 @@ pub async fn decide(context: &mut Context<Value>) -> Result<()> {
                             reason: FailureReason::NoSuitableRelease,
                             retry_at: Some(retry_at),
                             attempts,
+                            searched_for: Some(searched_for(&state)),
                         },
                     )
                     .await;
@@ -2310,14 +2335,46 @@ mod tests {
         );
     }
 
+    /// A `Failed` row keeps the fingerprint the sweep's `wanted()` seed will
+    /// have: no held quality, even when an upgrade's transfer failed
+    /// (SKADI-T-0834). With it, that row would look changed on every sweep.
+    #[test]
+    fn a_failed_row_keeps_the_first_acquisition_fingerprint() {
+        let seed = crate::AcquireSeed {
+            acquirable: skadi_importer::AcquirableRef("ed-1".into()),
+            request: crate::SearchSpec {
+                kind: skadi_core::MediaKind::Movie,
+                trigger: crate::SearchTrigger::Automatic,
+                titles: vec!["The Matrix".into()],
+                year: Some(1999),
+                external_ids: skadi_core::ExternalIds::default(),
+                categories: vec![],
+                tv: None,
+                series: None,
+                tags: None,
+                original_language: None,
+            },
+            profile: skadi_core::ProfileId::new(),
+            current_quality: None,
+            current_format_score: None,
+            current_unplayable: false,
+        };
+        let first = crate::rest::fingerprint_text(seed.fingerprint());
+        let upgrade =
+            AcquireState::new(seed.acquirable.clone(), seed.request.clone(), seed.profile)
+                .with_current(Some(skadi_core::QualityId::new()), Some(10));
+        assert_eq!(searched_for(&upgrade), first);
+    }
+
     #[test]
     fn search_error_keeps_the_not_found_ladder_where_it_was() {
         let now = Utc::now();
-        match failed_after_search_error(6, "search: boom".into(), now) {
+        match failed_after_search_error(6, "search: boom".into(), now, None) {
             AcquisitionStatus::Failed {
                 reason,
                 retry_at,
                 attempts,
+                ..
             } => {
                 assert_eq!(attempts, 6, "an error is not a not-found attempt");
                 assert_eq!(retry_at, Some(now + search_error_retry()));

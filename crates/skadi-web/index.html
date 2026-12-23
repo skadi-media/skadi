@@ -24,6 +24,12 @@
     <link data-trunk rel="copy-file" href="manifest.webmanifest" />
     <link data-trunk rel="copy-file" href="icon-192.png" />
     <link data-trunk rel="copy-file" href="icon-512.png" />
+    <!-- hls.js 1.7.5, light build, Apache-2.0 (vendor/hls.js-LICENSE); its
+         source-map line removed. The video player loads it only for a file
+         whose audio the browser cannot play (SKADI-T-0812). The version is in
+         the name, so the service worker's cache-first rule cannot keep an old
+         copy. -->
+    <link data-trunk rel="copy-file" href="vendor/hls-1.7.5.light.min.js" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon-192.png" />
     <link rel="apple-touch-icon" href="/icon-192.png" />

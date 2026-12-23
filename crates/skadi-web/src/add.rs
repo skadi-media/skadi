@@ -17,9 +17,20 @@ use crate::api;
 /// `/add` — choose a domain, then search it (movies / TV / audiobooks).
 #[component]
 pub fn AddPage() -> impl IntoView {
-    let query = RwSignal::new(String::new());
+    // The search of the top bar opens this page with a title and a kind in
+    // the address (`/add?kind=tv&q=Ashfall`): the search is then made at once
+    // (SKADI-T-0823).
+    let asked = crate::library_url::param("q").unwrap_or_default();
+    let query = RwSignal::new(asked.clone());
     // The domain the search is scoped to: "movie" (default), "tv", or "audiobook".
-    let domain = RwSignal::new("movie".to_string());
+    let domain = RwSignal::new(
+        crate::library_url::pick(
+            crate::library_url::param("kind").as_deref(),
+            ["tv", "audiobook"],
+            "movie",
+        )
+        .to_string(),
+    );
     let movie_hits = RwSignal::new(Vec::<api::MovieSearchResult>::new());
     let series_hits = RwSignal::new(Vec::<api::SeriesSearchResult>::new());
     let book_hits = RwSignal::new(Vec::<api::BookSearchResult>::new());
@@ -79,6 +90,10 @@ pub fn AddPage() -> impl IntoView {
             searching.set(false);
         });
     };
+
+    if !asked.trim().is_empty() {
+        do_search();
+    }
 
     // Switching domain clears the stale results (and the "searched" flag).
     let on_domain_change = move |_: String| {

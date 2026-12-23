@@ -65,6 +65,9 @@ pub struct MoviesHttp {
     /// Posters served by Skadi (SKADI-T-0809); `None` leaves lists with the
     /// provider's URL only.
     posters: Option<Arc<skadi_api::posters::PosterCache>>,
+    /// The browser audio stream (SKADI-T-0811); `None` answers its routes
+    /// with 503.
+    hls: Option<skadi_api::hls::HlsService>,
 }
 
 impl MoviesHttp {
@@ -81,7 +84,15 @@ impl MoviesHttp {
             provider,
             runner,
             posters: None,
+            hls: None,
         }
+    }
+
+    /// Serve the browser audio stream from `hls` (SKADI-T-0811).
+    #[must_use]
+    pub fn with_hls(mut self, hls: skadi_api::hls::HlsService) -> Self {
+        self.hls = Some(hls);
+        self
     }
 
     /// Serve posters from `cache` and list them as `poster_src` (SKADI-T-0809).
@@ -122,6 +133,17 @@ impl HttpModule for MoviesHttp {
             .route("/movies/{id}/editions/{eid}/video", get(edition_video))
             .route("/movies/{id}/editions/{eid}/subtitles", get(edition_subtitles))
             .route("/movies/{id}/editions/{eid}/subtitles/{n}", get(edition_subtitle))
+            // The video with its audio as stereo AAC, for browsers (SKADI-T-0811).
+            .route("/movies/{id}/editions/{eid}/stream.m3u8", get(edition_stream))
+            .route("/movies/{id}/editions/{eid}/audio-tracks", get(edition_audio_tracks))
+            .route(
+                "/movies/{id}/editions/{eid}/stream/{session}/{segment}",
+                get(edition_stream_segment),
+            )
+            .route(
+                "/movies/{id}/editions/{eid}/stream/{session}/end",
+                post(edition_stream_end),
+            )
             // Interactive search + manual grab (SKADI-T-0114): list scored
             // candidate releases for an edition, and grab a chosen one.
             .route(
@@ -2435,6 +2457,59 @@ async fn edition_video(
 ) -> Result<Response, ApiError> {
     let path = edition_video_path(&http, member, &id, &eid).await?;
     skadi_api::ranged::serve_file_range(&path, &headers, "video").await
+}
+
+/// `GET /movies/{id}/editions/{eid}/audio-tracks` — the file's audio tracks, with
+/// codec, channels, language, title and default flag, in the order the
+/// stream's `audio` index uses (SKADI-T-0811).
+async fn edition_audio_tracks(
+    State(http): State<MoviesHttp>,
+    member: Option<axum::extract::Extension<skadi_api::household::Member>>,
+    Path((id, eid)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let path = edition_video_path(&http, member, &id, &eid).await?;
+    Ok(skadi_api::hls::serve_tracks(http.hls.as_ref(), &path).await)
+}
+
+/// `GET /movies/{id}/editions/{eid}/stream.m3u8` — an HLS playlist of the
+/// edition with its audio converted to stereo AAC, for a browser that cannot
+/// decode the file's audio (SKADI-T-0811). `?audio=N` picks the track.
+async fn edition_stream(
+    State(http): State<MoviesHttp>,
+    member: Option<axum::extract::Extension<skadi_api::household::Member>>,
+    Path((id, eid)): Path<(String, String)>,
+    Query(q): Query<skadi_api::hls::StreamQuery>,
+) -> Result<Response, ApiError> {
+    let path = edition_video_path(&http, member, &id, &eid).await?;
+    Ok(skadi_api::hls::serve_playlist(http.hls.as_ref(), &path, &q).await)
+}
+
+/// `GET /movies/{id}/editions/{eid}/stream/{session}/{n}.ts` — one segment
+/// of the stream, made on demand (SKADI-T-0811).
+async fn edition_stream_segment(
+    State(http): State<MoviesHttp>,
+    member: Option<axum::extract::Extension<skadi_api::household::Member>>,
+    Path((id, eid, session, segment)): Path<(String, String, String, String)>,
+    Query(q): Query<skadi_api::hls::StreamQuery>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let path = edition_video_path(&http, member, &id, &eid).await?;
+    Ok(
+        skadi_api::hls::serve_segment(http.hls.as_ref(), &path, &session, &segment, &q, &headers)
+            .await,
+    )
+}
+
+/// `POST /movies/{id}/editions/{eid}/stream/{session}/end` — the viewer
+/// stopped; the session's segments go when no one else plays them
+/// (SKADI-T-0811).
+async fn edition_stream_end(
+    State(http): State<MoviesHttp>,
+    member: Option<axum::extract::Extension<skadi_api::household::Member>>,
+    Path((id, eid, session)): Path<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    edition_video_path(&http, member, &id, &eid).await?;
+    Ok(skadi_api::hls::serve_end(http.hls.as_ref(), &session))
 }
 
 /// The imported file of edition `eid` of movie `id`, after the same checks the

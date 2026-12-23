@@ -86,6 +86,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # The browser audio stream's test runs the real ffmpeg on a generated
+      # clip (SKADI-T-0811); without it the test prints SKIPPED.
+      - name: Install ffmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+
       - name: Run unit tests
         run: cargo test --workspace --lib -- --test-threads=1
 

@@ -788,8 +788,16 @@ async fn run_daemon(logs: skadi_api::logbuf::LogBuffer) -> Result<()> {
         ))
     };
     let audiobooks_http = audiobooks_http.with_posters(posters.clone());
+    // The browser audio stream (SKADI-T-0811): HLS with the audio as stereo
+    // AAC, segments in a scratch folder on local disk (the download buffer
+    // by default). Creating it clears what a crash left there.
+    let hls = skadi_api::hls::HlsService::new(
+        skadi_api::hls::HlsSettings::from_config(&config_view)
+            .context("reading the playback.hls_* settings")?,
+    );
     let movies_http = MoviesHttp::new(module.store(), provider.clone(), module.runner())
-        .with_posters(posters.clone());
+        .with_posters(posters.clone())
+        .with_hls(hls.clone());
     // `with_provider` is what makes movies addable from an import list
     // (SKADI-T-0511): the hook goes through `add_movie`, which needs metadata.
     let movies_library: Arc<dyn skadi_api::LibraryProvider> =
@@ -797,7 +805,8 @@ async fn run_daemon(logs: skadi_api::logbuf::LogBuffer) -> Result<()> {
 
     let television_http =
         TelevisionHttp::new(television.store(), tv_provider.clone(), television.runner())
-            .with_posters(posters);
+            .with_posters(posters)
+            .with_hls(hls.clone());
     // `with_provider` is what makes series addable from an import list
     // (SKADI-T-0564); the hook goes through `add_series`, which needs metadata.
     let television_library: Arc<dyn skadi_api::LibraryProvider> =
@@ -936,6 +945,9 @@ async fn run_daemon(logs: skadi_api::logbuf::LogBuffer) -> Result<()> {
         state.clone(),
         state.cancel.clone(),
     ));
+    // The browser audio stream's ffmpeg limits and segment sweep
+    // (SKADI-T-0811); on shutdown it stops every ffmpeg and clears its folder.
+    tokio::spawn(hls.run(state.cancel.clone()));
 
     let reloaders: Vec<Arc<dyn skadi_api::ProviderReloader>> =
         vec![module.clone(), television.clone(), audiobooks.clone()];

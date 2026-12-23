@@ -364,7 +364,7 @@ fn acquirable_replaced(
 /// miss, then backing off for chronically-absent titles so we don't hammer indexers
 /// (content availability changes over time — new releases, seeders, indexers). The
 /// `attempts` arg is the 1-based consecutive not-found count.
-fn not_found_backoff(attempts: u32) -> chrono::Duration {
+pub(crate) fn not_found_backoff(attempts: u32) -> chrono::Duration {
     let hours = match attempts {
         0 | 1 => 6,
         2 => 12,
@@ -397,14 +397,52 @@ fn failed_after_search_error(
     }
 }
 
+/// The [`crate::rest`] fingerprint of this run's item.
+fn rest_fingerprint(state: &AcquireState) -> u64 {
+    crate::rest::fingerprint(
+        &state.request,
+        state.profile,
+        state.current_quality,
+        state.current_format_score,
+        state.current_unplayable,
+    )
+}
+
+/// Rest a run's item after "no suitable release" (SKADI-T-0832).
+fn rest_not_found(state: &AcquireState) {
+    let until = crate::rest::search_rest().record_not_found(
+        &state.acquirable.0,
+        rest_fingerprint(state),
+        Utc::now(),
+    );
+    tracing::debug!(acquirable = %state.acquirable.0, %until, "no suitable release; resting");
+}
+
+/// Whether the status sink kept the `Failed` just written for this run's
+/// item. A season-pack ref has no row, so it does not (SKADI-T-0832).
+async fn keeps_failed(svc: &HunterServices, state: &AcquireState) -> bool {
+    matches!(
+        svc.status.get_status(&state.acquirable).await,
+        Ok(Some(AcquisitionStatus::Failed { .. }))
+    )
+}
+
 async fn record_search_failed(state: &AcquireState, message: String) {
-    let _ = services_for(state.request.kind)
+    let svc = services_for(state.request.kind);
+    let _ = svc
         .status
         .set_status(
             &state.acquirable,
             failed_after_search_error(state.prior_not_found_attempts, message, Utc::now()),
         )
         .await;
+    if !keeps_failed(&svc, state).await {
+        crate::rest::search_rest().record_error(
+            &state.acquirable.0,
+            rest_fingerprint(state),
+            Utc::now() + search_error_retry(),
+        );
+    }
 }
 
 /// Persist `Failed` with a **retry-after backoff** for a *transfer* failure
@@ -811,10 +849,18 @@ pub async fn search(context: &mut Context<Value>) -> Result<()> {
         )
     };
     let result = pipeline::search(&mut state, &svc.indexers).await;
-    if let Err(ref e) = result
-        && !is_upgrade
-    {
-        record_search_failed(&state, format!("search: {e}")).await;
+    if let Err(ref e) = result {
+        if is_upgrade {
+            // The held file stays `Imported`; rest the upgrade in memory so the
+            // next sweep does not search it again at once (SKADI-T-0832).
+            crate::rest::search_rest().record_error(
+                &state.acquirable.0,
+                rest_fingerprint(&state),
+                Utc::now() + search_error_retry(),
+            );
+        } else {
+            record_search_failed(&state, format!("search: {e}")).await;
+        }
     }
     // Always write context — even on error, partial candidates aid diagnostics.
     store_state(context, &state)?;
@@ -877,15 +923,20 @@ pub async fn decide(context: &mut Context<Value>) -> Result<()> {
     );
     match result {
         Ok(()) => {
+            // A release was chosen: any rest this item had is over (SKADI-T-0832).
+            crate::rest::search_rest().clear(&state.acquirable.0);
             store_state(context, &state)?;
             Ok(())
         }
         Err(e) => {
             // Upgrade run (SKADI-T-0182): "no strictly-better release" is the
             // normal, common outcome — leave the held file `Imported` untouched
-            // (don't regress it to `Failed`). The next sweep's `upgradable()`
-            // re-emits it for another opportunistic try.
-            if state.current_quality.is_none() {
+            // (don't regress it to `Failed`). The sweep rests it in memory
+            // instead, on the same ladder (SKADI-T-0832): before, `upgradable()`
+            // offered it again on every sweep.
+            if state.current_quality.is_some() {
+                rest_not_found(&state);
+            } else {
                 // First acquisition: no suitable release now — re-check later on
                 // an escalating backoff rather than parking forever (SKADI-T-0177).
                 let attempts = state.prior_not_found_attempts.saturating_add(1);
@@ -901,6 +952,11 @@ pub async fn decide(context: &mut Context<Value>) -> Result<()> {
                         },
                     )
                     .await;
+                // A ref with no row of its own (a season pack) kept no
+                // `Failed`, so nothing held it back: rest it here.
+                if !keeps_failed(&svc, &state).await {
+                    rest_not_found(&state);
+                }
             }
             store_state(context, &state)?;
             Err(e)
@@ -998,12 +1054,23 @@ fn enter_stage(state: &AcquireState, stage: &str) -> Ownership {
             );
         }
         Ownership::Foreign => {
-            tracing::warn!(
-                acquirable = %state.acquirable.0,
-                stage,
-                run_id = state.run_id.as_deref().unwrap_or("-"),
-                "another run for this acquirable is already in flight"
-            );
+            // Once per run, not per stage or monitor poll (SKADI-T-0832).
+            let run_id = state.run_id.as_deref().unwrap_or("-");
+            if crate::tracker::tracker().first_foreign_warning(&state.acquirable.0, run_id) {
+                tracing::warn!(
+                    acquirable = %state.acquirable.0,
+                    stage,
+                    run_id,
+                    "another run for this acquirable is already in flight"
+                );
+            } else {
+                tracing::debug!(
+                    acquirable = %state.acquirable.0,
+                    stage,
+                    run_id,
+                    "another run for this acquirable is already in flight"
+                );
+            }
         }
         Ownership::Mine => {}
     }

@@ -213,6 +213,14 @@ pub struct InFlightTracker {
     /// (SKADI-T-0402). Separate from `runs` because a claim is taken at the
     /// snatch boundary, not when `decide` records a chosen title.
     claims: RwLock<HashMap<String, String>>,
+    /// The season group of each run that has one (SKADI-T-0832): acquirable
+    /// ref → (group key, whether the run is a season pack). A pack and an
+    /// episode of the same season do not run at the same time.
+    groups: RwLock<HashMap<String, (String, bool)>>,
+    /// `(acquirable ref, run id)` of each foreign run already warned about,
+    /// so a replayed run's every monitor poll does not warn again
+    /// (SKADI-T-0832; live: 239 warnings in 2 h).
+    warned_foreign: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 impl InFlightTracker {
@@ -240,6 +248,20 @@ impl InFlightTracker {
         kind: MediaKind,
         acquirable_ref: impl Into<String>,
     ) -> bool {
+        self.try_start_grouped(run_id, kind, acquirable_ref, None)
+    }
+
+    /// [`try_start`](Self::try_start), and also refuse while a run of the same
+    /// season `group` conflicts (SKADI-T-0832): a season pack conflicts with
+    /// every run of its season, an episode only with the season's pack.
+    /// `group` is `(key, is_pack)`, from [`crate::state::SearchSpec::season_group`].
+    pub fn try_start_grouped(
+        &self,
+        run_id: impl Into<String>,
+        kind: MediaKind,
+        acquirable_ref: impl Into<String>,
+        group: Option<(String, bool)>,
+    ) -> bool {
         let acquirable_ref = acquirable_ref.into();
         let Ok(mut runs) = self.runs.write() else {
             return false;
@@ -247,11 +269,35 @@ impl InFlightTracker {
         if runs.contains_key(&acquirable_ref) {
             return false;
         }
+        let Ok(mut groups) = self.groups.write() else {
+            return false;
+        };
+        if let Some((key, is_pack)) = &group {
+            let conflict = groups.iter().any(|(other_ref, (other_key, other_pack))| {
+                other_ref != &acquirable_ref
+                    && other_key == key
+                    && (*is_pack || *other_pack)
+                    && runs.contains_key(other_ref)
+            });
+            if conflict {
+                return false;
+            }
+            groups.insert(acquirable_ref.clone(), (key.clone(), *is_pack));
+        }
         runs.insert(
             acquirable_ref.clone(),
             RunMeta::new(run_id.into(), kind, acquirable_ref),
         );
         true
+    }
+
+    /// Whether this is the first warning about foreign run `run_id` entering a
+    /// stage of `acquirable_ref` (SKADI-T-0832). Later ones log at debug.
+    pub fn first_foreign_warning(&self, acquirable_ref: &str, run_id: &str) -> bool {
+        self.warned_foreign
+            .lock()
+            .map(|mut w| w.insert((acquirable_ref.to_string(), run_id.to_string())))
+            .unwrap_or(true)
     }
 
     /// The `run_id` of the run currently tracked for `acquirable_ref`, if any.
@@ -661,6 +707,12 @@ impl InFlightTracker {
         if let Ok(mut runs) = self.runs.write() {
             runs.remove(acquirable_ref);
         }
+        if let Ok(mut groups) = self.groups.write() {
+            groups.remove(acquirable_ref);
+        }
+        if let Ok(mut warned) = self.warned_foreign.lock() {
+            warned.retain(|(r, _)| r != acquirable_ref);
+        }
         self.release_claims(acquirable_ref);
     }
 
@@ -821,6 +873,51 @@ fn release_key(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SKADI-T-0832: a season pack and an episode of the same season do not
+    /// run at the same time; two episodes of one season may.
+    #[test]
+    fn a_season_pack_and_its_episodes_do_not_run_together() {
+        let t = InFlightTracker::default();
+        let s1 = || Some(("show|s1".to_string(), false));
+        let s1_pack = || Some(("show|s1".to_string(), true));
+        assert!(t.try_start_grouped("r1", MediaKind::Series, "ep-1", s1()));
+        assert!(
+            t.try_start_grouped("r2", MediaKind::Series, "ep-2", s1()),
+            "episodes together"
+        );
+        assert!(
+            !t.try_start_grouped("r3", MediaKind::Series, "season-1", s1_pack()),
+            "the pack waits for the episodes"
+        );
+        // Another season is not held back.
+        assert!(t.try_start_grouped(
+            "r4",
+            MediaKind::Series,
+            "season-2",
+            Some(("show|s2".to_string(), true))
+        ));
+        t.finish("ep-1");
+        t.finish("ep-2");
+        assert!(t.try_start_grouped("r5", MediaKind::Series, "season-1", s1_pack()));
+        assert!(
+            !t.try_start_grouped("r6", MediaKind::Series, "ep-3", s1()),
+            "an episode waits for the pack"
+        );
+        // Without a group (a person's search) nothing is held back.
+        assert!(t.try_start("r7", MediaKind::Series, "ep-3"));
+    }
+
+    /// SKADI-T-0832: a foreign run is warned about once, not on every poll.
+    #[test]
+    fn a_foreign_run_is_warned_about_once() {
+        let t = InFlightTracker::default();
+        assert!(t.first_foreign_warning("ep-1", "old"));
+        assert!(!t.first_foreign_warning("ep-1", "old"));
+        assert!(t.first_foreign_warning("ep-1", "older"));
+        t.finish("ep-1");
+        assert!(t.first_foreign_warning("ep-1", "old"));
+    }
 
     #[test]
     fn start_snapshot_finish() {

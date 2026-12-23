@@ -1409,10 +1409,24 @@ async fn apply_patch(
         .get_book(id)
         .await?
         .ok_or_else(|| ApiError(AppError::NotFound(format!("book {id} not found"))))?;
+    let was_monitored = book.monitored;
     if let Some(m) = patch.monitored {
         book.monitored = m;
     }
     repo(http).upsert_book(&book).await?;
+    if book.monitored && !was_monitored {
+        // Set to monitored again: each failed file waiting out its backoff is
+        // due at once, its attempt count kept (SKADI-T-0834).
+        let now = chrono::Utc::now();
+        for file in &mut book.files {
+            if let Some(due) = file.status.with_wait_ended(now) {
+                repo(http)
+                    .set_book_file_status(file.id, due.clone())
+                    .await?;
+                file.status = due;
+            }
+        }
+    }
     if let Some(tags) = patch.tags {
         use skadi_store::ItemTagRepo;
         http.store

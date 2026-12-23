@@ -1937,3 +1937,75 @@ async fn without_a_poster_cache_the_list_is_unchanged() {
     let (_, list) = call(h.http.routes(), "GET", "/movies", None).await;
     assert!(list[0].get("poster_src").is_none());
 }
+
+/// SKADI-T-0834: setting a film to monitored again ends the wait of a failed
+/// edition, and keeps its attempt count. Unmonitoring it, or a PATCH that
+/// leaves it monitored, does not.
+#[tokio::test]
+async fn monitoring_a_film_again_ends_a_failed_wait() {
+    let h = harness().await;
+    let routes = || h.http.routes();
+    let (profile_id, root_path) = register_profile_and_root(&h.store).await;
+    let (s, created) = call(
+        routes(),
+        "POST",
+        "/movies",
+        Some(
+            serde_json::json!({ "tmdb_id": 603, "profile": profile_id, "root_folder": root_path }),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let mid = created["id"].as_str().unwrap().to_string();
+    let eid = created["editions"][0]["id"].as_str().unwrap().to_string();
+    let edition_id: MovieEditionId = uuid::Uuid::parse_str(&eid).unwrap().into();
+    let ahead = chrono::Utc::now() + chrono::Duration::hours(24);
+    let failed = |retry_at| AcquisitionStatus::Failed {
+        reason: skadi_core::FailureReason::NoSuitableRelease,
+        retry_at: Some(retry_at),
+        attempts: 3,
+        searched_for: Some("0123456789abcdef".into()),
+    };
+    h.store
+        .set_edition_status(edition_id, failed(ahead))
+        .await
+        .unwrap();
+    let status = || async {
+        h.store
+            .get_edition(edition_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+    };
+    let path = format!("/movies/{mid}");
+    let patch = |monitored: bool| {
+        call(
+            routes(),
+            "PATCH",
+            &path,
+            Some(serde_json::json!({ "monitored": monitored })),
+        )
+    };
+
+    // Still monitored: a PATCH that does not change it leaves the wait.
+    assert_eq!(patch(true).await.0, StatusCode::OK);
+    assert_eq!(status().await, failed(ahead));
+    // Unmonitored: the wait stays as it is.
+    assert_eq!(patch(false).await.0, StatusCode::OK);
+    assert_eq!(status().await, failed(ahead));
+    // Monitored again: due now, same attempts.
+    let before = chrono::Utc::now();
+    let (s, body) = patch(true).await;
+    assert_eq!(s, StatusCode::OK);
+    match status().await {
+        AcquisitionStatus::Failed {
+            retry_at: Some(t),
+            attempts: 3,
+            searched_for: Some(_),
+            ..
+        } => assert!(t >= before && t <= chrono::Utc::now(), "due now, got {t}"),
+        other => panic!("expected a due Failed, got {other:?}"),
+    }
+    assert_eq!(body["editions"][0]["status"]["Failed"]["attempts"], 3);
+}

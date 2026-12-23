@@ -241,6 +241,23 @@ to the item (its titles, ids, profile or the quality it holds) or a new episode
 in the season ends it too. A search you start by hand runs at once. A season
 pack and an episode of the same season are not searched at the same time.
 
+A film, episode or book that failed keeps its wait in the database, with a
+fingerprint of what it searched for. The next sweep searches it at once, with
+no wait, when what the search asks for or accepts changed: its titles or
+aliases, year, external ids, original language or quality profile (the profile
+it is assigned, not an edit of the profile's own settings). Setting it, its
+season or its series to monitored again does the same. The attempt count stays,
+so a further miss waits on the next step of the ladder. A metadata refresh that
+changes none of these, a tag change, and a new or enabled indexer leave every
+wait as it is. A failure written by 0.2.8 or older has no fingerprint and waits out
+its time.
+
+A bulk edit makes many items due at once: changing the profile of a whole
+library starts one search for each failed item in it, plus one season-pack
+search for each season with three or more unsatisfied episodes, all at the
+next sweep. The sweep runs `sweep_max_concurrent` (8) at a time, and each
+indexer's own pacing spreads them further.
+
 **Database backup / restore.**
 
 ```sh

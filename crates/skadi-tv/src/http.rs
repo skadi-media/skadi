@@ -646,6 +646,7 @@ async fn apply_patch(
         .await?
         .ok_or_else(|| ApiError(AppError::NotFound(format!("series {id} not found"))))?;
     let mut changed = false;
+    let was_monitored = series.monitored;
     if let Some(m) = req.monitored {
         series.monitored = m;
         changed = true;
@@ -666,6 +667,11 @@ async fn apply_patch(
     }
     if changed {
         repo(http).upsert_series(&series).await?;
+    }
+    if series.monitored && !was_monitored {
+        for ep in &mut series.episodes {
+            end_wait(http, ep).await?;
+        }
     }
     if let Some(tags) = req.tags {
         use skadi_store::ItemTagRepo;
@@ -842,8 +848,27 @@ async fn set_season_monitored_cascade(
     repo(http)
         .set_season_monitored(season_id, monitored)
         .await?;
+    let season_was_monitored = series
+        .seasons
+        .iter()
+        .any(|s| s.id == season_id && s.monitored);
     for ep in series.episodes.iter().filter(|e| e.season == number) {
         repo(http).set_episode_monitored(ep.id, monitored).await?;
+        if monitored && !(season_was_monitored && ep.monitored) {
+            end_wait(http, &mut ep.clone()).await?;
+        }
+    }
+    Ok(())
+}
+
+/// An episode set to monitored again (itself, its season or its series): if
+/// it failed and waits out its backoff, it is due at once, its attempt count
+/// kept (SKADI-T-0834). The other changes that end a wait (titles, ids,
+/// profile) are seen by the sweep.
+async fn end_wait(http: &TelevisionHttp, ep: &mut crate::episode::Episode) -> Result<(), ApiError> {
+    if let Some(due) = ep.status.with_wait_ended(chrono::Utc::now()) {
+        repo(http).set_episode_status(ep.id, due.clone()).await?;
+        ep.status = due;
     }
     Ok(())
 }
@@ -855,14 +880,17 @@ async fn monitor_episode(
     Json(req): Json<MonitorReq>,
 ) -> Result<impl IntoResponse, ApiError> {
     let eid: EpisodeId = parse_id(&eid, "episode")?;
-    if repo(&http).get_episode(eid).await?.is_none() {
+    let Some(mut ep) = repo(&http).get_episode(eid).await? else {
         return Err(ApiError(AppError::NotFound(format!(
             "episode {eid} not found"
         ))));
-    }
+    };
     repo(&http)
         .set_episode_monitored(eid, req.monitored)
         .await?;
+    if req.monitored && !ep.monitored {
+        end_wait(&http, &mut ep).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

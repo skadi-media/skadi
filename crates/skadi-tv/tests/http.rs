@@ -333,6 +333,7 @@ async fn the_summary_view_keeps_what_the_wall_reads_and_drops_the_rest() {
                 attempts: 3,
                 reason: skadi_core::FailureReason::NoSuitableRelease,
                 retry_at: Some(chrono::Utc::now()),
+                searched_for: None,
             },
         )
         .await
@@ -754,6 +755,7 @@ async fn the_summary_list_is_revalidated_by_etag_per_member() {
                 attempts: 1,
                 reason: skadi_core::FailureReason::NoSuitableRelease,
                 retry_at: None,
+                searched_for: None,
             },
         )
         .await
@@ -805,4 +807,67 @@ async fn the_series_poster_is_listed_and_served_by_skadi() {
         assert_eq!(res.headers()["cache-control"], IMMUTABLE);
     }
     assert_eq!(fetch.calls(), 1);
+}
+
+/// SKADI-T-0834: setting an episode, or its series, to monitored again ends
+/// the wait of a failed episode and keeps its attempt count. Unmonitoring
+/// does not.
+#[tokio::test]
+async fn monitoring_an_episode_or_its_series_again_ends_a_failed_wait() {
+    let h = harness().await;
+    let (series, episode) = seed(&h.store).await;
+    let ahead = chrono::Utc::now() + chrono::Duration::hours(24);
+    let failed = AcquisitionStatus::Failed {
+        reason: skadi_core::FailureReason::NoSuitableRelease,
+        retry_at: Some(ahead),
+        attempts: 3,
+        searched_for: Some("0123456789abcdef".into()),
+    };
+    let status = || async { h.store.get_episode(episode).await.unwrap().unwrap().status };
+    let due = |s: AcquisitionStatus| {
+        matches!(s, AcquisitionStatus::Failed { retry_at: Some(t), attempts: 3, .. }
+            if t <= chrono::Utc::now())
+    };
+    let ep_path = format!("/series/{series}/episodes/{episode}/monitor");
+    let series_path = format!("/series/{series}");
+    let monitor_ep = |m: bool| {
+        call(
+            h.http.routes(),
+            "POST",
+            &ep_path,
+            Some(serde_json::json!({ "monitored": m })),
+        )
+    };
+    let patch_series = |m: bool| {
+        call(
+            h.http.routes(),
+            "PATCH",
+            &series_path,
+            Some(serde_json::json!({ "monitored": m })),
+        )
+    };
+
+    // The episode: unmonitor leaves the wait, monitor again ends it.
+    h.store
+        .set_episode_status(episode, failed.clone())
+        .await
+        .unwrap();
+    assert_eq!(monitor_ep(true).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(status().await, failed, "already monitored: no change");
+    assert_eq!(monitor_ep(false).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(status().await, failed);
+    assert_eq!(monitor_ep(true).await.0, StatusCode::NO_CONTENT);
+    assert!(due(status().await));
+
+    // The series: the same.
+    h.store
+        .set_episode_status(episode, failed.clone())
+        .await
+        .unwrap();
+    assert_eq!(patch_series(true).await.0, StatusCode::OK);
+    assert_eq!(status().await, failed, "already monitored: no change");
+    assert_eq!(patch_series(false).await.0, StatusCode::OK);
+    assert_eq!(status().await, failed);
+    assert_eq!(patch_series(true).await.0, StatusCode::OK);
+    assert!(due(status().await));
 }

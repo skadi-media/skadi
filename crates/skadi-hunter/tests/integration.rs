@@ -1800,6 +1800,8 @@ async fn new_grain_no_suitable_release_launches_no_workflow() {
         current_format_score: None,
         current_unplayable: false,
     };
+    // The fingerprint the sweep will compare against (SKADI-T-0834).
+    let expected = skadi_hunter::rest::fingerprint_text(seed.fingerprint());
     // In-process search/decide find nothing → NoRelease, no workflow launched.
     let outcome = start_acquire_2(&runner, seed).await.unwrap();
     assert!(
@@ -1823,6 +1825,14 @@ async fn new_grain_no_suitable_release_launches_no_workflow() {
         ),
         "expected Failed{{NoSuitableRelease}}, got {last:?}"
     );
+    // It keeps the seed's fingerprint, so the sweep sees an unchanged item as
+    // unchanged and a changed one as due (SKADI-T-0834).
+    match last {
+        Some(AcquisitionStatus::Failed { searched_for, .. }) => {
+            assert_eq!(searched_for, Some(expected));
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
 
     runner.shutdown().await.unwrap();
 }

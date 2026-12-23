@@ -291,6 +291,7 @@ mod tests {
                 reason: FailureReason::NoSuitableRelease,
                 retry_at: None,
                 attempts: 0,
+                searched_for: None,
             },
         ] {
             sink.set_status(&aref, status.clone()).await.unwrap();

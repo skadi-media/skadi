@@ -64,16 +64,21 @@ impl AcquireSeed {
     /// nothing last time and rests in [`crate::rest`] (SKADI-T-0832).
     #[must_use]
     pub fn resting(&self, now: chrono::DateTime<Utc>) -> bool {
-        let fingerprint = crate::rest::fingerprint(
+        crate::rest::search_rest()
+            .resting_until(&self.acquirable.0, self.fingerprint(), now)
+            .is_some()
+    }
+
+    /// The [`crate::rest::fingerprint`] of what this seed searches for.
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        crate::rest::fingerprint(
             &self.request,
             self.profile,
             self.current_quality,
             self.current_format_score,
             self.current_unplayable,
-        );
-        crate::rest::search_rest()
-            .resting_until(&self.acquirable.0, fingerprint, now)
-            .is_some()
+        )
     }
 
     /// Build the run's initial Cloacina context from this seed, stamped with

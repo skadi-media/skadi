@@ -61,6 +61,8 @@ export default defineConfig({
 					label: 'How-to guides',
 					items: [
 						page('how-to/audiobooks', 'Audiobooks'),
+						page('how-to/resume-on-another-device', 'Continue on another device'),
+						page('how-to/search-on-the-phone', 'Search on the phone'),
 						page('how-to/download-buffer', 'Download buffer'),
 						page('how-to/library-check', 'Library check'),
 						page('how-to/playable-audio', 'Playable sound track'),

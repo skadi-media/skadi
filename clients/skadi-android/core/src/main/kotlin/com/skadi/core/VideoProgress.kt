@@ -72,10 +72,20 @@ data class WatchRecord(
  * One JSON [WatchRecord] per key. The first version stored a bare position and
  * duration, which is enough to resume but not enough to *show* — a home screen
  * needs the title and the poster without a round trip per card.
+ *
+ * The records are also the phone's copy of the member's progress on the
+ * server (SKADI-T-0817): it is the [ProgressLocal] of [ProgressSync]. A play
+ * on the phone marks its record unsent, and "remove from Home" is kept as a
+ * removal, until the server has them.
  */
-class VideoProgress(context: Context) {
-    private val prefs =
-        context.getSharedPreferences("skadi_video_progress", Context.MODE_PRIVATE)
+class VideoProgress(
+    private val prefs: android.content.SharedPreferences,
+    /** The time now, in milliseconds. A test sets it. */
+    private val clock: () -> Long = System::currentTimeMillis,
+) : ProgressLocal {
+    constructor(context: Context) :
+        this(context.getSharedPreferences("skadi_video_progress", Context.MODE_PRIVATE))
+
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     /** Stable key for a movie edition. */
@@ -101,7 +111,7 @@ class VideoProgress(context: Context) {
                 positionMs = prev?.positionMs ?: 0,
                 durationMs = prev?.durationMs ?: 0,
                 finished = false,
-                updatedAt = System.currentTimeMillis(),
+                updatedAt = clock(),
             ),
         )
     }
@@ -139,7 +149,7 @@ class VideoProgress(context: Context) {
                 positionMs = positionMs,
                 durationMs = if (durationMs > 0) durationMs else prev.durationMs,
                 finished = false,
-                updatedAt = System.currentTimeMillis(),
+                updatedAt = clock(),
             ),
         )
     }
@@ -152,12 +162,17 @@ class VideoProgress(context: Context) {
             prefs.edit().remove("$key:pos").remove("$key:dur").apply()
             return
         }
-        put(prev.copy(positionMs = 0, finished = true, updatedAt = System.currentTimeMillis()))
+        put(prev.copy(positionMs = 0, finished = true, updatedAt = clock()))
     }
 
-    /** Drop the record entirely — "remove from continue watching". */
+    /** Drop the record entirely — "remove from continue watching". The
+     *  removal is kept until the server has it, so the item leaves Home on
+     *  the web as well. */
     fun forget(key: String) {
-        prefs.edit().remove(recKey(key)).remove("$key:pos").remove("$key:dur").apply()
+        prefs.edit()
+            .remove(recKey(key)).remove("$key:pos").remove("$key:dur").remove(UNSENT_PREFIX + key)
+            .putLong(GONE_PREFIX + key, clock())
+            .apply()
     }
 
     /** Everything with a record, most recently touched first. */
@@ -167,8 +182,64 @@ class VideoProgress(context: Context) {
             .mapNotNull { get(it.removePrefix(REC_PREFIX)) }
             .sortedByDescending { it.updatedAt }
 
+    /** Write a record of a play on this phone: the server has not got it,
+     *  and it is newer than a removal of the same item. */
     private fun put(record: WatchRecord) {
-        prefs.edit().putString(recKey(record.key), json.encodeToString(WatchRecord.serializer(), record)).apply()
+        prefs.edit()
+            .putString(recKey(record.key), json.encodeToString(WatchRecord.serializer(), record))
+            .putBoolean(UNSENT_PREFIX + record.key, true)
+            .remove(GONE_PREFIX + record.key)
+            .apply()
+    }
+
+    // --- The phone's side of the sync with the server (SKADI-T-0817) ---
+
+    override var owner: String?
+        get() = prefs.getString(OWNER, null)
+        set(value) {
+            prefs.edit().apply { if (value == null) remove(OWNER) else putString(OWNER, value) }.apply()
+        }
+
+    override fun records(): List<WatchRecord> = recent()
+
+    override fun record(key: String): WatchRecord? = get(key)
+
+    override fun keep(record: WatchRecord) {
+        prefs.edit()
+            .putString(recKey(record.key), json.encodeToString(WatchRecord.serializer(), record))
+            .remove("${record.key}:pos").remove("${record.key}:dur")
+            .apply()
+    }
+
+    override fun drop(key: String) {
+        prefs.edit()
+            .remove(recKey(key)).remove("$key:pos").remove("$key:dur").remove(UNSENT_PREFIX + key)
+            .apply()
+    }
+
+    override fun unsent(): Set<String> =
+        prefs.all.keys.filter { it.startsWith(UNSENT_PREFIX) }.map { it.removePrefix(UNSENT_PREFIX) }.toSet()
+
+    override fun markUnsent(key: String) {
+        prefs.edit().putBoolean(UNSENT_PREFIX + key, true).apply()
+    }
+
+    override fun markSent(key: String) {
+        prefs.edit().remove(UNSENT_PREFIX + key).apply()
+    }
+
+    override fun removals(): Map<String, Long> =
+        prefs.all.filterKeys { it.startsWith(GONE_PREFIX) }
+            .mapNotNull { (k, v) -> (v as? Long)?.let { k.removePrefix(GONE_PREFIX) to it } }
+            .toMap()
+
+    override fun removalDone(key: String) {
+        prefs.edit().remove(GONE_PREFIX + key).apply()
+    }
+
+    /** Every record, mark and the owner: the member signed out. */
+    override fun clear() {
+        prefs.edit().clear().apply()
     }
 
     private fun legacySave(key: String, positionMs: Long, durationMs: Long) {
@@ -183,6 +254,9 @@ class VideoProgress(context: Context) {
 
     companion object {
         private const val REC_PREFIX = "rec:"
+        private const val UNSENT_PREFIX = "unsent:"
+        private const val GONE_PREFIX = "gone:"
+        private const val OWNER = "owner"
 
         /** Below this, resuming is noise rather than help. */
         const val MIN_RESUME_MS = 15_000L

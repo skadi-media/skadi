@@ -88,10 +88,20 @@ fun LibraryScreen(
     baseUrl: String,
     token: String,
     onPlay: (String) -> Unit,
-    /** A book to open, asked for by another tab (the New tab, SKADI-T-0746);
-     *  consumed once via [onRequestConsumed]. */
-    request: String? = null,
-    onRequestConsumed: () -> Unit = {},
+    /** Show the page of this one book and nothing else: the book was opened
+     *  from a different screen (New, Search), and is on that screen's stack
+     *  (SKADI-T-0825). Back from the page calls [onClose]. */
+    pinned: String? = null,
+    onClose: () -> Unit = {},
+    /** With [pinned]: a tap on a narrator. The app goes to the Books tab and
+     *  gives the name back as [queryRequest]. */
+    onNarrator: ((String) -> Unit)? = null,
+    /** A search to show on the wall; consumed once via [onQueryConsumed]. */
+    queryRequest: String? = null,
+    onQueryConsumed: () -> Unit = {},
+    /** Open a book's page on the app's stack (SKADI-T-0827). With none, the
+     *  page shows in place of the wall. */
+    onOpenBook: ((String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val api = remember(baseUrl, token) { SkadiApi(baseUrl, token) }
@@ -99,9 +109,11 @@ fun LibraryScreen(
     // Downloads run in DownloadWorker (foreground service) now; it rebuilds its own
     // Downloader from Settings, so this screen no longer needs one (SKADI-T-0358).
 
-    var books by remember { mutableStateOf<List<Book>>(emptyList()) }
+    // From the kept list, so the wall has its tiles in the first frame on
+    // return, and a pinned page its art (SKADI-T-0827).
+    var books by remember { mutableStateOf(LibraryCache.books.orEmpty().filter { it.importedFileId != null }) }
     var online by remember { mutableStateOf(true) }
-    var loading by remember { mutableStateOf(true) }
+    var loading by remember { mutableStateOf(LibraryCache.books == null) }
     var shelf by remember { mutableStateOf<List<OfflineBook>>(emptyList()) }
     val downloading by DownloadCenter.progress.collectAsState()
     val errors by DownloadCenter.errors.collectAsState()
@@ -116,20 +128,19 @@ fun LibraryScreen(
     val sheetScope = rememberCoroutineScope()
     var refreshing by remember { mutableStateOf(false) }
     // A tapped book opens its page; Listen / Download live there (SKADI-T-0586).
-    var openBook by rememberSaveable { mutableStateOf<String?>(null) }
-    LaunchedEffect(request) {
-        request?.let { openBook = it; onRequestConsumed() }
-    }
+    var openBook by rememberSaveable { mutableStateOf<String?>(pinned) }
+    val closeBook = { if (pinned != null) onClose() else openBook = null }
+    val showBook: (String) -> Unit = { id -> if (onOpenBook != null) onOpenBook(id) else openBook = id }
     // Explore (SKADI-T-0604): an author's or a series' whole body of work.
     var openAuthor by rememberSaveable { mutableStateOf<String?>(null) }
     var openSeries by rememberSaveable { mutableStateOf<String?>(null) }
     // Every library book, wanted ones included; `books` stays the on-disk slice.
-    var allBooks by remember { mutableStateOf<List<Book>>(emptyList()) }
+    var allBooks by remember { mutableStateOf(LibraryCache.books.orEmpty()) }
     var rollups by remember { mutableStateOf<List<com.skadi.core.SeriesRollup>>(emptyList()) }
 
     LaunchedEffect(reloadKey) {
         runCatching { api.listBooks() }
-            .onSuccess { allBooks = it; books = it.filter { b -> b.importedFileId != null }; online = true }
+            .onSuccess { allBooks = it; LibraryCache.books = it; books = it.filter { b -> b.importedFileId != null }; online = true }
             .onFailure { online = false }
         loading = false
         refreshing = false
@@ -145,6 +156,12 @@ fun LibraryScreen(
     var mode by rememberSaveable { mutableStateOf("all") } // all | downloaded | series | authors
     LaunchedEffect(online) { if (!online) mode = "downloaded" }
     var query by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(queryRequest) {
+        queryRequest?.let {
+            openBook = null; openAuthor = null; openSeries = null; mode = "all"; query = it
+            onQueryConsumed()
+        }
+    }
     val expanded = remember { mutableStateListOf<String>() }
 
     // Long-press management sheet. The controller actions on it — watch
@@ -208,7 +225,8 @@ fun LibraryScreen(
         val b = allBooks.firstOrNull { it.id == id }
         val fid = b?.importedFileId
         if (b != null) {
-            androidx.activity.compose.BackHandler { openBook = null }
+            // A pinned page is an entry of the stack: the stack handles Back.
+            androidx.activity.compose.BackHandler(enabled = pinned == null) { closeBook() }
             BookDetailScreen(
                 book = b,
                 api = api,
@@ -216,11 +234,20 @@ fun LibraryScreen(
                 downloading = fid?.let { downloading[it] },
                 onPlay = { onPlay(it) },
                 onDownload = { DownloadCenter.start(context, b, it) },
-                onBack = { openBook = null },
-                onNarrator = { n -> openBook = null; openAuthor = null; openSeries = null; mode = "all"; query = n },
+                onBack = closeBook,
+                onNarrator = { n ->
+                    if (pinned != null) onNarrator?.invoke(n)
+                    else { openBook = null; openAuthor = null; openSeries = null; mode = "all"; query = n }
+                },
             )
             return
         }
+    }
+    if (pinned != null) {
+        // The page of one book, and the list is not here yet or the book
+        // left the library. Never the wall.
+        if (loading) SkeletonDetail(square = true) else EmptyState("This book is not in the library now.")
+        return
     }
     openAuthor?.let { name ->
         androidx.activity.compose.BackHandler { openAuthor = null }
@@ -294,7 +321,7 @@ fun LibraryScreen(
                 subtitle = listOfNotNull(b.authors.joinToString(", ").ifEmpty { null }, seriesSub)
                     .joinToString(" · "),
                 coverModel = b.coverUrl?.takeIf { it.isNotEmpty() },
-                onClick = { openBook = b.id },
+                onClick = { showBook(b.id) },
                 trailing = {
                     when {
                         isDown -> Icon(
@@ -384,7 +411,7 @@ fun LibraryScreen(
 
         // Empty / loading states (SKADI-T-0350).
         if (loading && books.isEmpty() && shelf.isEmpty()) {
-            Loading()
+            SkeletonGrid(square = true)
             return@Column
         }
         if (visibleBooks.isEmpty() && visibleShelfOnly.isEmpty()) {
@@ -503,7 +530,8 @@ if (mode == "series") {
                         cover = b.coverUrl?.takeIf { it.isNotEmpty() },
                         onDevice = fid != null && shelf.any { it.fileId == fid },
                         progress = fid?.let { downloading[it] },
-                        open = { openBook = b.id }, more = { actionsFor = b },
+                        open = { showBook(b.id) }, more = { actionsFor = b },
+                        art = artKey("book", b.id),
                     )
                 } + visibleShelfOnly.map { b ->
                     BookTileData(
@@ -676,6 +704,9 @@ private class BookTileData(
     val progress: Float?,
     val open: () -> Unit,
     val more: (() -> Unit)?,
+    /** The key of the cover for [sharedArt]: a library book's. A book that
+     *  is only on the phone has no page to share it with. */
+    val art: String? = null,
 )
 
 /**
@@ -708,10 +739,10 @@ private fun BookWall(railed: Railed<BookTileData>) {
                                 model = t.cover,
                                 contentDescription = t.title,
                                 contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(shape),
+                                modifier = Modifier.fillMaxWidth().sharedArt(t.art).aspectRatio(1f).clip(shape),
                             )
                         } else {
-                            ArtPlaceholder(Modifier.fillMaxWidth().aspectRatio(1f), shape, poster = false)
+                            ArtPlaceholder(Modifier.fillMaxWidth().sharedArt(t.art).aspectRatio(1f), shape, poster = false)
                         }
                         if (t.onDevice) {
                             Box(

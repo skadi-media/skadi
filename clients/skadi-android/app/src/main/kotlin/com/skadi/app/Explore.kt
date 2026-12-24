@@ -181,7 +181,7 @@ fun AuthorScreen(
             FilterChip(selected = filter == "owned", onClick = { filter = "owned" }, label = { Text("Owned ($owned)") })
             FilterChip(selected = filter == "missing", onClick = { filter = "missing" }, label = { Text("Not owned (${rows.size - owned})") })
         }
-        if (!resolved && mine.isEmpty()) { Loading(); return@Column }
+        if (!resolved && mine.isEmpty()) { SkeletonGrid(square = true); return@Column }
         val shown = when (filter) {
             "owned" -> rows.filter { it.owned }
             "missing" -> rows.filter { !it.owned }
@@ -281,7 +281,7 @@ fun SeriesExploreScreen(
                 modifier = Modifier.padding(horizontal = 16.dp),
             )
         }
-        if (!resolved && mine.isEmpty()) { Loading(); return@Column }
+        if (!resolved && mine.isEmpty()) { SkeletonGrid(square = true); return@Column }
         if (rows.isEmpty()) { EmptyState("Nothing here."); return@Column }
         LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
             val row: @Composable (WorkRow) -> Unit = { r ->

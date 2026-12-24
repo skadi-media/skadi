@@ -66,10 +66,15 @@ fun MoviesScreen(
     baseUrl: String,
     token: String,
     onPlay: (url: String, title: String, progressKey: String) -> Unit,
-    /** A film to open, asked for by another tab (the New tab, SKADI-T-0746);
-     *  consumed once via [onRequestConsumed]. */
-    request: String? = null,
-    onRequestConsumed: () -> Unit = {},
+    /** Show the page of this one film and nothing else: the film was opened
+     *  from a different screen (New, Home, Search), and is on that screen's
+     *  stack (SKADI-T-0825). Back from the page calls [onClose]. */
+    pinned: String? = null,
+    onClose: () -> Unit = {},
+    /** Open a film's page on the app's stack (SKADI-T-0827), so the page
+     *  slides in and the back gesture previews the wall. With none, the
+     *  page shows in place of the wall. */
+    onOpenMovie: ((String) -> Unit)? = null,
 ) {
     val api = remember(baseUrl, token) { SkadiApi(baseUrl, token) }
     val context = LocalContext.current
@@ -95,10 +100,9 @@ fun MoviesScreen(
     var refreshing by remember { mutableStateOf(false) }
     var openCollection by remember { mutableStateOf<MovieTile.Collection?>(null) }
     // A tapped film opens its page; Play lives there (SKADI-T-0586).
-    var openMovie by rememberSaveable { mutableStateOf<String?>(null) }
-    LaunchedEffect(request) {
-        request?.let { openMovie = it; onRequestConsumed() }
-    }
+    var openMovie by rememberSaveable { mutableStateOf<String?>(pinned) }
+    val closeMovie = { if (pinned != null) onClose() else openMovie = null }
+    val showMovie: (String) -> Unit = { id -> if (onOpenMovie != null) onOpenMovie(id) else openMovie = id }
 
     // Films on the phone (SKADI-T-0637). Offline, the tab opens on them: the
     // only films that can play on a plane.
@@ -122,10 +126,18 @@ fun MoviesScreen(
     openMovie?.let { id ->
         val m = movies.firstOrNull { it.id == id }
         if (m != null) {
-            androidx.activity.compose.BackHandler { openMovie = null }
-            MovieDetailScreen(movie = m, api = api, onPlay = { eid -> play(m, eid) }, onBack = { openMovie = null })
+            // A pinned page is an entry of the stack: the stack handles Back.
+            androidx.activity.compose.BackHandler(enabled = pinned == null) { closeMovie() }
+            MovieDetailScreen(movie = m, api = api, onPlay = { eid -> play(m, eid) }, onBack = closeMovie)
             return
         }
+    }
+    if (pinned != null) {
+        // The page of one film, and the list that holds it is not here yet,
+        // or the film left the library. Never the wall: Back would then
+        // close a screen that the person did not open.
+        if (loading) SkeletonDetail() else EmptyState("This film is not in the library now.")
+        return
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -140,7 +152,7 @@ fun MoviesScreen(
         GenreChips(genresOf = movies.map { it.genres }, selected = genre, onSelect = { genre = it })
 
         if (loading) {
-            Loading()
+            SkeletonGrid()
             return@Column
         }
 
@@ -199,7 +211,7 @@ Row(modifier = Modifier.fillMaxSize()) {
                     when (tile) {
                         is MovieTile.Single -> MoviePoster(
                             movie = tile.movie,
-                            onOpen = { openMovie = tile.movie.id },
+                            onOpen = { showMovie(tile.movie.id) },
                         )
                         is MovieTile.Collection -> CollectionPoster(
                             tile = tile,
@@ -223,7 +235,7 @@ Row(modifier = Modifier.fillMaxSize()) {
             onDismiss = { openCollection = null },
             onOpen = { m ->
                 openCollection = null
-                openMovie = m.id
+                showMovie(m.id)
             },
             onPlay = { m, eid ->
                 openCollection = null
@@ -265,7 +277,7 @@ private fun MoviePoster(movie: Movie, onOpen: () -> Unit) {
     // Every tile opens its page, on disk or not: the page is where "not on
     // disk" gets explained.
     Column(modifier = Modifier.alpha(if (playable != null) 1f else 0.35f).clickable(onClick = onOpen)) {
-        Poster(movie.poster_url, movie.title, Modifier.fillMaxWidth())
+        Poster(movie.poster_url, movie.title, Modifier.fillMaxWidth().sharedArt(artKey("movie", movie.id)))
         Text(
             movie.title,
             style = MaterialTheme.typography.bodySmall,

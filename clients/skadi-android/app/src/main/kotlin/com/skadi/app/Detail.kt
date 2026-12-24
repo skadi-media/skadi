@@ -71,6 +71,8 @@ private fun DetailHeader(
     title: String,
     facts: List<String>,
     square: Boolean = false,
+    /** The key of the art in the list that opened the page ([sharedArt]). */
+    art: String? = null,
     onBack: () -> Unit,
 ) {
     // Backdrop where there is one, else the poster blurred would be nicer but
@@ -114,10 +116,10 @@ private fun DetailHeader(
                 model = poster,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.width(w).aspectRatio(if (square) 1f else 2f / 3f).clip(shape),
+                modifier = Modifier.width(w).sharedArt(art).aspectRatio(if (square) 1f else 2f / 3f).clip(shape),
             )
         } else {
-            ArtPlaceholder(Modifier.width(w), shape, poster = !square)
+            ArtPlaceholder(Modifier.width(w).sharedArt(art), shape, poster = !square)
         }
         Column(modifier = Modifier.weight(1f).padding(start = 16.dp, bottom = 4.dp)) {
             Text(
@@ -218,6 +220,7 @@ fun MovieDetailScreen(
             poster = movie.poster_url,
             title = movie.title,
             facts = listOfNotNull(movie.year?.toString(), movie.content_rating, runtimeText(movie.runtime_minutes), movie.genres.take(3).joinToString(", ").ifEmpty { null }),
+            art = artKey("movie", movie.id),
             onBack = onBack,
         )
         if (eid != null) {
@@ -280,6 +283,7 @@ fun BookDetailScreen(
                 runtimeText(book.runtimeMinutes),
             ),
             square = true,
+            art = artKey("book", book.id),
             onBack = onBack,
         )
         when {
@@ -344,6 +348,7 @@ fun SeriesHeader(series: Series, onBack: () -> Unit) {
             series.genres.take(3).joinToString(", ").ifEmpty { null },
             series.playableCount.takeIf { it > 0 }?.let { "$it episodes on disk" },
         ),
+        art = artKey("series", series.id),
         onBack = onBack,
     )
     Overview(series.overview)

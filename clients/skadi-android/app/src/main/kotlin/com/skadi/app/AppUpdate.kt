@@ -113,7 +113,7 @@ fun UpdateCard(api: SkadiApi) {
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 8.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(SkadiShape.card)
             .background(MaterialTheme.colorScheme.secondaryContainer)
             .padding(16.dp),
     ) {

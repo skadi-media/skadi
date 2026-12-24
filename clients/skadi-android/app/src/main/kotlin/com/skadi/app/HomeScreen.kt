@@ -531,7 +531,7 @@ private fun PosterCard(
     onLongClick: (() -> Unit)?,
     square: Boolean = false,
 ) {
-    val shape = RoundedCornerShape(6.dp)
+    val shape = SkadiShape.tile
     val w = if (square) 132.dp else 120.dp
     Column(
         modifier = Modifier

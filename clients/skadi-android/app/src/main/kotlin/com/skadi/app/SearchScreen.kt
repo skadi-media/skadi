@@ -355,7 +355,7 @@ private fun kindWord(kind: String): String = when (kind) {
 /** One title of the library: art, title, what it is, and a word when it has no file yet. */
 @Composable
 private fun SearchRow(e: SearchEntry, art: Any?, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(4.dp)
+    val shape = SkadiShape.thumb
     // A title of the library opens its page: the art moves there. A
     // download plays, and has no page.
     val shared = if (e.play == null) artKey(e.kind, e.id) else null

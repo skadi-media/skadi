@@ -126,7 +126,7 @@ fun MiniPlayerBar(onOpen: (String) -> Unit) {
                     model = cover,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.size(40.dp).clip(RoundedCornerShape(4.dp)),
+                    modifier = Modifier.size(40.dp).clip(SkadiShape.thumb),
                 )
             }
             Column(modifier = Modifier.weight(1f)) {

@@ -139,7 +139,7 @@ fun AuthorScreen(
             image?.let {
                 AsyncImage(
                     model = it, contentDescription = null, contentScale = ContentScale.Crop,
-                    modifier = Modifier.size(56.dp).clip(RoundedCornerShape(28.dp)),
+                    modifier = Modifier.size(56.dp).clip(SkadiShape.round),
                 )
                 Spacer(Modifier.width(12.dp))
             }
@@ -313,7 +313,7 @@ private fun WorkRowView(r: WorkRow, added: Boolean, onOpen: () -> Unit, onAdd: (
             .clickable(enabled = r.book != null, onClick = onOpen)
             .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
     ) {
-        val shape = RoundedCornerShape(4.dp)
+        val shape = SkadiShape.thumb
         if (r.cover != null) {
             AsyncImage(
                 model = r.cover, contentDescription = null, contentScale = ContentScale.Crop,

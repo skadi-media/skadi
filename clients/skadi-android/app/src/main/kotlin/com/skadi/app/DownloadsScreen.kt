@@ -194,9 +194,9 @@ private fun SectionTitle(label: String, count: Int) {
         modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        Text(label, style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.width(8.dp))
-        Text(count.toString(), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(count.toString(), style = MaterialTheme.typography.labelLarge.numeric(), color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

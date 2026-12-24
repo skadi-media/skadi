@@ -154,7 +154,7 @@ fun StorageScreen(onBack: () -> Unit) {
                 }
                 Text(
                     formatBytes(use.total),
-                    style = MaterialTheme.typography.headlineSmall,
+                    style = MaterialTheme.typography.headlineSmall.numeric(),
                     color = MaterialTheme.colorScheme.primary,
                 )
             }
@@ -188,7 +188,7 @@ fun StorageScreen(onBack: () -> Unit) {
                         }
                         Text(
                             formatBytes(item.size),
-                            style = MaterialTheme.typography.bodyMedium,
+                            style = MaterialTheme.typography.bodyMedium.numeric(),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 12.dp),
                         )

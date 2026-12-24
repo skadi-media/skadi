@@ -109,7 +109,7 @@ private fun DetailHeader(
             .pullUp(if (backdrop != null) 56.dp else 40.dp),
         verticalAlignment = Alignment.Bottom,
     ) {
-        val shape = RoundedCornerShape(6.dp)
+        val shape = SkadiShape.tile
         val w = 110.dp
         if (poster != null) {
             AsyncImage(

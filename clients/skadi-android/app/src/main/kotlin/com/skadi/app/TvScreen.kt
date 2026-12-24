@@ -178,7 +178,7 @@ private fun SeriesRow(series: Series, onOpen: () -> Unit) {
             .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val shape = RoundedCornerShape(4.dp)
+        val shape = SkadiShape.thumb
         if (series.poster_url != null) {
             AsyncImage(
                 model = series.poster_url,

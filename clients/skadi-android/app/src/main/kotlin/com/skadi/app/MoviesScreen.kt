@@ -245,7 +245,7 @@ Row(modifier = Modifier.fillMaxSize()) {
     }
 }
 
-private val PosterShape = RoundedCornerShape(6.dp)
+private val PosterShape = SkadiShape.tile
 
 /** Poster art at 2:3, or a blank slot. Cropping square would cut the title off,
  *  which is the part that identifies it. */
@@ -304,7 +304,7 @@ private fun CollectionPoster(tile: MovieTile.Collection, onOpen: () -> Unit) {
             Poster(tile.films.firstNotNullOfOrNull { it.poster_url }, tile.name, Modifier.fillMaxWidth())
             Box(
                 modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
-                    .clip(RoundedCornerShape(50))
+                    .clip(SkadiShape.round)
                     .background(MaterialTheme.colorScheme.secondary)
                     .padding(horizontal = 7.dp, vertical = 2.dp),
             ) {

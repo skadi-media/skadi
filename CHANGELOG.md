@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-24
+
 ### Changed
 - Android: the app's text is IBM Plex Sans, as on the web (SKADI-T-0828). Times, sizes and counts that line up are IBM Plex Mono. Posters, covers, cards and chips have the web's corner radii. The font files are in the app, under the SIL Open Font License 1.1 (`assets/licenses/IBM-Plex-OFL.txt`); the app loads no font from the network. Text follows the system font size as before.
 - Android: screens change with motion that shows what opened from where (SKADI-T-0827). A different tab fades through. A screen that opens slides in from the end, and slides out on Back. The poster of a tapped film, show or book moves to its place on the title's page, and back on return; this holds from the Movies, TV and Books tabs and from Search. The system back gesture shows the screen below while the finger moves, and a gesture that is let go early keeps the screen. A list or a page that loads shows grey shapes of its layout, not a spinner. With animations turned off in the system settings, screens change with no animation. A film, a show or a book opened from its own tab is now a screen of that tab's stack, as from New, Home and Search.

@@ -232,8 +232,6 @@ private class Loaded(val server: Settings.Server?)
 private fun Paired(baseUrl: String, token: String) {
     val context = LocalContext.current
     val admin = isAdmin()
-    // Adding media is a contributor's whole point, so the Add item is theirs
-    // too (SKADI-T-0625).
     // Unpair (Books → ⋮ → Unpair) used to be wired to nothing (SKADI-T-0616):
     // the confirm dialog closed and the phone stayed paired, so a wrong pairing
     // meant a reinstall. Clearing the store sends `Root` back to the pairing

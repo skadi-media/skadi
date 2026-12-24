@@ -58,7 +58,8 @@ private const val PAGE_ROWS = 30
 private const val NEW_POLL_MS = 60_000L
 
 /**
- * The New tab (SKADI-T-0746, initiative COLLIERY-I-0653): media new to the
+ * The New list (SKADI-T-0746, initiative COLLIERY-I-0653; opened from Home's
+ * "New this week" shelf since SKADI-T-0824): media new to the
  * library, newest first, as the server's `GET /new-imports` gives it for this
  * member — the server applies the household policy, so a kid's list and a
  * parent's differ with no logic here.
@@ -73,8 +74,10 @@ fun NewScreen(
     token: String,
     /** Open the item a row names: (kind, item id, season for an episode). */
     onOpen: (kind: String, itemId: String, season: Int?) -> Unit,
-    /** This week's count changed (the tab badge). */
+    /** This week's count changed. */
     onCount: (Int) -> Unit = {},
+    /** Back to the screen that opened the list: Home's shelf (SKADI-T-0824). */
+    onBack: (() -> Unit)? = null,
 ) {
     val api = remember(baseUrl, token) { SkadiApi(baseUrl, token) }
     val scope = rememberCoroutineScope()
@@ -173,7 +176,7 @@ fun NewScreen(
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        topBar = { SkadiTopBar(title = "New") },
+        topBar = { SkadiTopBar(title = "New", onBack = onBack) },
     ) { inset ->
         val items = rows
         when {

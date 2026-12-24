@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Changed
+- Android: five places in the bar, and one of them is Search (SKADI-T-0824). The bar is Home, Movies, TV, Books and Search, with labels at the normal size; before, six items shared it at a smaller size. Search finds films, shows and audiobooks in one list, titles with a file first. For an admin and a contributor, titles that are not in the library follow, each with Add, and the full Add screen is one tap from there. A member finds the titles that the household rules allow. With no connection, Search covers what is on the phone, and a tap plays it. The New tab is now the shelf "New this week" on Home, with the week's count and "See all", which opens the same list. The Add item left the bar.
 - Android: Back returns to the screen you came from (SKADI-T-0825). A film, a show or a book opened from New, Home or Wanted opens on top of that screen, and Back returns to it at the same scroll position; before, the app went to that library's tab and Back went to its wall. Each tab keeps what you opened on it. A tap on the selected tab returns to its first screen. Settings, Storage, Server, Downloads and Wanted open in the order you opened them and close in that order. Back from a player returns to the screen that started it, as before. The place survives rotation and a restart of the app by the system (SKADI-A-0008).
 
 ### Added

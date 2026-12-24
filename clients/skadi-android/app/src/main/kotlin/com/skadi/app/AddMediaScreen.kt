@@ -213,8 +213,10 @@ private fun ProfilePicker(profiles: List<ProfileSetting>, selected: String?, onS
     }
 }
 
+/** One catalog hit with Add. Also the Search tab's rows of titles that are
+ *  not in the library (SKADI-T-0824). */
 @Composable
-private fun HitRow(h: MediaHit, added: Boolean, canAdd: Boolean, onAdd: () -> Unit) {
+internal fun HitRow(h: MediaHit, added: Boolean, canAdd: Boolean, onAdd: () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,

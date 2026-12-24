@@ -1,6 +1,5 @@
 package com.skadi.app
 
-import androidx.compose.ui.unit.sp
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
@@ -17,21 +16,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Movie
-import androidx.compose.material.icons.filled.NewReleases
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.outlined.Headphones
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Movie
-import androidx.compose.material.icons.outlined.NewReleases
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -161,18 +157,21 @@ class MainActivity : ComponentActivity() {
  * presented as one library and two side doors. A bottom navigation bar is what
  * Material specifies for three to five top-level destinations, and it is what
  * every other media app on the phone does, so the model needs no learning.
+ *
+ * Five places since SKADI-T-0824: Home, the three libraries and Search.
  */
 private enum class Tab(val label: String, val icon: ImageVector, val outline: ImageVector) {
     // Home first and default (SKADI-T-0578): the app opens on what you were in
     // the middle of, not on a list of everything.
     Home("Home", Icons.Filled.Home, Icons.Outlined.Home),
-    // What is new in the library (SKADI-T-0746), with this week's count.
-    New("New", Icons.Filled.NewReleases, Icons.Outlined.NewReleases),
-    // "Books", not "Audiobooks": six items share the bar (SKADI-T-0608) and the
-    // long label clipped to "Audiobook".
-    Audiobooks("Books", Icons.Filled.Headphones, Icons.Outlined.Headphones),
     Movies("Movies", Icons.Filled.Movie, Icons.Outlined.Movie),
     Tv("TV", Icons.Filled.Tv, Icons.Outlined.Tv),
+    // "Books", not "Audiobooks": the long label does not fit a fifth of the bar.
+    Audiobooks("Books", Icons.Filled.Headphones, Icons.Outlined.Headphones),
+    // One search over the whole library, and the way to add a title
+    // (SKADI-T-0824). It replaced the New tab and the Add item: six items
+    // needed 10 sp labels. New is a shelf on Home.
+    Search("Search", Icons.Filled.Search, Icons.Outlined.Search),
 }
 
 @Composable
@@ -235,7 +234,6 @@ private fun Paired(baseUrl: String, token: String) {
     val admin = isAdmin()
     // Adding media is a contributor's whole point, so the Add item is theirs
     // too (SKADI-T-0625).
-    val canAdd = canContribute()
     // Unpair (Books → ⋮ → Unpair) used to be wired to nothing (SKADI-T-0616):
     // the confirm dialog closed and the phone stayed paired, so a wrong pairing
     // meant a reinstall. Clearing the store sends `Root` back to the pairing
@@ -273,13 +271,6 @@ private fun Paired(baseUrl: String, token: String) {
     // A narrator tapped on a book that a different screen opened: the Books
     // tab shows the search (SKADI-T-0604).
     var booksQuery by remember { mutableStateOf<String?>(null) }
-    // This week's new imports for the badge: polled while the app is open,
-    // and set again by the New tab each time it loads.
-    var newCount by remember { mutableStateOf(0) }
-    val countApi = remember(baseUrl, token) { SkadiApi(baseUrl, token) }
-    PollEffect(key = token, baseMs = 5 * 60 * 1000L) {
-        runCatching { countApi.newImportsCount() }.onSuccess { newCount = it }
-    }
     // Video is a separate destination, not a mode of the audio player
     // (SKADI-T-0575): it wants a surface, landscape and its own ExoPlayer, none
     // of which the audiobook MediaSession does. (url, title, progressKey) — a
@@ -422,18 +413,9 @@ private fun Paired(baseUrl: String, token: String) {
                             selected = selected,
                             // The selected tab again: back to its first screen.
                             onClick = { go(nav.select(t.name)) },
-                            icon = {
-                                val badge = if (t == Tab.New) com.skadi.core.newImportsBadge(newCount) else null
-                                if (badge != null) {
-                                    BadgedBox(badge = { Badge { Text(badge) } }) {
-                                        Icon(if (selected) t.icon else t.outline, contentDescription = "$badge new")
-                                    }
-                                } else {
-                                    Icon(if (selected) t.icon else t.outline, contentDescription = null)
-                                }
-                            },
-                            // Five tabs: a label must not wrap ("Audiobook / s").
-                            label = { Text(t.label, maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelSmall, fontSize = 10.sp) },
+                            icon = { Icon(if (selected) t.icon else t.outline, contentDescription = null) },
+                            // Five places: the label has the default size and stays on one line.
+                            label = { Text(t.label, maxLines = 1, softWrap = false) },
                             colors = NavigationBarItemDefaults.colors(
                                 selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
                                 selectedTextColor = MaterialTheme.colorScheme.onBackground,
@@ -443,27 +425,6 @@ private fun Paired(baseUrl: String, token: String) {
                             ),
                         )
                     }
-                    // Add media lives in the bar, not over the content: the
-                    // floating button covered the last poster of every wall
-                    // (SKADI-T-0608). Kind is preset from the tab you were on.
-                    // Operator and contributor (SKADI-T-0614, SKADI-T-0625).
-                    if (canAdd) NavigationBarItem(
-                        selected = false,
-                        onClick = {
-                            val kind = when (tab) {
-                                Tab.Audiobooks -> AddKind.Audiobooks
-                                Tab.Tv -> AddKind.Tv
-                                else -> AddKind.Movies
-                            }
-                            go(nav.open("add", kind.name))
-                        },
-                        icon = { Icon(Icons.Filled.Add, contentDescription = "Add media") },
-                        label = { Text("Add", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelSmall, fontSize = 10.sp) },
-                        colors = NavigationBarItemDefaults.colors(
-                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                        ),
-                    )
                 }
             }
         },
@@ -506,6 +467,8 @@ private fun Paired(baseUrl: String, token: String) {
                                 go(if (there.top != null || nav.tab == books) there.select(books) else there)
                             },
                         )
+                        // The New list, from Home's shelf.
+                        "new" -> NewScreen(baseUrl = baseUrl, token = token, onOpen = openImport, onBack = back)
                         else -> when (tab) {
                             Tab.Home -> HomeScreen(
                                 baseUrl = baseUrl,
@@ -518,12 +481,8 @@ private fun Paired(baseUrl: String, token: String) {
                                 onPlayVideo = playVideo,
                                 onPlayBook = { playingFid = it },
                                 onOpenSeries = { sid, season -> openSeries(sid, season) },
-                            )
-                            Tab.New -> NewScreen(
-                                baseUrl = baseUrl,
-                                token = token,
-                                onOpen = openImport,
-                                onCount = { newCount = it },
+                                onOpenNew = { go(nav.open("new")) },
+                                onOpenImport = openImport,
                             )
                             Tab.Audiobooks -> LibraryScreen(
                                 baseUrl = baseUrl,
@@ -534,6 +493,20 @@ private fun Paired(baseUrl: String, token: String) {
                             )
                             Tab.Movies -> MoviesScreen(baseUrl = baseUrl, token = token, onPlay = playVideo)
                             Tab.Tv -> TvScreen(baseUrl = baseUrl, token = token, onPlay = playVideo)
+                            Tab.Search -> SearchScreen(
+                                baseUrl = baseUrl,
+                                token = token,
+                                onOpen = { kind, id ->
+                                    when (kind) {
+                                        "series" -> openSeries(id, null)
+                                        "book" -> go(nav.open("book", id))
+                                        else -> go(nav.open("movie", id))
+                                    }
+                                },
+                                onPlayVideo = playVideo,
+                                onPlayBook = { playingFid = it },
+                                onAddMedia = { go(nav.open("add", AddKind.Movies.name)) },
+                            )
                         }
                     }
                 }

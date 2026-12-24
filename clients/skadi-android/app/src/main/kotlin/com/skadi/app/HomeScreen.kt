@@ -252,7 +252,7 @@ fun HomeScreen(
         if (isAdmin) StatusLine(api, onOpenDownloads)
 
         if (!loaded) {
-            Loading()
+            SkeletonShelves()
             return@Column
         }
         val idle = watching.isEmpty() && shows.isEmpty() && upNext.isEmpty() && listening.isEmpty()

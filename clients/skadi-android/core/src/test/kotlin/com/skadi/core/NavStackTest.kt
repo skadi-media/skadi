@@ -92,4 +92,24 @@ class NavStackTest {
         assertEquals(NavState.start("Home"), NavState.decode(emptyList(), "Home"))
         assertEquals(NavState.start("Home"), NavState.decode(listOf("Movies", "x", "junk"), "Home"))
     }
+
+    @Test
+    fun `a change of screen is a push, a pop or a change of tab`() {
+        val home = NavState.start("Home")
+        val film = home.open("movie", "m1")
+        val settings = film.open("settings")
+        assertEquals(NavChange.Push, navChange(home.shown, film.shown))
+        assertEquals(NavChange.Push, navChange(film.shown, settings.shown))
+        assertEquals(NavChange.Pop, navChange(settings.shown, settings.back()!!.shown))
+        assertEquals(NavChange.Pop, navChange(film.shown, film.back()!!.shown))
+        assertEquals(NavChange.None, navChange(film.shown, film.shown))
+        // A different tab, also when each has a screen open.
+        val movies = film.select("Movies")
+        assertEquals(NavChange.Tab, navChange(film.shown, movies.shown))
+        assertEquals(NavChange.Tab, navChange(movies.open("movie", "m2").shown, movies.open("movie", "m2").select("Home").shown))
+        // The selected tab again, on its first screen: that screen starts again.
+        assertEquals(NavChange.Tab, navChange(home.shown, home.select("Home").shown))
+        // The selected tab again with a screen open: the screen closes.
+        assertEquals(NavChange.Pop, navChange(film.shown, film.select("Home").shown))
+    }
 }

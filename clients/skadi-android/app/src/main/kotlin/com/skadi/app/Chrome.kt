@@ -245,6 +245,10 @@ object LibraryCache {
 
     @Volatile var series: List<Series>? = null
 
+    /** Every library book. The wall and a book's page start from it, so a
+     *  page has its art in its first frame (SKADI-T-0827). */
+    @Volatile var books: List<com.skadi.core.Book>? = null
+
     /** Full series (with episodes) by id, for "next episode" in the player. */
     val seriesDetail: java.util.concurrent.ConcurrentHashMap<String, Series> =
         java.util.concurrent.ConcurrentHashMap()

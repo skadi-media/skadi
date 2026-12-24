@@ -64,6 +64,9 @@ fun TvScreen(
     baseUrl: String,
     token: String,
     onPlay: (url: String, title: String, progressKey: String) -> Unit,
+    /** Open a show's page on the app's stack (SKADI-T-0827). With none, the
+     *  page shows in place of the list. */
+    onOpenSeries: ((String) -> Unit)? = null,
 ) {
     val api = remember(baseUrl, token) { SkadiApi(baseUrl, token) }
     var series by remember { mutableStateOf(LibraryCache.series ?: emptyList()) }
@@ -118,7 +121,7 @@ fun TvScreen(
         GenreChips(genresOf = series.map { it.genres }, selected = genre, onSelect = { genre = it })
 
         if (loading) {
-            Loading()
+            SkeletonRows()
             return@Column
         }
 
@@ -151,7 +154,7 @@ Row(modifier = Modifier.fillMaxSize()) {
                 modifier = Modifier.weight(1f),
             ) {
                 items(sorted, key = { it.id }) { s ->
-                    SeriesRow(series = s, onOpen = { openSeriesId = s.id })
+                    SeriesRow(series = s, onOpen = { if (onOpenSeries != null) onOpenSeries(s.id) else openSeriesId = s.id })
                 }
             }
             AlphabetRail(
@@ -181,10 +184,10 @@ private fun SeriesRow(series: Series, onOpen: () -> Unit) {
                 model = series.poster_url,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.size(width = 48.dp, height = 72.dp).clip(shape),
+                modifier = Modifier.sharedArt(artKey("series", series.id)).size(width = 48.dp, height = 72.dp).clip(shape),
             )
         } else {
-            ArtPlaceholder(Modifier.size(width = 48.dp, height = 72.dp), shape, poster = false)
+            ArtPlaceholder(Modifier.sharedArt(artKey("series", series.id)).size(width = 48.dp, height = 72.dp), shape, poster = false)
         }
         Column(modifier = Modifier.weight(1f).padding(start = 16.dp)) {
             Text(
@@ -230,8 +233,12 @@ fun SeriesDetailScreen(
 ) {
     val context = LocalContext.current
     val progress = remember { VideoProgress(context) }
-    var series by remember(seriesId) { mutableStateOf<Series?>(null) }
-    var loading by remember(seriesId) { mutableStateOf(true) }
+    // The page starts from the show as the list has it, so its header and
+    // its art are in the first frame (SKADI-T-0827). The full shape follows.
+    var series by remember(seriesId) {
+        mutableStateOf(LibraryCache.seriesDetail[seriesId] ?: LibraryCache.series?.firstOrNull { it.id == seriesId })
+    }
+    var loading by remember(seriesId) { mutableStateOf(series == null) }
     var season by rememberSaveable(seriesId) { mutableStateOf<Int?>(initialSeason) }
     var openEpisode by rememberSaveable(seriesId) { mutableStateOf<String?>(null) }
     LaunchedEffect(initialSeason) { initialSeason?.let { season = it } }
@@ -264,7 +271,7 @@ fun SeriesDetailScreen(
         val s = series
         if (loading || s == null) {
             SkadiTopBar(title = "", onBack = onBack)
-            if (loading) Loading() else EmptyState("Couldn't load this show.")
+            if (loading) SkeletonDetail() else EmptyState("Couldn't load this show.")
             return@Column
         }
         SeriesHeader(series = s, onBack = onBack)

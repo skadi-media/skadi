@@ -3,6 +3,7 @@ package com.skadi.app
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -183,7 +184,7 @@ fun NewScreen(
             items == null && failed -> EmptyState("Couldn't reach the server.") {
                 TextButton(onClick = { reloadKey++ }) { Text("Try again") }
             }
-            items == null -> Loading()
+            items == null -> Box(Modifier.padding(inset)) { SkeletonRows(artWidth = 40.dp, artHeight = 60.dp) }
             else -> Refreshable(refreshing = refreshing, onRefresh = { refreshing = true; reloadKey++ }) {
                 LazyColumn(
                     state = listState,

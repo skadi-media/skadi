@@ -1,5 +1,17 @@
 package com.skadi.app
 
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.core.SeekableTransitionState
+import androidx.compose.animation.core.rememberTransition
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
+import com.skadi.core.navChange
+import kotlin.coroutines.cancellation.CancellationException
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
@@ -228,6 +240,7 @@ fun Root() {
 
 private class Loaded(val server: Settings.Server?)
 
+@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 private fun Paired(baseUrl: String, token: String) {
     val context = LocalContext.current
@@ -354,157 +367,191 @@ private fun Paired(baseUrl: String, token: String) {
         PlayerScreen(fid = fid, onBack = { playingFid = null })
         return
     }
-    // Back closes the top screen of the stack. It is declared before the
-    // screens: a screen's own BackHandler (an open episode, a collection)
-    // is composed later, so it runs first.
-    BackHandler(enabled = nav.top != null) { back() }
     if (changingPassword) {
         PasswordDialog(
             api = remember(baseUrl, token) { SkadiApi(baseUrl, token) },
             onDismiss = { changingPassword = false },
         )
     }
-    val top = nav.top
-    // The screens that take the whole display, with no tab bar. They open
-    // in the order you opened them, and Back closes them in that order.
-    if (top != null && top.dest in FULL_SCREEN) {
-        tabState.SaveableStateProvider(entryKey(top)) {
-            when (top.dest) {
-                "settings" -> SettingsScreen(onBack = back)
-                "storage" -> StorageScreen(onBack = back)
-                "server" -> ServerScreen(baseUrl = baseUrl, token = token, onBack = back)
-                "downloads" -> CompositionLocalProvider(LocalOpenSettings provides openSettings) {
-                    DownloadsScreen(
-                        baseUrl = baseUrl,
-                        token = token,
-                        onWanted = { go(nav.open("wanted")) },
-                        onServer = { go(nav.open("server")) },
-                    )
-                }
-                "wanted" -> WantedScreen(baseUrl = baseUrl, token = token, onBack = back, onOpenSeries = openSeries)
-                "add" -> AddMediaScreen(
-                    baseUrl = baseUrl,
-                    token = token,
-                    initial = runCatching { AddKind.valueOf(top.arg(0).orEmpty()) }.getOrDefault(AddKind.Movies),
-                    onBack = back,
-                )
+
+    // The display follows the stack through one transition (SKADI-T-0827).
+    // It is seekable: the system back gesture moves it by hand, which is
+    // the preview of the screen below.
+    val motionOn = rememberMotionOn()
+    val shown = nav.shown
+    val seek = remember { SeekableTransitionState(shown) }
+    val transition = rememberTransition(seek, label = "screen")
+    val motionScope = rememberCoroutineScope()
+    LaunchedEffect(shown) {
+        if (seek.currentState != shown || seek.targetState != shown) seek.animateTo(shown)
+    }
+    // Back closes the top screen of the stack. It is declared before the
+    // screens: a screen's own BackHandler (an open episode, a collection)
+    // is composed later, so it runs first.
+    PredictiveBackHandler(enabled = nav.top != null) { progress ->
+        val below = nav.back()?.shown
+        try {
+            progress.collect { event ->
+                if (motionOn && below != null) seek.seekTo(event.progress * BACK_PREVIEW, targetState = below)
             }
+            back()
+        } catch (e: CancellationException) {
+            // The gesture was let go before the edge: the screen stays.
+            motionScope.launch { seek.animateTo(nav.shown) }
+            throw e
         }
-        return
     }
 
-    // Each tab's rememberSaveable state (query, open series, scroll position)
-    // survives switching away and back. Without the holder a tab is rebuilt
-    // from scratch every time it is selected, which is the "where was I"
-    // problem tabs exist to avoid.
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        bottomBar = {
-            Column {
-                // Docked above the tabs, full width: the now-playing strip is
-                // part of the app's frame, not a card floating over a list.
-                MiniPlayerBar(onOpen = { playingFid = it })
-                NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
-                    tabs.forEach { t ->
-                        val selected = t == tab
-                        NavigationBarItem(
-                            selected = selected,
-                            // The selected tab again: back to its first screen.
-                            onClick = { go(nav.select(t.name)) },
-                            icon = { Icon(if (selected) t.icon else t.outline, contentDescription = null) },
-                            // Five places: the label has the default size and stays on one line.
-                            label = { Text(t.label, maxLines = 1, softWrap = false) },
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                                selectedTextColor = MaterialTheme.colorScheme.onBackground,
-                                indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
-                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            ),
-                        )
+    // The screens that take the whole display have no tab bar.
+    val full = shown.entry?.dest in FULL_SCREEN
+    SharedTransitionLayout {
+        CompositionLocalProvider(LocalSharedScope provides this) {
+            Scaffold(
+                containerColor = MaterialTheme.colorScheme.background,
+                bottomBar = {
+                    AnimatedVisibility(visible = !full, enter = expandVertically(), exit = shrinkVertically()) {
+                        Column {
+                            // Docked above the tabs, full width: the now-playing strip is
+                            // part of the app's frame, not a card floating over a list.
+                            MiniPlayerBar(onOpen = { playingFid = it })
+                            NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
+                                tabs.forEach { t ->
+                                    val selected = t == tab
+                                    NavigationBarItem(
+                                        selected = selected,
+                                        // The selected tab again: back to its first screen.
+                                        onClick = { go(nav.select(t.name)) },
+                                        icon = { Icon(if (selected) t.icon else t.outline, contentDescription = null) },
+                                        // Five places: the label has the default size and stays on one line.
+                                        label = { Text(t.label, maxLines = 1, softWrap = false) },
+                                        colors = NavigationBarItemDefaults.colors(
+                                            selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            selectedTextColor = MaterialTheme.colorScheme.onBackground,
+                                            indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
+                                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
                     }
-                }
-            }
-        },
-    ) { inset ->
-        Box(modifier = Modifier.fillMaxSize().padding(inset)) {
-            CompositionLocalProvider(LocalOpenSettings provides openSettings) {
-                // Each screen keeps its own state (query, season, scroll
-                // position) under its own key, so a tab is as you left it
-                // and a screen below the top one is as you left it.
-                val key = top?.let { entryKey(it) } ?: rootKey(tab.name, nav.generation(tab.name))
-                tabState.SaveableStateProvider(key) {
-                    when (top?.dest) {
-                        // A title opened from a different screen: its page,
-                        // on top of that screen.
-                        "movie" -> MoviesScreen(
-                            baseUrl = baseUrl,
-                            token = token,
-                            onPlay = playVideo,
-                            pinned = top.arg(0).orEmpty(),
-                            onClose = back,
-                        )
-                        "series" -> SeriesDetailScreen(
-                            api = api,
-                            seriesId = top.arg(0).orEmpty(),
-                            initialSeason = top.arg(1)?.toIntOrNull(),
-                            onPlay = playVideo,
-                            onBack = back,
-                        )
-                        "book" -> LibraryScreen(
-                            baseUrl = baseUrl,
-                            token = token,
-                            onPlay = { playingFid = it },
-                            pinned = top.arg(0).orEmpty(),
-                            onClose = back,
-                            onNarrator = { name ->
-                                booksQuery = name
-                                // The first screen of Books, whatever was open there.
-                                val books = Tab.Audiobooks.name
-                                val there = if (nav.tab == books) nav else nav.select(books)
-                                go(if (there.top != null || nav.tab == books) there.select(books) else there)
-                            },
-                        )
-                        // The New list, from Home's shelf.
-                        "new" -> NewScreen(baseUrl = baseUrl, token = token, onOpen = openImport, onBack = back)
-                        else -> when (tab) {
-                            Tab.Home -> HomeScreen(
-                                baseUrl = baseUrl,
-                                token = token,
-                                isAdmin = admin,
-                                onOpenDownloads = { go(nav.open("downloads")) },
-                                onManageStorage = { go(nav.open("storage")) },
-                                onChangePassword = { changingPassword = true },
-                                onSignOut = unpair,
-                                onPlayVideo = playVideo,
-                                onPlayBook = { playingFid = it },
-                                onOpenSeries = { sid, season -> openSeries(sid, season) },
-                                onOpenNew = { go(nav.open("new")) },
-                                onOpenImport = openImport,
-                            )
-                            Tab.Audiobooks -> LibraryScreen(
-                                baseUrl = baseUrl,
-                                token = token,
-                                onPlay = { playingFid = it },
-                                queryRequest = booksQuery,
-                                onQueryConsumed = { booksQuery = null },
-                            )
-                            Tab.Movies -> MoviesScreen(baseUrl = baseUrl, token = token, onPlay = playVideo)
-                            Tab.Tv -> TvScreen(baseUrl = baseUrl, token = token, onPlay = playVideo)
-                            Tab.Search -> SearchScreen(
-                                baseUrl = baseUrl,
-                                token = token,
-                                onOpen = { kind, id ->
-                                    when (kind) {
-                                        "series" -> openSeries(id, null)
-                                        "book" -> go(nav.open("book", id))
-                                        else -> go(nav.open("movie", id))
+                },
+            ) { inset ->
+                transition.AnimatedContent(
+                    modifier = Modifier.fillMaxSize().padding(inset),
+                    transitionSpec = { screenTransform(navChange(initialState, targetState), motionOn) },
+                    // Each screen keeps its own state (query, season, scroll
+                    // position) under its own key, so a tab is as you left it
+                    // and a screen below the top one is as you left it.
+                    contentKey = { it.entry?.let(::entryKey) ?: rootKey(it.tab, it.generation) },
+                ) { screen ->
+                    val key = screen.entry?.let(::entryKey) ?: rootKey(screen.tab, screen.generation)
+                    CompositionLocalProvider(LocalOpenSettings provides openSettings, LocalScreenScope provides this) {
+                        // Its own ground: a screen that slides is not seen through.
+                        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+                            tabState.SaveableStateProvider(key) {
+                                val entry = screen.entry
+                                when (entry?.dest) {
+                                    "settings" -> SettingsScreen(onBack = back)
+                                    "storage" -> StorageScreen(onBack = back)
+                                    "server" -> ServerScreen(baseUrl = baseUrl, token = token, onBack = back)
+                                    "downloads" -> DownloadsScreen(
+                                        baseUrl = baseUrl,
+                                        token = token,
+                                        onWanted = { go(nav.open("wanted")) },
+                                        onServer = { go(nav.open("server")) },
+                                    )
+                                    "wanted" -> WantedScreen(baseUrl = baseUrl, token = token, onBack = back, onOpenSeries = openSeries)
+                                    "add" -> AddMediaScreen(
+                                        baseUrl = baseUrl,
+                                        token = token,
+                                        initial = runCatching { AddKind.valueOf(entry.arg(0).orEmpty()) }.getOrDefault(AddKind.Movies),
+                                        onBack = back,
+                                    )
+                                    // A title's page, on top of the screen that opened it.
+                                    "movie" -> MoviesScreen(
+                                        baseUrl = baseUrl,
+                                        token = token,
+                                        onPlay = playVideo,
+                                        pinned = entry.arg(0).orEmpty(),
+                                        onClose = back,
+                                    )
+                                    "series" -> SeriesDetailScreen(
+                                        api = api,
+                                        seriesId = entry.arg(0).orEmpty(),
+                                        initialSeason = entry.arg(1)?.toIntOrNull(),
+                                        onPlay = playVideo,
+                                        onBack = back,
+                                    )
+                                    "book" -> LibraryScreen(
+                                        baseUrl = baseUrl,
+                                        token = token,
+                                        onPlay = { playingFid = it },
+                                        pinned = entry.arg(0).orEmpty(),
+                                        onClose = back,
+                                        onNarrator = { name ->
+                                            booksQuery = name
+                                            // The first screen of Books, whatever was open there.
+                                            val books = Tab.Audiobooks.name
+                                            val there = if (nav.tab == books) nav else nav.select(books)
+                                            go(if (there.top != null || nav.tab == books) there.select(books) else there)
+                                        },
+                                    )
+                                    // The New list, from Home's shelf.
+                                    "new" -> NewScreen(baseUrl = baseUrl, token = token, onOpen = openImport, onBack = back)
+                                    else -> when (Tab.entries.firstOrNull { it.name == screen.tab } ?: Tab.Home) {
+                                        Tab.Home -> HomeScreen(
+                                            baseUrl = baseUrl,
+                                            token = token,
+                                            isAdmin = admin,
+                                            onOpenDownloads = { go(nav.open("downloads")) },
+                                            onManageStorage = { go(nav.open("storage")) },
+                                            onChangePassword = { changingPassword = true },
+                                            onSignOut = unpair,
+                                            onPlayVideo = playVideo,
+                                            onPlayBook = { playingFid = it },
+                                            onOpenSeries = { sid, season -> openSeries(sid, season) },
+                                            onOpenNew = { go(nav.open("new")) },
+                                            onOpenImport = openImport,
+                                        )
+                                        Tab.Audiobooks -> LibraryScreen(
+                                            baseUrl = baseUrl,
+                                            token = token,
+                                            onPlay = { playingFid = it },
+                                            queryRequest = booksQuery,
+                                            onQueryConsumed = { booksQuery = null },
+                                            onOpenBook = { go(nav.open("book", it)) },
+                                        )
+                                        Tab.Movies -> MoviesScreen(
+                                            baseUrl = baseUrl,
+                                            token = token,
+                                            onPlay = playVideo,
+                                            onOpenMovie = { go(nav.open("movie", it)) },
+                                        )
+                                        Tab.Tv -> TvScreen(
+                                            baseUrl = baseUrl,
+                                            token = token,
+                                            onPlay = playVideo,
+                                            onOpenSeries = { go(nav.open("series", it)) },
+                                        )
+                                        Tab.Search -> SearchScreen(
+                                            baseUrl = baseUrl,
+                                            token = token,
+                                            onOpen = { kind, id ->
+                                                when (kind) {
+                                                    "series" -> openSeries(id, null)
+                                                    "book" -> go(nav.open("book", id))
+                                                    else -> go(nav.open("movie", id))
+                                                }
+                                            },
+                                            onPlayVideo = playVideo,
+                                            onPlayBook = { playingFid = it },
+                                            onAddMedia = { go(nav.open("add", AddKind.Movies.name)) },
+                                        )
                                     }
-                                },
-                                onPlayVideo = playVideo,
-                                onPlayBook = { playingFid = it },
-                                onAddMedia = { go(nav.open("add", AddKind.Movies.name)) },
-                            )
+                                }
+                            }
                         }
                     }
                 }
@@ -512,6 +559,10 @@ private fun Paired(baseUrl: String, token: String) {
         }
     }
 }
+
+/** How far the back gesture moves the change to the screen below: enough
+ *  to see that screen, and the gesture's end does the rest. */
+private const val BACK_PREVIEW = 0.6f
 
 /** The screens of the stack that take the whole display, with no tab bar. */
 private val FULL_SCREEN = setOf("settings", "storage", "server", "downloads", "wanted", "add")

@@ -2,6 +2,7 @@ package com.skadi.app
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -117,7 +118,7 @@ fun WantedScreen(
         val items = all
         when {
             items == null && failed -> EmptyState("Couldn't reach the server.") { TextButton(onClick = { reloadKey++ }) { Text("Try again") } }
-            items == null -> Loading()
+            items == null -> Box(Modifier.padding(inset)) { SkeletonRows() }
             else -> {
                 val shown = filterWanted(items, kind, status, query)
                 val specials = items.filter { it.hasSpecials }

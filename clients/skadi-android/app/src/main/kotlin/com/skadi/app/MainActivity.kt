@@ -209,6 +209,8 @@ fun Root() {
                             // (SKADI-T-0622).
                             if (it is com.skadi.core.SessionExpiredException) {
                                 android.util.Log.i("skadi", "signed out by the server")
+                                // The next sign-in can be a different member's.
+                                VideoSync.forget(context)
                                 Settings.clear(context)
                             } else {
                                 android.util.Log.w("skadi", "/me failed: $it")
@@ -237,7 +239,21 @@ private fun Paired(baseUrl: String, token: String) {
     // meant a reinstall. Clearing the store sends `Root` back to the pairing
     // screen; a tapped pairing link re-pairs without that, by overwriting.
     val unpairScope = rememberCoroutineScope()
-    val unpair: () -> Unit = { unpairScope.launch { Settings.clear(context.applicationContext) } }
+    val unpair: () -> Unit = {
+        unpairScope.launch {
+            // The video progress is the member's, not the phone's
+            // (SKADI-T-0817): send what is unsent, then delete it.
+            VideoSync.signOut(context.applicationContext)
+            Settings.clear(context.applicationContext)
+        }
+    }
+    // The member's video progress, from every device (SKADI-T-0817): on each
+    // foreground, every five minutes while open, and when the network is back.
+    PollEffect(key = token, baseMs = 5 * 60 * 1000L) {
+        VideoSync.attach(baseUrl, token)
+        VideoSync.syncNow(context)
+    }
+    SyncWhenOnline()
     // The same four for everyone now (SKADI-T-0627): Downloads was a fifth tab
     // that only the operator saw, which pushed the bar to six items with Add
     // and clipped the labels. It is a status row on Home instead — the place

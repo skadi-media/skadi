@@ -175,6 +175,9 @@ fun VideoPlayerScreen(
             kotlinx.coroutines.delay(10_000)
             if (player.isPlaying) {
                 progress.save(progressKey, player.currentPosition, player.duration.coerceAtLeast(0))
+                // And to the server, so a different device can continue
+                // from here (SKADI-T-0817).
+                VideoSync.report(context, progressKey)
             }
         }
     }
@@ -220,6 +223,7 @@ fun VideoPlayerScreen(
                 // tapping the next row was the whole reason for the button.
                 if (state == Player.STATE_ENDED) {
                     progress.markFinished(progressKey)
+                    VideoSync.report(context, progressKey)
                     onNextNow.value?.invoke()
                 }
             }
@@ -257,6 +261,9 @@ fun VideoPlayerScreen(
             val pos = player.currentPosition
             val dur = player.duration.coerceAtLeast(0)
             if (pos > 0) progress.save(progressKey, pos, dur)
+            // After playback: this record goes up, and plays from the other
+            // devices come down before Home shows.
+            VideoSync.kick(context)
             player.removeListener(listener)
             player.release()
         }

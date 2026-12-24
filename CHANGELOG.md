@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Android: video progress is the member's, on every device (SKADI-T-0817). The app reports where you are to the server while a film or an episode plays, when the player closes and at the end. Home shows the films and episodes you started on the web, and they resume at the saved place. The phone keeps a copy, so Home and resume work with no connection; a play made offline is sent when the phone reaches the server again, and the later play wins. "Remove from Home" on the phone removes the item on the web as well. The first sync sends the progress the phone held from before, each item with its own play time. Sign-out deletes the video progress from the phone, so the next member sees their own.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added

@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,8 +77,11 @@ import kotlinx.coroutines.withContext
  * - **Keep listening** — downloaded books with a position, most recent first.
  *
  * Everything on this screen comes from the device: [VideoProgress] for video,
- * [OfflineStore] for books. The one network call is fetching a show's episode
- * list to work out what "next" is, and the row renders without it.
+ * [OfflineStore] for books. The video records are the phone's copy of the
+ * member's progress on the server ([VideoSync], SKADI-T-0817), so films and
+ * episodes from the web are here too, and the screen works offline. The one
+ * network call of the screen is fetching a show's episode list to work out
+ * what "next" is, and the row renders without it.
  */
 @Composable
 fun HomeScreen(
@@ -115,7 +119,10 @@ fun HomeScreen(
     var confirmForget by remember { mutableStateOf<ForgetTarget?>(null) }
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(reload) {
+    // The video shelves read the phone's copy of the member's progress. A
+    // sync with the server changes that copy (SKADI-T-0817): read it again.
+    val synced by VideoSync.version.collectAsState()
+    LaunchedEffect(reload, synced) {
         val records = progress.recent()
         watching = records.filter { it.resumeAtMs != null }
         listening = withContext(Dispatchers.IO) {
@@ -199,6 +206,9 @@ fun HomeScreen(
                         withContext(Dispatchers.IO) { target.action() }
                         confirmForget = null
                         reload++
+                        // A video removal goes to the server, so the item
+                        // leaves Home on the web as well.
+                        VideoSync.kick(context)
                     }
                 }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
             },

@@ -222,7 +222,8 @@ pub fn is_broken(info: &MediaInfo) -> bool {
 
 /// Whether a codec name is one Android decodes. Matches on a prefix so ffprobe's
 /// `pcm_s16le` family and `dts` vs `dca` both land correctly.
-fn is_decodable_audio(codec: &str) -> bool {
+#[must_use]
+pub fn is_decodable_audio(codec: &str) -> bool {
     let c = codec.to_ascii_lowercase();
     // `dca` is ffprobe's name for DTS, and `truehd`/`mlp` are lossless Dolby —
     // neither decodes on a phone. Named explicitly so a future addition to

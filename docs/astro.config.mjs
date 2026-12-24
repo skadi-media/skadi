@@ -65,6 +65,7 @@ export default defineConfig({
 						page('how-to/search-on-the-phone', 'Search on the phone'),
 						page('how-to/download-buffer', 'Download buffer'),
 						page('how-to/library-check', 'Library check'),
+						page('how-to/playable-audio', 'Playable sound track'),
 						page('how-to/download-queue', 'Download queue'),
 						page('how-to/operations', 'Operations runbook'),
 					],

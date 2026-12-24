@@ -9,6 +9,7 @@
 
 use diesel_migrations::{EmbeddedMigrations, embed_migrations};
 
+pub mod audio_track;
 pub mod edition;
 pub mod http;
 pub mod import;

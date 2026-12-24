@@ -1,8 +1,10 @@
-//! Running `ffmpeg` for the M4B conversion (SKADI-T-0139).
+//! Running `ffmpeg` for a job that writes a file: the M4B conversion of an
+//! audiobook (SKADI-T-0139) and the playable sound track of a video
+//! (SKADI-T-0835).
 //!
-//! ffmpeg is used for this and nothing else: probing stays pure Rust
-//! (`skadi-media-probe`). The process is bounded by a timeout, killed when the
-//! daemon shuts down, and reports progress from its `-progress` output.
+//! Probing stays pure Rust (`skadi-media-probe`) plus `ffprobe`. The process is
+//! bounded by a timeout, killed when the daemon shuts down, and reports
+//! progress from its `-progress` output.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -53,9 +55,9 @@ pub async fn available(ffmpeg: &Path) -> bool {
     )
 }
 
-/// The bound on one conversion: the book's own running time, and never less
-/// than an hour. AAC encodes many times faster than real time, so a run that
-/// reaches this is stuck, not slow.
+/// The bound on one run: the running time of the book or the film, and never
+/// less than an hour. Audio encodes many times faster than real time, so a run
+/// that reaches this is stuck, not slow.
 #[must_use]
 pub fn timeout_for(total: Option<Duration>) -> Duration {
     total.unwrap_or_default().max(Duration::from_secs(3600))

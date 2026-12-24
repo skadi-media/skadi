@@ -81,6 +81,16 @@ pub(crate) async fn import_orphan(
         .unwrap_or(None);
     let scan = crate::scan::EpisodeScanSource::new(store.clone());
     for id in &found.episodes {
+        // As an import does (SKADI-T-0835).
+        if let Some(info) = &info {
+            skadi_api::audio_track::queue_if_needed(
+                store,
+                skadi_core::MediaKind::Series,
+                &id.to_string(),
+                info,
+            )
+            .await;
+        }
         if let Err(e) = scan.store(&id.to_string(), info.clone()).await {
             tracing::warn!(episode = %id, error = %e, "library check: media info not stored");
         }

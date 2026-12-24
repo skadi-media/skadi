@@ -71,6 +71,17 @@ pub(crate) async fn import_orphan(
     let info = tokio::task::spawn_blocking(move || skadi_library_scan::DefaultProber.probe(&probe))
         .await
         .unwrap_or(None);
+    // A file a person put in the library gets the playable sound track as an
+    // import does (SKADI-T-0835).
+    if let Some(info) = &info {
+        skadi_api::audio_track::queue_if_needed(
+            store,
+            skadi_core::MediaKind::Movie,
+            &edition.to_string(),
+            info,
+        )
+        .await;
+    }
     if let Err(e) = crate::scan::MovieScanSource::new(store.clone())
         .store(&edition.to_string(), info)
         .await

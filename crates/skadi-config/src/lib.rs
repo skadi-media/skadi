@@ -540,6 +540,25 @@ pub const REGISTRY: &[ConfigKeySpec] = &[
         default: "3",
         tier: Tier::Tier1,
     },
+    // Add an AC3 copy of the main sound track to a film or an episode whose
+    // main track phones and TVs cannot decode (DTS, TrueHD), after the import
+    // (SKADI-T-0835, SKADI-A-0007). On by default. A background job: the file is
+    // written again with every stream copied; a failure leaves it as it was.
+    ConfigKeySpec {
+        key: "import.add_playable_audio",
+        kind: ValueKind::Bool,
+        default: "true",
+        tier: Tier::Tier1,
+    },
+    // How many files get the track at the same time, over films and episodes
+    // together. Each run reads and writes a whole file on the library volume.
+    // 1 to 4.
+    ConfigKeySpec {
+        key: "import.add_playable_audio_concurrency",
+        kind: ValueKind::U16,
+        default: "1",
+        tier: Tier::Tier1,
+    },
     // Hours between two passes of the storage sweep of a domain (SKADI-T-0773):
     // it reads the size, links and identity of every library file. 0 = off.
     ConfigKeySpec {
@@ -1026,6 +1045,14 @@ pub const HELP: &[(&str, &str)] = &[
     (
         "import.audiobook_convert_concurrency",
         "How many audiobooks convert to M4B at the same time, from 1 to 8. Each conversion uses about one CPU core.",
+    ),
+    (
+        "import.add_playable_audio",
+        "When on, a film or an episode whose main sound track is DTS or TrueHD gets one more sound track after the import: an AC3 copy of the main track, at most 5.1. Phones and many TVs cannot decode DTS and play a commentary in its place. The file is written again with every other stream copied, and it grows by about 100 to 300 MB. A failure keeps the file as it was.",
+    ),
+    (
+        "import.add_playable_audio_concurrency",
+        "How many files get the playable sound track at the same time, from 1 to 4. Each run reads and writes a whole file on the library volume.",
     ),
     (
         "storage.sweep.interval_hours",

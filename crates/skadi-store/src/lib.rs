@@ -21,6 +21,7 @@ use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 
 use skadi_core::{AppError, Result};
 
+mod audio_track_jobs;
 mod blocklist;
 mod categories;
 mod config;
@@ -41,6 +42,7 @@ mod settings;
 mod trace;
 mod worker_status;
 
+pub use audio_track_jobs::{AudioTrackJob, AudioTrackJobRepo, AudioTrackJobState};
 pub use blocklist::{BlocklistEntry, BlocklistRepo, NewBlocklistEntry};
 pub use categories::{DownloadCategory, DownloadCategoryRepo};
 pub use config::{ConfigEntry, ConfigRepo, ConfigSource};

@@ -87,3 +87,21 @@ fun mergeNewer(shown: List<NewImport>, fresh: List<NewImport>): List<NewImport> 
     val have = shown.mapTo(HashSet()) { it.id }
     return fresh.filter { it.id !in have } + shown
 }
+
+/**
+ * The rows of Home's "New this week" shelf (SKADI-T-0824): the imports of
+ * the last seven days, newest first, [max] at most. A row whose time cannot
+ * be read is left out.
+ */
+fun newThisWeek(rows: List<NewImport>, nowMs: Long, max: Int = 12): List<NewImport> {
+    val from = nowMs - 7L * 24 * 60 * 60 * 1000
+    return rows
+        .mapNotNull { r -> runCatching { java.time.Instant.parse(r.at).toEpochMilli() }.getOrNull()?.let { r to it } }
+        .filter { it.second >= from }
+        .sortedByDescending { it.second }
+        .take(max)
+        .map { it.first }
+}
+
+/** The heading of the shelf: the week's count from the server, when there is one. */
+fun newThisWeekTitle(count: Int): String = if (count > 0) "New this week ($count)" else "New this week"

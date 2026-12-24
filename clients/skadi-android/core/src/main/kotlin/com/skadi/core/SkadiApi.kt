@@ -395,6 +395,40 @@ class SkadiApi(
     /** The member this token belongs to. Cached by the app; refreshed on foreground. */
     suspend fun me(): Me = getJson("/me", "me")
 
+    // --- Video progress (SKADI-T-0817) ---
+
+    private fun progressPath(key: String) =
+        "/progress/" + java.net.URLEncoder.encode(key, "UTF-8")
+
+    /** The member's video progress, hidden items included. */
+    suspend fun progress(): List<ServerProgress> = getJson("/progress", "progress")
+
+    /** Report where the member is in one item. The answer is the item as the
+     *  server holds it after the call. A report that the server finds not
+     *  valid throws [ProgressRejectedException]. */
+    suspend fun reportProgress(key: String, report: ProgressReport): ServerProgress =
+        withContext(Dispatchers.IO) {
+            val body = json.encodeToString(ProgressReport.serializer(), report)
+            client.newCall(mutate("PUT", progressPath(key), body)).execute().use { resp ->
+                val text = resp.body?.string()
+                if (resp.code == 400 || resp.code == 422) {
+                    throw ProgressRejectedException(failure("report progress", resp.code, text).message ?: "refused")
+                }
+                if (!resp.isSuccessful) throw failure("report progress", resp.code, text)
+                json.decodeFromString<ServerProgress>(text!!)
+            }
+        }
+
+    /** Take the item off the member's Home. False when the server has no
+     *  progress for it. */
+    suspend fun removeProgress(key: String): Boolean = withContext(Dispatchers.IO) {
+        client.newCall(mutate("DELETE", progressPath(key))).execute().use { resp ->
+            if (resp.code == 404) return@use false
+            if (!resp.isSuccessful) throw failure("remove progress", resp.code, resp.body?.string())
+            true
+        }
+    }
+
     /** New imports, newest first, as this member may see them (SKADI-T-0746). */
     suspend fun newImports(kind: String?, cursor: String?, limit: Int = 30): NewImportsPage =
         getJson(newImportsPath(kind, cursor, limit), "new-imports")

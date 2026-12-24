@@ -634,7 +634,7 @@ private fun BookRow(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val shape = RoundedCornerShape(4.dp)
+            val shape = SkadiShape.thumb
             if (coverModel != null) {
                 AsyncImage(
                     model = coverModel,
@@ -732,7 +732,7 @@ private fun BookWall(railed: Railed<BookTileData>) {
                 Column(
                     modifier = Modifier.combinedClickable(onClick = t.open, onLongClick = t.more),
                 ) {
-                    val shape = RoundedCornerShape(6.dp)
+                    val shape = SkadiShape.tile
                     Box {
                         if (t.cover != null) {
                             AsyncImage(
@@ -747,7 +747,7 @@ private fun BookWall(railed: Railed<BookTileData>) {
                         if (t.onDevice) {
                             Box(
                                 modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp)
-                                    .clip(RoundedCornerShape(50))
+                                    .clip(SkadiShape.round)
                                     .background(MaterialTheme.colorScheme.secondary)
                                     .padding(4.dp),
                             ) {
@@ -811,7 +811,7 @@ private fun CompactRow(
             .padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val shape = RoundedCornerShape(4.dp)
+        val shape = SkadiShape.thumb
         if (cover != null) {
             AsyncImage(
                 model = cover, contentDescription = null, contentScale = ContentScale.Crop,

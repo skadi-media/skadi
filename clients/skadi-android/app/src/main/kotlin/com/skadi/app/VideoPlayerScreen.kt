@@ -717,7 +717,7 @@ private fun VideoGestures(player: Player, activity: Activity?, onSingleTap: () -
                 color = Color.White,
                 style = androidx.compose.material3.MaterialTheme.typography.titleLarge,
                 modifier = Modifier
-                    .background(Color.Black.copy(alpha = 0.55f), androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
+                    .background(Color.Black.copy(alpha = 0.55f), SkadiShape.tile)
                     .padding(horizontal = 16.dp, vertical = 8.dp),
             )
         }

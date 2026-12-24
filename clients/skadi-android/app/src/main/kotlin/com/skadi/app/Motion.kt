@@ -43,6 +43,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -144,9 +145,9 @@ fun artKey(kind: String, id: String): String = "art:$kind:$id"
 
 /** One grey block of a page that is loading. */
 @Composable
-private fun Block(modifier: Modifier, corner: Dp = 6.dp) {
+private fun Block(modifier: Modifier, shape: Shape = SkadiShape.tile) {
     // A grey that reads on the light ground and on the dark one.
-    Box(modifier.clip(RoundedCornerShape(corner)).background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.09f)))
+    Box(modifier.clip(shape).background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.09f)))
 }
 
 private fun Modifier.loading(what: String) = semantics { contentDescription = "Loading $what" }
@@ -168,8 +169,8 @@ fun SkeletonGrid(cell: Dp = 100.dp, square: Boolean = false) {
         items(18) {
             Column {
                 Block(Modifier.fillMaxWidth().aspectRatio(if (square) 1f else 2f / 3f))
-                Block(Modifier.padding(top = 8.dp).fillMaxWidth(0.8f).height(12.dp), corner = 3.dp)
-                Block(Modifier.padding(top = 6.dp).fillMaxWidth(0.4f).height(10.dp), corner = 3.dp)
+                Block(Modifier.padding(top = 8.dp).fillMaxWidth(0.8f).height(12.dp), shape = SkadiShape.thumb)
+                Block(Modifier.padding(top = 6.dp).fillMaxWidth(0.4f).height(10.dp), shape = SkadiShape.thumb)
             }
         }
     }
@@ -181,10 +182,10 @@ fun SkeletonRows(artWidth: Dp = 48.dp, artHeight: Dp = 72.dp, rows: Int = 8) {
     Column(modifier = Modifier.fillMaxSize().loading("the list")) {
         repeat(rows) {
             Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Block(Modifier.size(width = artWidth, height = artHeight), corner = 4.dp)
+                Block(Modifier.size(width = artWidth, height = artHeight), shape = SkadiShape.thumb)
                 Column(modifier = Modifier.padding(start = 16.dp, top = 8.dp)) {
-                    Block(Modifier.fillMaxWidth(0.6f).height(14.dp), corner = 3.dp)
-                    Block(Modifier.padding(top = 10.dp).fillMaxWidth(0.35f).height(10.dp), corner = 3.dp)
+                    Block(Modifier.fillMaxWidth(0.6f).height(14.dp), shape = SkadiShape.thumb)
+                    Block(Modifier.padding(top = 10.dp).fillMaxWidth(0.35f).height(10.dp), shape = SkadiShape.thumb)
                 }
             }
         }
@@ -199,16 +200,16 @@ fun SkeletonDetail(square: Boolean = false) {
         Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
             Block(Modifier.width(110.dp).aspectRatio(if (square) 1f else 2f / 3f))
             Column(modifier = Modifier.padding(start = 16.dp, top = 24.dp)) {
-                Block(Modifier.fillMaxWidth(0.8f).height(22.dp), corner = 3.dp)
-                Block(Modifier.padding(top = 12.dp).fillMaxWidth(0.5f).height(12.dp), corner = 3.dp)
+                Block(Modifier.fillMaxWidth(0.8f).height(22.dp), shape = SkadiShape.thumb)
+                Block(Modifier.padding(top = 12.dp).fillMaxWidth(0.5f).height(12.dp), shape = SkadiShape.thumb)
             }
         }
-        Block(Modifier.padding(start = 16.dp, end = 16.dp, top = 20.dp).fillMaxWidth().height(48.dp), corner = 24.dp)
+        Block(Modifier.padding(start = 16.dp, end = 16.dp, top = 20.dp).fillMaxWidth().height(48.dp), shape = SkadiShape.tile)
         repeat(4) { i ->
             Block(
                 Modifier.padding(start = 16.dp, top = if (i == 0) 24.dp else 10.dp)
                     .fillMaxWidth(if (i == 3) 0.5f else 0.9f).height(12.dp),
-                corner = 3.dp,
+                shape = SkadiShape.thumb,
             )
         }
     }
@@ -219,12 +220,12 @@ fun SkeletonDetail(square: Boolean = false) {
 fun SkeletonShelves() {
     Column(modifier = Modifier.fillMaxSize().loading("Home")) {
         repeat(2) {
-            Block(Modifier.padding(start = 16.dp, top = 16.dp, bottom = 12.dp).width(160.dp).height(16.dp), corner = 3.dp)
+            Block(Modifier.padding(start = 16.dp, top = 16.dp, bottom = 12.dp).width(160.dp).height(16.dp), shape = SkadiShape.thumb)
             Row(modifier = Modifier.padding(start = 16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 repeat(4) {
                     Column {
                         Block(Modifier.width(120.dp).aspectRatio(2f / 3f))
-                        Block(Modifier.padding(top = 8.dp).width(96.dp).height(12.dp), corner = 3.dp)
+                        Block(Modifier.padding(top = 8.dp).width(96.dp).height(12.dp), shape = SkadiShape.thumb)
                     }
                 }
             }

@@ -221,7 +221,7 @@ internal fun HitRow(h: MediaHit, added: Boolean, canAdd: Boolean, onAdd: () -> U
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val shape = RoundedCornerShape(6.dp)
+        val shape = SkadiShape.tile
         if (h.art != null) {
             AsyncImage(
                 model = h.art,

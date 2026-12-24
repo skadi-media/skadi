@@ -3,7 +3,16 @@ package com.skadi.app
 import android.app.Activity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.ColorScheme
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -39,7 +48,7 @@ enum class SkadiThemeMode(val key: String, val label: String) {
  * token is `light-dark(<light>, <dark>)`) and `style/hyper.css`
  * (`:root[data-theme="hyper"]`). To move to a later Aurora, compare those two
  * files with the values below. This file is the only place in the app that
- * holds a raw colour.
+ * holds a raw colour, a font name or a radius (SKADI-T-0828).
  */
 private class Aurora(
     val bg: Color,
@@ -231,5 +240,98 @@ fun SkadiTheme(mode: SkadiThemeMode = SkadiThemeMode.System, content: @Composabl
             }
         }
     }
-    MaterialTheme(colorScheme = scheme, content = content)
+    MaterialTheme(colorScheme = scheme, typography = SkadiTypography, shapes = SkadiShapes, content = content)
 }
+
+// ---------------------------------------------------------------------------
+// Type (SKADI-T-0828): IBM Plex, as on the web (Aurora `--font-sans`,
+// `--font-mono`). The files are in the app (`res/font`), under the SIL Open
+// Font License 1.1 (`assets/licenses/IBM-Plex-OFL.txt`). Nothing loads a
+// font from the network. This file is the only place in the app that names
+// a font.
+// ---------------------------------------------------------------------------
+
+private val PlexSans = FontFamily(
+    Font(R.font.ibm_plex_sans_regular, FontWeight.Normal),
+    Font(R.font.ibm_plex_sans_medium, FontWeight.Medium),
+    Font(R.font.ibm_plex_sans_semibold, FontWeight.SemiBold),
+    Font(R.font.ibm_plex_sans_bold, FontWeight.Bold),
+)
+
+private val PlexMono = FontFamily(
+    Font(R.font.ibm_plex_mono_regular, FontWeight.Normal),
+    Font(R.font.ibm_plex_mono_medium, FontWeight.Medium),
+)
+
+/**
+ * Material's type scale in IBM Plex Sans. The sizes stay Material's, in sp,
+ * so text follows the system font size. Headings and titles are semibold,
+ * as Aurora's headings are; labels stay medium.
+ */
+private val SkadiTypography: Typography = Typography().run {
+    fun TextStyle.plex(weight: FontWeight? = null) =
+        copy(fontFamily = PlexSans, fontWeight = weight ?: fontWeight)
+    copy(
+        displayLarge = displayLarge.plex(FontWeight.SemiBold),
+        displayMedium = displayMedium.plex(FontWeight.SemiBold),
+        displaySmall = displaySmall.plex(FontWeight.SemiBold),
+        headlineLarge = headlineLarge.plex(FontWeight.SemiBold),
+        headlineMedium = headlineMedium.plex(FontWeight.SemiBold),
+        headlineSmall = headlineSmall.plex(FontWeight.SemiBold),
+        titleLarge = titleLarge.plex(FontWeight.SemiBold),
+        titleMedium = titleMedium.plex(FontWeight.SemiBold),
+        titleSmall = titleSmall.plex(FontWeight.SemiBold),
+        bodyLarge = bodyLarge.plex(),
+        bodyMedium = bodyMedium.plex(),
+        bodySmall = bodySmall.plex(),
+        labelLarge = labelLarge.plex(),
+        labelMedium = labelMedium.plex(),
+        labelSmall = labelSmall.plex(),
+    )
+}
+
+/**
+ * A number that lines up with others or changes in place (a time, a size,
+ * a count): IBM Plex Mono, so each digit has the same width. Aurora's
+ * `.cl-tnum`.
+ */
+fun TextStyle.numeric(): TextStyle = copy(fontFamily = PlexMono)
+
+// ---------------------------------------------------------------------------
+// Shapes (SKADI-T-0828): Aurora's radii (`style/tokens.css`), in dp. This
+// file is the only place in the app that holds a radius.
+// ---------------------------------------------------------------------------
+
+/** The shapes of the app's own pieces, by what they are. */
+object SkadiShape {
+    /** A small piece of art in a row, a tag: `--radius-sm`. */
+    val thumb = RoundedCornerShape(4.dp)
+
+    /** A poster or a cover tile, a button, a field: `--radius-md`. */
+    val tile = RoundedCornerShape(8.dp)
+
+    /** A card or a panel: `--radius-panel`. */
+    val card = RoundedCornerShape(11.dp)
+
+    /** Large art (the cover in the audio player), a sheet: `--radius-lg`. */
+    val large = RoundedCornerShape(16.dp)
+
+    /** A chip or a pill: `--radius-chip`. */
+    val pill = RoundedCornerShape(20.dp)
+
+    /** A dot, a round badge, a round picture. */
+    val round = CircleShape
+}
+
+/**
+ * The shapes that Material's own components read. Chips are the users of
+ * `small`, so it holds the pill; cards read `medium`; dialogs and sheets
+ * read `extraLarge`.
+ */
+private val SkadiShapes = Shapes(
+    extraSmall = SkadiShape.thumb,
+    small = SkadiShape.pill,
+    medium = SkadiShape.card,
+    large = SkadiShape.large,
+    extraLarge = SkadiShape.large,
+)

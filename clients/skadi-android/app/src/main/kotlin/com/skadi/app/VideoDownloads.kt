@@ -400,7 +400,7 @@ fun DownloadedEpisodes(videos: List<OfflineVideo>, query: String, onPlay: (Offli
                     )
                     Text(
                         formatBytes(v.sizeBytes),
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.bodySmall.numeric(),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
@@ -412,7 +412,7 @@ fun DownloadedEpisodes(videos: List<OfflineVideo>, query: String, onPlay: (Offli
 /** The saved poster, or the server's when it was not saved, or a blank slot. */
 @Composable
 private fun VideoArt(store: OfflineVideoStore, v: OfflineVideo, modifier: Modifier) {
-    val shape = RoundedCornerShape(6.dp)
+    val shape = SkadiShape.tile
     val model: Any? = store.posterFile(v.key).takeIf { it.isFile } ?: v.posterUrl
     if (model != null) {
         AsyncImage(

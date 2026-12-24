@@ -20,7 +20,7 @@
         android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:theme="@android:style/Theme.Material.NoActionBar"
+        android:theme="@style/Theme.Skadi"
         android:usesCleartextTraffic="true">
         <!-- Compose handles rotation itself. Without this the activity was recreated
              on every orientation change, which the video player triggers on the

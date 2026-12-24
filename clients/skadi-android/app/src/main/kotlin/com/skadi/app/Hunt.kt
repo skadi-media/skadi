@@ -3,6 +3,7 @@ package com.skadi.app
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -79,9 +80,13 @@ fun HuntPanel(
 
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            // Two buttons share the row. With the default padding the labels
+            // lose their ends on a 320 dp phone with larger text (SKADI-T-0828).
+            val pad = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
             FilledTonalButton(
                 enabled = !busy,
                 modifier = Modifier.weight(1f),
+                contentPadding = pad,
                 onClick = {
                     busy = true
                     scope.launch {
@@ -95,7 +100,7 @@ fun HuntPanel(
                 Text("Search now", maxLines = 1)
             }
             if (fullControl) {
-                FilledTonalButton(modifier = Modifier.weight(1f), onClick = { showReleases = true }) {
+                FilledTonalButton(modifier = Modifier.weight(1f), contentPadding = pad, onClick = { showReleases = true }) {
                     Icon(Icons.Filled.ManageSearch, contentDescription = null, modifier = Modifier.padding(end = 6.dp))
                     Text("Releases", maxLines = 1)
                 }

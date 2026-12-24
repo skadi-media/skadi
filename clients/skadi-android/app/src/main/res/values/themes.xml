@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The window theme. Compose draws the app from Theme.kt; this gives
+         the views that Android draws (the video player's times) the same
+         family (SKADI-T-0828). -->
+    <style name="Theme.Skadi" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">@font/ibm_plex_sans</item>
+    </style>
+</resources>

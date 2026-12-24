@@ -226,7 +226,7 @@ fun NewScreen(
 /** One new import: poster, title, subtitle, media tag, Upgrade, quality, age. */
 @Composable
 private fun NewImportRow(n: NewImport, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(4.dp)
+    val shape = SkadiShape.thumb
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -268,14 +268,14 @@ private fun NewImportRow(n: NewImport, onClick: () -> Unit) {
             }
         }
         ago(n.at)?.let {
-            Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(it, style = MaterialTheme.typography.labelSmall.numeric(), color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
 
 @Composable
 private fun Tag(text: String, container: Color, content: Color) {
-    Surface(color = container, contentColor = content, shape = RoundedCornerShape(50)) {
+    Surface(color = container, contentColor = content, shape = SkadiShape.pill) {
         Text(text, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
     }
 }

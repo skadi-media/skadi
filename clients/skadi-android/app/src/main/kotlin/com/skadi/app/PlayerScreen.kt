@@ -222,7 +222,7 @@ fun PlayerScreen(fid: String, onBack: () -> Unit) {
             Image(
                 bitmap = it.asImageBitmap(),
                 contentDescription = null,
-                modifier = Modifier.size(240.dp).clip(RoundedCornerShape(12.dp)),
+                modifier = Modifier.size(240.dp).clip(SkadiShape.large),
             )
         }
         Text(meta?.title ?: "", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 12.dp))
@@ -265,8 +265,8 @@ fun PlayerScreen(fid: String, onBack: () -> Unit) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             val base = curChapter?.startS ?: 0.0
             val end = curChapter?.endS ?: durationS
-            Text(fmtClock((positionS - base).coerceAtLeast(0.0).toLong()), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-            Text(fmtClock((end - base).coerceAtLeast(0.0).toLong()), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            Text(fmtClock((positionS - base).coerceAtLeast(0.0).toLong()), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall.numeric())
+            Text(fmtClock((end - base).coerceAtLeast(0.0).toLong()), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall.numeric())
         }
         // Transport: fixed-size circular icon buttons in a full-width evenly
         // spaced row — always fits a phone (the old min-width buttons clipped

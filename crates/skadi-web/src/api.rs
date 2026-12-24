@@ -2015,6 +2015,120 @@ pub async fn library_check_run() -> Result<Vec<CheckReport>, ApiError> {
     Ok(resp.json::<CheckRunAnswer>().await?.reports)
 }
 
+/// The files of one kind that may need the playable sound track (mirror of
+/// `AudioTrackNeed`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioTrackNeed {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub files: i64,
+    #[serde(default)]
+    pub bytes: i64,
+}
+
+/// A file whose every try failed (mirror of `AudioTrackFailure`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioTrackFailure {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub acquirable_ref: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub at: String,
+}
+
+/// `GET /library/audio-tracks` (mirror of `AudioTrackOverview`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioTrackOverview {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub needs: Vec<AudioTrackNeed>,
+    #[serde(default)]
+    pub queued: i64,
+    #[serde(default)]
+    pub done: i64,
+    #[serde(default)]
+    pub skipped: i64,
+    #[serde(default)]
+    pub failed: i64,
+    #[serde(default)]
+    pub failures: Vec<AudioTrackFailure>,
+}
+
+/// What a start of the pass queued (mirror of `AudioTrackRunAnswer`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioTrackRun {
+    #[serde(default)]
+    pub queued: i64,
+    #[serde(default)]
+    pub bytes: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+struct AudioTrackStop {
+    #[serde(default)]
+    removed: i64,
+}
+
+/// `GET /library/audio-tracks` — the playable sound track: what may need it
+/// and how the queue stands. Admin only.
+pub async fn playable_audio() -> Result<AudioTrackOverview, ApiError> {
+    let resp = get(&format!("{API_BASE}/library/audio-tracks"))?
+        .send()
+        .await
+        .noted()?;
+    if !resp.ok() {
+        return Err(ApiError(format!("sound tracks -> HTTP {}", resp.status())));
+    }
+    Ok(resp.json::<AudioTrackOverview>().await?)
+}
+
+/// `POST /library/audio-tracks/run` — queue the files that may need the
+/// track: all of them, or those of one film or show (`kind` and `parent`).
+/// Admin only.
+pub async fn playable_audio_run(
+    kind: Option<&str>,
+    parent: Option<&str>,
+) -> Result<AudioTrackRun, ApiError> {
+    let resp = post(&format!("{API_BASE}/library/audio-tracks/run"))?
+        .json(&serde_json::json!({ "kind": kind, "parent": parent }))?
+        .send()
+        .await?;
+    if !resp.ok() {
+        let status = resp.status();
+        let detail = resp
+            .text()
+            .await
+            .ok()
+            .and_then(|t| extract_error_message(&t))
+            .unwrap_or_else(|| format!("add the sound track -> HTTP {status}"));
+        return Err(ApiError(detail));
+    }
+    Ok(resp.json::<AudioTrackRun>().await?)
+}
+
+/// `POST /library/audio-tracks/stop` — take the waiting files of the pass off
+/// the queue; answers how many. Admin only.
+pub async fn playable_audio_stop() -> Result<i64, ApiError> {
+    let resp = post(&format!("{API_BASE}/library/audio-tracks/stop"))?
+        .send()
+        .await?;
+    if !resp.ok() {
+        return Err(ApiError(format!("stop -> HTTP {}", resp.status())));
+    }
+    Ok(resp.json::<AudioTrackStop>().await?.removed)
+}
+
 /// `GET /library/check/orphans` — the files waiting for a confirm. Admin only.
 pub async fn library_check_orphans() -> Result<Vec<OrphanFinding>, ApiError> {
     let resp = get(&format!("{API_BASE}/library/check/orphans"))?

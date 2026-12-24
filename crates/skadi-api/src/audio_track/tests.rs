@@ -260,6 +260,39 @@ fn the_first_look_queues_only_files_with_a_track_a_phone_cannot_decode() {
     assert!(may_need_track(&first_only));
 }
 
+/// The records of the live library: `audio` of a Matroska file holds the
+/// container's name for the codec, the track list the normal one.
+#[test]
+fn a_record_with_the_containers_codec_name_is_read_right() {
+    let audio = |codec: &str| skadi_core::AudioInfo {
+        codec: Some(codec.into()),
+        ..Default::default()
+    };
+    let mkv = Path::new("/lib/film/film.MKV");
+    let record = |first: &str, tracks: &[&str]| MediaInfo {
+        audio: Some(audio(first)),
+        audio_tracks: tracks.iter().map(|c| audio(c)).collect(),
+        ..Default::default()
+    };
+    assert!(is_candidate(&record("A_DTS", &["dts", "ac3", "ac3"]), mkv));
+    assert!(is_candidate(&record("A_TRUEHD", &[]), mkv));
+    assert!(is_candidate(&record("dts", &[]), mkv));
+    assert!(!is_candidate(&record("A_AC3", &[]), mkv));
+    assert!(!is_candidate(&record("A_PCM/INT/LIT", &["pcm_s24le"]), mkv));
+    assert!(
+        !is_candidate(&record("ac3", &["ac3", "dts"]), mkv),
+        "DTS is not first"
+    );
+    assert!(!is_candidate(
+        &record("A_DTS", &["dts"]),
+        Path::new("/lib/film.m2ts")
+    ));
+    assert!(!is_candidate(&MediaInfo::default(), mkv));
+
+    assert!(may_need_track(&record("A_DTS", &[])));
+    assert!(!may_need_track(&record("A_AC3", &["ac3"])));
+}
+
 #[test]
 fn one_file_at_a_time_unless_the_setting_says_more() {
     assert_eq!(concurrency(None), 1);
@@ -295,6 +328,19 @@ impl AudioTrackSource for Films {
                 path: path.clone(),
                 title: "Robin's Film (2005)".into(),
             }))
+    }
+
+    async fn candidates(&self, _parent: Option<&str>) -> Result<Vec<Candidate>> {
+        Ok(self
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(aref, _)| Candidate {
+                acquirable_ref: aref.clone(),
+                size_bytes: 1 << 30,
+            })
+            .collect())
     }
 
     async fn store_media_info(&self, acquirable_ref: &str, info: MediaInfo) -> Result<()> {

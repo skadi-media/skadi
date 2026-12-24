@@ -353,5 +353,6 @@ diesel::table! {
         message -> Nullable<Text>,
         queued_at -> Timestamp,
         updated_at -> Timestamp,
+        origin -> Text,
     }
 }

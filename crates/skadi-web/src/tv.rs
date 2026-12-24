@@ -587,6 +587,7 @@ pub fn SeriesDetailPage() -> impl IntoView {
                                         })}
                                         <crate::import_lists::ExcludeFromListsButton exclusion=crate::import_lists::exclusion_for(
                                             "series", "tvdb", s.external_ids.tvdb.map(|t| t.to_string()), &s.title)/>
+                                        <crate::library_details::AddAudioTrackButton kind="series" parent=s.id.to_string()/>
                                         {may_delete.then(|| view! {
                                             <Button variant="default" size="xs" bad=true disabled=busy
                                                 on_click=Callback::new(on_delete)>"Delete"</Button>

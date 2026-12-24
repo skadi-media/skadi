@@ -57,6 +57,9 @@ admin	GET	/library/check	allow
 admin	POST	/library/check/run	allow
 admin	GET	/library/check/orphans	allow
 admin	POST	/library/check/orphans/confirm	allow
+admin	GET	/library/audio-tracks	allow
+admin	POST	/library/audio-tracks/run	allow
+admin	POST	/library/audio-tracks/stop	allow
 admin	GET	/storage/probe	allow
 admin	POST	/storage/probe/clear	allow
 admin	PUT	/storage/probe/credential	allow
@@ -156,6 +159,9 @@ member	GET	/library/check	deny
 member	POST	/library/check/run	deny
 member	GET	/library/check/orphans	deny
 member	POST	/library/check/orphans/confirm	deny
+member	GET	/library/audio-tracks	deny
+member	POST	/library/audio-tracks/run	deny
+member	POST	/library/audio-tracks/stop	deny
 member	GET	/storage/probe	deny
 member	POST	/storage/probe/clear	deny
 member	PUT	/storage/probe/credential	deny
@@ -255,6 +261,9 @@ contributor	GET	/library/check	deny
 contributor	POST	/library/check/run	deny
 contributor	GET	/library/check/orphans	deny
 contributor	POST	/library/check/orphans/confirm	deny
+contributor	GET	/library/audio-tracks	deny
+contributor	POST	/library/audio-tracks/run	deny
+contributor	POST	/library/audio-tracks/stop	deny
 contributor	GET	/storage/probe	deny
 contributor	POST	/storage/probe/clear	deny
 contributor	PUT	/storage/probe/credential	deny
@@ -354,6 +363,9 @@ kid	GET	/library/check	deny
 kid	POST	/library/check/run	deny
 kid	GET	/library/check/orphans	deny
 kid	POST	/library/check/orphans/confirm	deny
+kid	GET	/library/audio-tracks	deny
+kid	POST	/library/audio-tracks/run	deny
+kid	POST	/library/audio-tracks/stop	deny
 kid	GET	/storage/probe	deny
 kid	POST	/storage/probe/clear	deny
 kid	PUT	/storage/probe/credential	deny

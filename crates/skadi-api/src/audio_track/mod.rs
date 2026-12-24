@@ -9,7 +9,7 @@
 //!
 //! **Which files.** The ones in `audio_track_jobs`: an import queues its file
 //! when it has a track a phone cannot decode ([`queue_if_needed`]), and an
-//! admin can queue files already in the library. The job reads the file itself
+//! admin queues the files already in the library ([`http`], SKADI-T-0836). The job reads the file itself
 //! before it decides ([`plan::decide`]).
 //!
 //! **No data loss.** `ffmpeg` writes a new file under a hidden name in the
@@ -27,6 +27,7 @@
 //! `audio_track_added`, `audio_track_skipped`, `audio_track_failed`). A failed
 //! file is tried again after a day, three times in all.
 
+pub mod http;
 pub mod plan;
 
 use std::path::{Path, PathBuf};
@@ -107,7 +108,7 @@ pub fn may_need_track(info: &MediaInfo) -> bool {
         .iter()
         .chain(info.audio_tracks.iter())
         .filter_map(|a| a.codec.as_deref())
-        .any(|c| !is_decodable_audio(c))
+        .any(needs_other_track)
 }
 
 /// An import placed this film or episode: queue it when it may need the
@@ -145,6 +146,61 @@ pub struct Located {
     pub title: String,
 }
 
+/// A file already in the library that may need the track (SKADI-T-0836).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub acquirable_ref: String,
+    pub size_bytes: u64,
+}
+
+/// Does the stored media info of a library file say it may need the track?
+/// Its first sound track is one a phone cannot decode, and the file is MKV or
+/// MP4. The first look of an admin's pass: it reads no file. The job reads the
+/// file before it decides, and skips one that has a stand-in.
+#[must_use]
+pub fn is_candidate(info: &MediaInfo, path: &Path) -> bool {
+    // The track list first: its codec names are the normal ones. `audio` of a
+    // Matroska file can hold the container's own name (`A_DTS`, `A_TRUEHD`).
+    let first = info
+        .audio_tracks
+        .first()
+        .or(info.audio.as_ref())
+        .and_then(|a| a.codec.as_deref());
+    Container::of(path).is_some() && first.is_some_and(needs_other_track)
+}
+
+/// A codec name of a stored record that a phone cannot decode. The record of
+/// a Matroska file can hold the container's name for the codec.
+fn needs_other_track(codec: &str) -> bool {
+    let c = codec.to_ascii_lowercase();
+    let c = c.strip_prefix("a_").unwrap_or(&c);
+    !is_decodable_audio(c)
+}
+
+static SOURCES: LazyLock<std::sync::Mutex<Vec<Arc<dyn AudioTrackSource>>>> =
+    LazyLock::new(Default::default);
+
+/// The domains that run this job, in kind order: each worker registers its
+/// source. For the admin API.
+#[must_use]
+pub fn sources() -> Vec<Arc<dyn AudioTrackSource>> {
+    let mut list = SOURCES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    list.sort_by_key(|s| job_kind(s.kind()));
+    list
+}
+
+fn register(source: Arc<dyn AudioTrackSource>) {
+    let mut list = SOURCES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // One source per kind: a domain that restarts replaces its own.
+    list.retain(|s| s.kind() != source.kind());
+    list.push(source);
+}
+
 /// The films, or the episodes: what a domain gives this job.
 #[async_trait]
 pub trait AudioTrackSource: Send + Sync {
@@ -153,6 +209,11 @@ pub trait AudioTrackSource: Send + Sync {
     /// The imported file of this edition or episode. `None` when the item is
     /// gone or holds no file.
     async fn locate(&self, acquirable_ref: &str) -> Result<Option<Located>>;
+
+    /// The files already in the library that may need the track
+    /// ([`is_candidate`]): all of them, or those of one film or one show
+    /// (`parent`: the movie id or the series id).
+    async fn candidates(&self, parent: Option<&str>) -> Result<Vec<Candidate>>;
 
     /// The file was replaced by one with the track added: store what the
     /// probe of the new file found.
@@ -606,6 +667,7 @@ impl AudioTrackWorker {
     #[must_use]
     pub fn new(job: AudioTrackJobRunner, interval: Duration) -> Self {
         let name = format!("{}-audio-track", job_kind(job.source.kind()));
+        register(job.source.clone());
         Self {
             job,
             interval,

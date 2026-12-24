@@ -432,7 +432,10 @@ mod tests {
         use skadi_api::audio_track::AudioTrackSource as _;
         let source = crate::audio_track::MovieAudioTrackSource::new((*store_arc).clone());
         let located = source.locate(&aref.0).await.unwrap();
-        assert_eq!(located.map(|l| l.path), edition.file.map(|f| f.path));
+        assert_eq!(
+            located.map(|l| l.path),
+            edition.file.clone().map(|f| f.path)
+        );
         source
             .store_media_info(&aref.0, info("eac3"))
             .await
@@ -446,6 +449,44 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+
+        // The admin's pass (SKADI-T-0836) offers an imported MKV whose first
+        // sound track a phone cannot decode, and no other file.
+        let movie = edition.movie_id.to_string();
+        let offered = async || {
+            let all = source.candidates(None).await.unwrap();
+            let own = source.candidates(Some(&movie)).await.unwrap();
+            assert_eq!(all, own);
+            assert!(source.candidates(Some("another")).await.unwrap().is_empty());
+            all
+        };
+        assert!(offered().await.is_empty(), "no file, and eac3");
+        let place = |path: &str, codec: &str| {
+            let mut e = edition.clone();
+            e.file = Some(FileRef { path: path.into() });
+            let mut i = info(codec);
+            i.size_bytes = Some(18 << 30);
+            e.media_info = Some(i);
+            e
+        };
+        store_arc
+            .upsert_edition(&place("/lib/film/film.MKV", "dts"))
+            .await
+            .unwrap();
+        let list = offered().await;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].acquirable_ref, aref.0);
+        assert_eq!(list[0].size_bytes, 18 << 30);
+        store_arc
+            .upsert_edition(&place("/lib/film/film.mkv", "ac3"))
+            .await
+            .unwrap();
+        assert!(offered().await.is_empty(), "a phone decodes ac3");
+        store_arc
+            .upsert_edition(&place("/lib/film/film.m2ts", "dts"))
+            .await
+            .unwrap();
+        assert!(offered().await.is_empty(), "not MKV or MP4");
     }
 
     #[tokio::test]

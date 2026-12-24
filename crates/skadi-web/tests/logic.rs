@@ -3677,6 +3677,60 @@ fn the_library_details_page_opens_for_a_known_admin_only() {
 }
 
 #[wasm_bindgen_test]
+fn the_playable_sound_track_section_says_what_needs_it_and_how_the_queue_stands() {
+    use skadi_web::api::{AudioTrackNeed, AudioTrackOverview, AudioTrackRun};
+    use skadi_web::library_details::{
+        audio_needs_label, audio_needs_line, audio_needs_total, audio_queue_line, audio_run_note,
+    };
+    let need = |kind: &str, files: i64, bytes: i64| AudioTrackNeed {
+        kind: kind.into(),
+        files,
+        bytes,
+    };
+    let gb = 1024 * 1024 * 1024;
+    let mut o = AudioTrackOverview {
+        enabled: true,
+        needs: vec![need("movie", 12, 200 * gb), need("series", 1, 4 * gb)],
+        ..Default::default()
+    };
+    assert_eq!(
+        audio_needs_label(&o.needs).as_deref(),
+        Some("12 films and 1 episode")
+    );
+    assert_eq!(audio_needs_total(&o.needs), (13, 204 * gb));
+    assert_eq!(
+        audio_needs_line(&o),
+        "12 films and 1 episode may need it (204.0 GB together). Each one is read and written one time."
+    );
+    assert_eq!(audio_queue_line(&o), None, "nothing was ever queued");
+
+    o.needs = vec![need("movie", 1, gb), need("series", 0, 0)];
+    assert_eq!(audio_needs_label(&o.needs).as_deref(), Some("1 film"));
+    o.needs = vec![need("movie", 0, 0), need("series", 0, 0)];
+    assert_eq!(audio_needs_label(&o.needs), None);
+    assert_eq!(audio_needs_line(&o), "No file in the library needs it now.");
+
+    (o.queued, o.done, o.skipped, o.failed) = (3, 1200, 0, 1);
+    assert_eq!(
+        audio_queue_line(&o).as_deref(),
+        Some("3 wait, 1,200 done, 1 failed")
+    );
+    (o.queued, o.done, o.skipped, o.failed) = (0, 0, 2, 0);
+    assert_eq!(audio_queue_line(&o).as_deref(), Some("2 not needed"));
+
+    let run = |queued: i64, bytes: i64| AudioTrackRun { queued, bytes };
+    assert_eq!(audio_run_note(run(0, 0)), "No file needs the track.");
+    assert_eq!(
+        audio_run_note(run(1, 18 * gb)),
+        "1 file queued (18.0 GB). It shows in Activity while it runs."
+    );
+    assert_eq!(
+        audio_run_note(run(1300, 900 * gb)),
+        "1,300 files queued (900.0 GB). They are changed one at a time, and show in Activity."
+    );
+}
+
+#[wasm_bindgen_test]
 fn library_details_labels_say_not_measured_until_a_collector_has_run() {
     use skadi_web::library_details::{
         NOT_MEASURED, bytes_label, count_label, kind_label, measured_label, pieces_per_gb_label,

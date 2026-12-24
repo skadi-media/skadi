@@ -58,7 +58,8 @@ private const val PAGE_ROWS = 30
 private const val NEW_POLL_MS = 60_000L
 
 /**
- * The New tab (SKADI-T-0746, initiative COLLIERY-I-0653): media new to the
+ * The New list (SKADI-T-0746, initiative COLLIERY-I-0653; opened from Home's
+ * "New this week" shelf since SKADI-T-0824): media new to the
  * library, newest first, as the server's `GET /new-imports` gives it for this
  * member — the server applies the household policy, so a kid's list and a
  * parent's differ with no logic here.
@@ -73,31 +74,59 @@ fun NewScreen(
     token: String,
     /** Open the item a row names: (kind, item id, season for an episode). */
     onOpen: (kind: String, itemId: String, season: Int?) -> Unit,
-    /** This week's count changed (the tab badge). */
+    /** This week's count changed. */
     onCount: (Int) -> Unit = {},
+    /** Back to the screen that opened the list: Home's shelf (SKADI-T-0824). */
+    onBack: (() -> Unit)? = null,
 ) {
     val api = remember(baseUrl, token) { SkadiApi(baseUrl, token) }
     val scope = rememberCoroutineScope()
     var kind by rememberSaveable { mutableStateOf<String?>(null) }
-    var rows by remember { mutableStateOf<List<NewImport>?>(null) }
-    var cursor by remember { mutableStateOf<String?>(null) }
-    var done by remember { mutableStateOf(false) }
+    // The list starts from what was shown the last time (SKADI-T-0825). A
+    // title opens on top of this screen, and the screen leaves the display.
+    // On Back the list must have the rows it had, or the scroll position
+    // that is kept lands on rows that are not loaded.
+    val kept = remember { NewListCache.get(baseUrl, kind) }
+    var rows by remember { mutableStateOf(kept?.rows) }
+    var cursor by remember { mutableStateOf(kept?.cursor) }
+    var done by remember { mutableStateOf(kept?.done ?: false) }
     var busy by remember { mutableStateOf(false) }
     var failed by remember { mutableStateOf(false) }
     var refreshing by remember { mutableStateOf(false) }
     var reloadKey by remember { mutableStateOf(0) }
 
-    // First page, again on a filter change or a pull-to-refresh.
+    // First page, again on a filter change or a pull-to-refresh. Rows that
+    // were kept for the filter stay, with the newer rows in front. A
+    // pull-to-refresh starts the list again.
+    var own by remember { mutableStateOf(kept != null) }
+    var last by remember { mutableStateOf<Pair<String?, Int>?>(null) }
     LaunchedEffect(kind, reloadKey) {
         busy = true
         val k = kind
+        val before = last
+        last = k to reloadKey
+        if (before != null && before.first != k) {
+            // A different filter: its kept list, if it has one. If not, the
+            // rows of the old filter stay on the display until the page is in.
+            val c = NewListCache.get(baseUrl, k)
+            own = c != null
+            if (c != null) { rows = c.rows; cursor = c.cursor; done = c.done }
+        }
+        val refresh = before != null && before.second != reloadKey
+        val merge = own && !refresh
         runCatching { api.newImports(k, null, PAGE_ROWS) }
             .onSuccess { page ->
                 if (k == kind) {
-                    rows = page.items
-                    cursor = page.nextCursor
-                    done = page.nextCursor == null
+                    if (merge) {
+                        rows = mergeNewer(rows ?: emptyList(), page.items)
+                    } else {
+                        rows = page.items
+                        cursor = page.nextCursor
+                        done = page.nextCursor == null
+                    }
+                    own = true
                     failed = false
+                    NewListCache.put(baseUrl, k, NewListCache.Kept(rows ?: emptyList(), cursor, done))
                 }
             }
             .onFailure { failed = rows == null }
@@ -118,6 +147,7 @@ fun NewScreen(
                         rows = (rows ?: emptyList()) + page.items
                         cursor = page.nextCursor
                         done = page.nextCursor == null
+                        NewListCache.put(baseUrl, k, NewListCache.Kept(rows ?: emptyList(), cursor, done))
                     }
                 }
             busy = false
@@ -146,7 +176,7 @@ fun NewScreen(
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        topBar = { SkadiTopBar(title = "New") },
+        topBar = { SkadiTopBar(title = "New", onBack = onBack) },
     ) { inset ->
         val items = rows
         when {
@@ -246,5 +276,24 @@ private fun NewImportRow(n: NewImport, onClick: () -> Unit) {
 private fun Tag(text: String, container: Color, content: Color) {
     Surface(color = container, contentColor = content, shape = RoundedCornerShape(50)) {
         Text(text, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))
+    }
+}
+
+/**
+ * The New list as it was last shown, per filter, for as long as the app
+ * runs (SKADI-T-0825). Not saved to disk: after a process death the list
+ * loads its first page again.
+ */
+private object NewListCache {
+    class Kept(val rows: List<NewImport>, val cursor: String?, val done: Boolean)
+
+    private val lists = java.util.concurrent.ConcurrentHashMap<String, Kept>()
+
+    private fun key(baseUrl: String, kind: String?) = "$baseUrl|${kind ?: "all"}"
+
+    fun get(baseUrl: String, kind: String?): Kept? = lists[key(baseUrl, kind)]
+
+    fun put(baseUrl: String, kind: String?, kept: Kept) {
+        lists[key(baseUrl, kind)] = kept
     }
 }

@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,7 +50,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.skadi.core.Episode
+import com.skadi.core.NewImport
 import com.skadi.core.NotAllowedException
+import com.skadi.core.newThisWeek
+import com.skadi.core.newThisWeekTitle
+import com.skadi.core.seasonOf
+import com.skadi.core.subtitle
 import com.skadi.core.OfflineBook
 import com.skadi.core.OfflineStore
 import com.skadi.core.Series
@@ -76,8 +82,11 @@ import kotlinx.coroutines.withContext
  * - **Keep listening** — downloaded books with a position, most recent first.
  *
  * Everything on this screen comes from the device: [VideoProgress] for video,
- * [OfflineStore] for books. The one network call is fetching a show's episode
- * list to work out what "next" is, and the row renders without it.
+ * [OfflineStore] for books. The video records are the phone's copy of the
+ * member's progress on the server ([VideoSync], SKADI-T-0817), so films and
+ * episodes from the web are here too, and the screen works offline. The one
+ * network call of the screen is fetching a show's episode list to work out
+ * what "next" is, and the row renders without it.
  */
 @Composable
 fun HomeScreen(
@@ -87,6 +96,10 @@ fun HomeScreen(
     onPlayBook: (fid: String) -> Unit,
     /** Jump to the TV tab's show page at a season (SKADI-T-0608). */
     onOpenSeries: (seriesId: String, season: Int) -> Unit = { _, _ -> },
+    /** Open the New list: "See all" of the "New this week" shelf (SKADI-T-0824). */
+    onOpenNew: () -> Unit = {},
+    /** Open the title of a new import: (kind, item id, season for an episode). */
+    onOpenImport: (kind: String, itemId: String, season: Int?) -> Unit = { _, _, _ -> },
     /** Operators get the status line; everyone else has nothing to act on. */
     isAdmin: Boolean = false,
     onOpenDownloads: () -> Unit = {},
@@ -115,7 +128,21 @@ fun HomeScreen(
     var confirmForget by remember { mutableStateOf<ForgetTarget?>(null) }
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(reload) {
+    // New this week (SKADI-T-0824): the newest imports of the last seven
+    // days and the week's count, as the server gives them for this member.
+    // `null` until the server answers; with no connection the shelf is absent.
+    var newRows by remember { mutableStateOf<List<NewImport>?>(null) }
+    var newCount by remember { mutableStateOf(0) }
+    PollEffect(key = token, baseMs = 5 * 60 * 1000L) {
+        runCatching { api.newImports(null, null, 30) }
+            .onSuccess { newRows = newThisWeek(it.items, System.currentTimeMillis()) }
+        runCatching { api.newImportsCount() }.onSuccess { newCount = it }
+    }
+
+    // The video shelves read the phone's copy of the member's progress. A
+    // sync with the server changes that copy (SKADI-T-0817): read it again.
+    val synced by VideoSync.version.collectAsState()
+    LaunchedEffect(reload, synced) {
         val records = progress.recent()
         watching = records.filter { it.resumeAtMs != null }
         listening = withContext(Dispatchers.IO) {
@@ -199,6 +226,9 @@ fun HomeScreen(
                         withContext(Dispatchers.IO) { target.action() }
                         confirmForget = null
                         reload++
+                        // A video removal goes to the server, so the item
+                        // leaves Home on the web as well.
+                        VideoSync.kick(context)
                     }
                 }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
             },
@@ -225,12 +255,59 @@ fun HomeScreen(
             Loading()
             return@Column
         }
-        if (watching.isEmpty() && shows.isEmpty() && upNext.isEmpty() && listening.isEmpty()) {
+        val idle = watching.isEmpty() && shows.isEmpty() && upNext.isEmpty() && listening.isEmpty()
+        val fresh = newRows
+        if (idle && fresh == null) {
             EmptyState("Nothing in progress. Start a film, an episode or a book and it will be waiting here.")
             return@Column
         }
+        // The shelf of new imports: second on Home, after what you are in
+        // the middle of, and first when nothing is in progress.
+        val newShelf: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
+            if (fresh != null) {
+                item(key = "new") {
+                    Shelf(
+                        title = newThisWeekTitle(if (newCount > 0) newCount else fresh.size),
+                        action = { TextButton(onClick = onOpenNew) { Text("See all") } },
+                    ) {
+                        if (fresh.isEmpty()) {
+                            item {
+                                Text(
+                                    "Nothing new this week.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        items(fresh, key = { it.id }) { n ->
+                            PosterCard(
+                                posterUrl = n.posterUrl,
+                                title = n.title,
+                                line2 = n.subtitle().ifEmpty { null },
+                                line3 = null,
+                                fraction = null,
+                                onClick = { onOpenImport(n.kind, n.itemId, seasonOf(n.episode)) },
+                                onLongClick = null,
+                                square = n.kind == "audiobook",
+                            )
+                        }
+                    }
+                }
+            }
+        }
 
         LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
+            if (watching.isEmpty()) newShelf()
+            if (idle) {
+                item(key = "idle") {
+                    Text(
+                        "Nothing in progress. Start a film, an episode or a book and it will be waiting here.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 24.dp),
+                    )
+                }
+            }
             if (watching.isNotEmpty()) {
                 item(key = "watching") {
                     Shelf("Continue watching") {
@@ -264,6 +341,7 @@ fun HomeScreen(
                     }
                 }
             }
+            if (watching.isNotEmpty()) newShelf()
             if (shows.isNotEmpty()) {
                 item(key = "shows") {
                     Shelf("Series you're watching") {
@@ -409,14 +487,26 @@ fun timeLeft(ms: Long): String {
 @Composable
 private fun Shelf(
     title: String,
+    /** At the end of the heading: "See all". */
+    action: (@Composable () -> Unit)? = null,
     content: androidx.compose.foundation.lazy.LazyListScope.() -> Unit,
 ) {
     Column(modifier = Modifier.padding(top = 8.dp, bottom = 12.dp)) {
-        Text(
-            title,
-            style = MaterialTheme.typography.titleMedium,
-            modifier = Modifier.padding(start = 16.dp, bottom = 10.dp),
-        )
+        if (action == null) {
+            Text(
+                title,
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.padding(start = 16.dp, bottom = 10.dp),
+            )
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                action()
+            }
+        }
         LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),

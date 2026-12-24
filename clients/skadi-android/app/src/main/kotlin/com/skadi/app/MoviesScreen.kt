@@ -66,10 +66,11 @@ fun MoviesScreen(
     baseUrl: String,
     token: String,
     onPlay: (url: String, title: String, progressKey: String) -> Unit,
-    /** A film to open, asked for by another tab (the New tab, SKADI-T-0746);
-     *  consumed once via [onRequestConsumed]. */
-    request: String? = null,
-    onRequestConsumed: () -> Unit = {},
+    /** Show the page of this one film and nothing else: the film was opened
+     *  from a different screen (New, Home, Search), and is on that screen's
+     *  stack (SKADI-T-0825). Back from the page calls [onClose]. */
+    pinned: String? = null,
+    onClose: () -> Unit = {},
 ) {
     val api = remember(baseUrl, token) { SkadiApi(baseUrl, token) }
     val context = LocalContext.current
@@ -95,10 +96,8 @@ fun MoviesScreen(
     var refreshing by remember { mutableStateOf(false) }
     var openCollection by remember { mutableStateOf<MovieTile.Collection?>(null) }
     // A tapped film opens its page; Play lives there (SKADI-T-0586).
-    var openMovie by rememberSaveable { mutableStateOf<String?>(null) }
-    LaunchedEffect(request) {
-        request?.let { openMovie = it; onRequestConsumed() }
-    }
+    var openMovie by rememberSaveable { mutableStateOf<String?>(pinned) }
+    val closeMovie = { if (pinned != null) onClose() else openMovie = null }
 
     // Films on the phone (SKADI-T-0637). Offline, the tab opens on them: the
     // only films that can play on a plane.
@@ -122,10 +121,17 @@ fun MoviesScreen(
     openMovie?.let { id ->
         val m = movies.firstOrNull { it.id == id }
         if (m != null) {
-            androidx.activity.compose.BackHandler { openMovie = null }
-            MovieDetailScreen(movie = m, api = api, onPlay = { eid -> play(m, eid) }, onBack = { openMovie = null })
+            androidx.activity.compose.BackHandler { closeMovie() }
+            MovieDetailScreen(movie = m, api = api, onPlay = { eid -> play(m, eid) }, onBack = closeMovie)
             return
         }
+    }
+    if (pinned != null) {
+        // The page of one film, and the list that holds it is not here yet,
+        // or the film left the library. Never the wall: Back would then
+        // close a screen that the person did not open.
+        if (loading) Loading() else EmptyState("This film is not in the library now.")
+        return
     }
 
     Column(modifier = Modifier.fillMaxSize()) {

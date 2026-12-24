@@ -153,6 +153,24 @@ pub const ROUTES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "GET",
+        "/library/audio-tracks",
+        "system",
+        "The playable sound track: how many library files may need it and their size, how many wait, how the others ended, and the newest failures. Admin only",
+    ),
+    (
+        "POST",
+        "/library/audio-tracks/run",
+        "system",
+        "Queue the library files that may need the playable sound track: every one, or those of one film or show (`kind`, `parent`). The workers take them one at a time. Admin only",
+    ),
+    (
+        "POST",
+        "/library/audio-tracks/stop",
+        "system",
+        "Stop the pass: take its waiting files off the queue. A file that is running ends its run. Admin only",
+    ),
+    (
+        "GET",
         "/storage/probe",
         "system",
         "The piece probe of the storage host: state, reason, what is not set, the kind of credential. No secret. Admin only",
@@ -1373,6 +1391,9 @@ const RESPONSE_SCHEMAS: &[(&str, &str, &str)] = &[
         "/library/check/orphans/confirm",
         "OrphanConfirmAnswer",
     ),
+    ("GET", "/library/audio-tracks", "AudioTrackOverview"),
+    ("POST", "/library/audio-tracks/run", "AudioTrackRunAnswer"),
+    ("POST", "/library/audio-tracks/stop", "AudioTrackStopAnswer"),
     // The list adds sort keys to each book (SKADI-T-0737).
     ("GET", "/books", "ListedBook"),
     ("GET", "/books/{id}", "Book"),
@@ -1397,6 +1418,9 @@ fn builtin_schemas() -> Schemas {
     out.extend(schema_for::<crate::library_check::LibraryCheckRunAnswer>());
     out.extend(schema_for::<crate::library_check::OrphanFindingsDto>());
     out.extend(schema_for::<crate::library_check::OrphanConfirmAnswer>());
+    out.extend(schema_for::<crate::audio_track::http::AudioTrackOverview>());
+    out.extend(schema_for::<crate::audio_track::http::AudioTrackRunAnswer>());
+    out.extend(schema_for::<crate::audio_track::http::AudioTrackStopAnswer>());
     out
 }
 

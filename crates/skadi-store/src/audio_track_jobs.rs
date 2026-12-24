@@ -70,6 +70,22 @@ pub struct AudioTrackJob {
     pub message: Option<String>,
     pub queued_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// `import`, or `backfill` (an admin's pass over the library).
+    pub origin: String,
+}
+
+/// The word `origin` holds for a file an import placed.
+pub const ORIGIN_IMPORT: &str = "import";
+/// The word `origin` holds for a file of an admin's pass (SKADI-T-0836).
+pub const ORIGIN_BACKFILL: &str = "backfill";
+
+/// How many jobs are in each state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioTrackJobCounts {
+    pub queued: i64,
+    pub done: i64,
+    pub skipped: i64,
+    pub failed: i64,
 }
 
 #[async_trait]
@@ -114,6 +130,46 @@ pub trait AudioTrackJobRepo: Send + Sync {
 
     /// One job, if the file was ever asked for.
     async fn audio_track_job(&self, acquirable_ref: &str) -> Result<Option<AudioTrackJob>>;
+
+    /// An admin's pass (SKADI-T-0836): ask for the track on each of these
+    /// files. A file with no row is queued; a `failed` one gets its tries
+    /// back; a file that waits, or that ended `done` or `skipped`, is left.
+    /// Returns how many were queued.
+    async fn queue_audio_track_backfill(
+        &self,
+        kind: &str,
+        acquirable_refs: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<usize>;
+
+    /// Stop the pass: remove its rows that wait. A file that is running ends
+    /// its run. Returns how many were removed.
+    async fn cancel_audio_track_backfill(&self) -> Result<usize>;
+
+    /// Every file that was ever asked for: its ref and its state.
+    async fn audio_track_job_states(&self) -> Result<Vec<(String, AudioTrackJobState)>>;
+
+    /// The newest jobs in `state`, the last change first.
+    async fn audio_track_jobs_in(
+        &self,
+        state: AudioTrackJobState,
+        limit: i64,
+    ) -> Result<Vec<AudioTrackJob>>;
+}
+
+/// Count [`AudioTrackJobRepo::audio_track_job_states`] by state.
+#[must_use]
+pub fn count_audio_track_jobs(states: &[(String, AudioTrackJobState)]) -> AudioTrackJobCounts {
+    let mut c = AudioTrackJobCounts::default();
+    for (_, state) in states {
+        match state {
+            AudioTrackJobState::Queued => c.queued += 1,
+            AudioTrackJobState::Done => c.done += 1,
+            AudioTrackJobState::Skipped => c.skipped += 1,
+            AudioTrackJobState::Failed => c.failed += 1,
+        }
+    }
+    c
 }
 
 #[derive(Queryable, Selectable, Insertable)]
@@ -126,6 +182,7 @@ struct Row {
     message: Option<String>,
     queued_at: Timestamp,
     updated_at: Timestamp,
+    origin: String,
 }
 
 impl From<Row> for AudioTrackJob {
@@ -138,6 +195,7 @@ impl From<Row> for AudioTrackJob {
             message: r.message,
             queued_at: r.queued_at.0,
             updated_at: r.updated_at.0,
+            origin: r.origin,
         }
     }
 }
@@ -171,6 +229,7 @@ impl AudioTrackJobRepo for Store {
                                 message: None,
                                 queued_at: Timestamp(now),
                                 updated_at: Timestamp(now),
+                                origin: ORIGIN_IMPORT.into(),
                             })
                             .execute(conn)?;
                         diesel::result::QueryResult::Ok(true)
@@ -185,6 +244,7 @@ impl AudioTrackJobRepo for Store {
                                 audio_track_jobs::message.eq(None::<String>),
                                 audio_track_jobs::queued_at.eq(Timestamp(now)),
                                 audio_track_jobs::updated_at.eq(Timestamp(now)),
+                                audio_track_jobs::origin.eq(ORIGIN_IMPORT),
                             ))
                             .execute(conn)?;
                         Ok(true)
@@ -292,6 +352,105 @@ impl AudioTrackJobRepo for Store {
                 .optional()
                 .map(|r: Option<Row>| r.map(AudioTrackJob::from))
                 .map_err(db_err)
+        })
+        .await
+    }
+
+    async fn queue_audio_track_backfill(
+        &self,
+        kind: &str,
+        acquirable_refs: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        let (kind, refs) = (kind.to_string(), acquirable_refs.to_vec());
+        self.with_conn(move |conn| {
+            conn.transaction(|conn| {
+                let known: Vec<(String, String)> = audio_track_jobs::table
+                    .select((audio_track_jobs::acquirable_ref, audio_track_jobs::state))
+                    .load(conn)?;
+                let known: std::collections::HashMap<String, String> = known.into_iter().collect();
+                let mut queued = 0;
+                for aref in refs {
+                    match known.get(&aref).map(String::as_str) {
+                        None => {
+                            diesel::insert_into(audio_track_jobs::table)
+                                .values(&Row {
+                                    acquirable_ref: aref,
+                                    kind: kind.clone(),
+                                    state: AudioTrackJobState::Queued.as_str().into(),
+                                    attempts: 0,
+                                    message: None,
+                                    queued_at: Timestamp(now),
+                                    updated_at: Timestamp(now),
+                                    origin: ORIGIN_BACKFILL.into(),
+                                })
+                                .execute(conn)?;
+                            queued += 1;
+                        }
+                        Some("failed") => {
+                            diesel::update(audio_track_jobs::table.find(aref))
+                                .set((
+                                    audio_track_jobs::state.eq(AudioTrackJobState::Queued.as_str()),
+                                    audio_track_jobs::attempts.eq(0),
+                                    audio_track_jobs::message.eq(None::<String>),
+                                    audio_track_jobs::queued_at.eq(Timestamp(now)),
+                                    audio_track_jobs::updated_at.eq(Timestamp(now)),
+                                    audio_track_jobs::origin.eq(ORIGIN_BACKFILL),
+                                ))
+                                .execute(conn)?;
+                            queued += 1;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                diesel::result::QueryResult::Ok(queued)
+            })
+            .map_err(db_err)
+        })
+        .await
+    }
+
+    async fn cancel_audio_track_backfill(&self) -> Result<usize> {
+        self.with_conn(move |conn| {
+            diesel::delete(
+                audio_track_jobs::table
+                    .filter(audio_track_jobs::origin.eq(ORIGIN_BACKFILL))
+                    .filter(audio_track_jobs::state.eq(AudioTrackJobState::Queued.as_str())),
+            )
+            .execute(conn)
+            .map_err(db_err)
+        })
+        .await
+    }
+
+    async fn audio_track_job_states(&self) -> Result<Vec<(String, AudioTrackJobState)>> {
+        self.with_conn(move |conn| {
+            let rows: Vec<(String, String)> = audio_track_jobs::table
+                .select((audio_track_jobs::acquirable_ref, audio_track_jobs::state))
+                .load(conn)
+                .map_err(db_err)?;
+            Ok(rows
+                .into_iter()
+                .map(|(aref, state)| (aref, AudioTrackJobState::parse(&state)))
+                .collect())
+        })
+        .await
+    }
+
+    async fn audio_track_jobs_in(
+        &self,
+        state: AudioTrackJobState,
+        limit: i64,
+    ) -> Result<Vec<AudioTrackJob>> {
+        self.with_conn(move |conn| {
+            let rows: Vec<Row> = audio_track_jobs::table
+                .filter(audio_track_jobs::state.eq(state.as_str()))
+                .order(audio_track_jobs::updated_at.desc())
+                .limit(limit)
+                .select(Row::as_select())
+                .load(conn)
+                .map_err(db_err)?;
+            Ok(rows.into_iter().map(AudioTrackJob::from).collect())
         })
         .await
     }
@@ -433,5 +592,69 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(s.audio_track_job("e1").await.unwrap().unwrap().attempts, 0);
+    }
+
+    #[tokio::test]
+    async fn a_pass_queues_new_and_failed_files_and_a_stop_removes_only_its_own() {
+        let s = temp_store().await;
+        // What was there before the pass: an import that waits, one that is
+        // done, one that failed for good.
+        s.queue_audio_track_job("movie", "waits", at(0))
+            .await
+            .unwrap();
+        s.queue_audio_track_job("movie", "done", at(0))
+            .await
+            .unwrap();
+        s.finish_audio_track_job("done", AudioTrackJobState::Done, "added", at(1))
+            .await
+            .unwrap();
+        s.queue_audio_track_job("movie", "failed", at(0))
+            .await
+            .unwrap();
+        s.fail_audio_track_job("failed", "no", 1, at(1))
+            .await
+            .unwrap();
+
+        let refs: Vec<String> = ["waits", "done", "failed", "new-1", "new-2"]
+            .map(String::from)
+            .to_vec();
+        let queued = s
+            .queue_audio_track_backfill("movie", &refs, at(5))
+            .await
+            .unwrap();
+        assert_eq!(queued, 3, "the failed one and the two new ones");
+        let job = s.audio_track_job("failed").await.unwrap().unwrap();
+        assert_eq!((job.state, job.attempts), (AudioTrackJobState::Queued, 0));
+        assert_eq!(job.origin, ORIGIN_BACKFILL);
+        assert_eq!(
+            s.audio_track_job("waits").await.unwrap().unwrap().origin,
+            ORIGIN_IMPORT
+        );
+        // A second pass has nothing to add.
+        assert_eq!(
+            s.queue_audio_track_backfill("movie", &refs, at(6))
+                .await
+                .unwrap(),
+            0
+        );
+        let counts = count_audio_track_jobs(&s.audio_track_job_states().await.unwrap());
+        assert_eq!((counts.queued, counts.done, counts.failed), (4, 1, 0));
+
+        // One file of the pass ends before the stop: it stays.
+        s.finish_audio_track_job("new-1", AudioTrackJobState::Done, "added", at(7))
+            .await
+            .unwrap();
+        assert_eq!(s.cancel_audio_track_backfill().await.unwrap(), 2);
+        let counts = count_audio_track_jobs(&s.audio_track_job_states().await.unwrap());
+        assert_eq!((counts.queued, counts.done), (1, 2));
+        assert!(s.audio_track_job("waits").await.unwrap().is_some());
+        assert!(s.audio_track_job("new-2").await.unwrap().is_none());
+
+        let done = s
+            .audio_track_jobs_in(AudioTrackJobState::Done, 10)
+            .await
+            .unwrap();
+        let refs: Vec<&str> = done.iter().map(|j| j.acquirable_ref.as_str()).collect();
+        assert_eq!(refs, ["new-1", "done"], "the last change first");
     }
 }

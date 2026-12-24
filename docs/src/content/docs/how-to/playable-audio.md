@@ -31,8 +31,8 @@ directly after it. The first track a phone can decode is then the film.
 - Not a file that already has a track that does the job: one in the language
   of the main track, with as many channels (5.1 is enough for a 7.1 main
   track), that is not a commentary. So a file is changed one time only.
-- Not the files that were in the library before. They are not changed by an
-  import of another file.
+- The files that were in the library before get it only when an admin starts
+  it: see "The files already in the library".
 
 ## How it runs
 
@@ -52,6 +52,35 @@ One file is changed at a time, films and episodes together. A running file
 shows in **Activity** at the stage `adding audio`. The result is in the trace
 of the film or the episode: `audio_track_added`, `audio_track_skipped` (with
 the reason) or `audio_track_failed`.
+
+## The files already in the library
+
+Nothing changes these files until an admin says so.
+
+**Settings → Library details** has a **Playable sound track** section, for the
+admin only:
+
+- It says how many films and episodes may need the track, and their size
+  together. The count is from the records: a file whose first sound track is
+  DTS, TrueHD or MLP, in MKV or MP4. No file is read for it.
+- **Add the track to N files** queues them. The job takes them one at a time,
+  as it does for an import. A file that turns out not to need the track (it
+  has a track that does the job) is counted as "not needed" and is not
+  changed.
+- **Stop** takes the waiting files off the queue. A file that is running ends
+  its run.
+- The section shows how many wait, are done, were not needed, and failed, with
+  the reason for each failure. A new start tries the failed files again.
+
+The queue is kept in the database, so a pass goes on after a restart.
+
+For one film or one show: its page has **Add a playable sound track** on the
+**Manage** tab.
+
+The API: `GET /api/v1/library/audio-tracks`, `POST
+/api/v1/library/audio-tracks/run` (body `kind`: `movie` or `series`, and
+`parent`: the movie id or the series id; no body: every file) and `POST
+/api/v1/library/audio-tracks/stop`. Admin only.
 
 ## Settings
 

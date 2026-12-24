@@ -42,7 +42,10 @@ mod settings;
 mod trace;
 mod worker_status;
 
-pub use audio_track_jobs::{AudioTrackJob, AudioTrackJobRepo, AudioTrackJobState};
+pub use audio_track_jobs::{
+    AudioTrackJob, AudioTrackJobCounts, AudioTrackJobRepo, AudioTrackJobState, ORIGIN_BACKFILL,
+    ORIGIN_IMPORT, count_audio_track_jobs,
+};
 pub use blocklist::{BlocklistEntry, BlocklistRepo, NewBlocklistEntry};
 pub use categories::{DownloadCategory, DownloadCategoryRepo};
 pub use config::{ConfigEntry, ConfigRepo, ConfigSource};

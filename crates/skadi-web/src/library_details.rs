@@ -403,6 +403,8 @@ fn LibraryDetailsPanels() -> impl IntoView {
 
         <LibraryCheckPanel/>
 
+        <AudioTrackPanel/>
+
         <section class="provider-section">
             <div class="section-head">
                 <div>
@@ -716,6 +718,241 @@ pub fn OrphanTable(orphans: Vec<api::StorageOrphan>) -> impl IntoView {
         </Table>
     }
     .into_any()
+}
+
+/// "12 films and 40 episodes" for the files that may need the track; `None`
+/// when there is none.
+pub fn audio_needs_label(needs: &[api::AudioTrackNeed]) -> Option<String> {
+    let part = |kind: &str, one: &str, many: &str| {
+        let n: i64 = needs
+            .iter()
+            .filter(|x| x.kind == kind)
+            .map(|x| x.files)
+            .sum();
+        (n > 0).then(|| format!("{} {}", count_label(n), if n == 1 { one } else { many }))
+    };
+    let parts: Vec<String> = [
+        part("movie", "film", "films"),
+        part("series", "episode", "episodes"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(" and "))
+}
+
+/// The files that may need the track, all kinds together: how many, how big.
+pub fn audio_needs_total(needs: &[api::AudioTrackNeed]) -> (i64, i64) {
+    (
+        needs.iter().map(|n| n.files).sum(),
+        needs.iter().map(|n| n.bytes).sum(),
+    )
+}
+
+/// The line under the heading: what may need the track.
+pub fn audio_needs_line(o: &api::AudioTrackOverview) -> String {
+    match audio_needs_label(&o.needs) {
+        Some(label) => format!(
+            "{label} may need it ({} together). Each one is read and written one time.",
+            bytes_label(audio_needs_total(&o.needs).1)
+        ),
+        None => "No file in the library needs it now.".into(),
+    }
+}
+
+/// How the queue stands: "3 wait, 10 done, 2 not needed, 1 failed". `None`
+/// when no file was ever queued.
+pub fn audio_queue_line(o: &api::AudioTrackOverview) -> Option<String> {
+    let parts: Vec<String> = [
+        (o.queued, "wait"),
+        (o.done, "done"),
+        (o.skipped, "not needed"),
+        (o.failed, "failed"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, word)| format!("{} {word}", count_label(n)))
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// What a start of the pass says.
+pub fn audio_run_note(run: api::AudioTrackRun) -> String {
+    match run.queued {
+        0 => "No file needs the track.".into(),
+        1 => format!(
+            "1 file queued ({}). It shows in Activity while it runs.",
+            bytes_label(run.bytes)
+        ),
+        n => format!(
+            "{} files queued ({}). They are changed one at a time, and show in Activity.",
+            count_label(n),
+            bytes_label(run.bytes)
+        ),
+    }
+}
+
+/// The playable sound track (SKADI-T-0836): what may need it in the library,
+/// how the queue stands, start and stop of the pass, and the failures.
+#[component]
+fn AudioTrackPanel() -> impl IntoView {
+    let overview = RwSignal::new(None::<api::AudioTrackOverview>);
+    let load = ListLoad::new();
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let note = RwSignal::new(None::<String>);
+
+    let reload = move || {
+        spawn_local(async move {
+            if let Some(o) = load.settle(api::playable_audio().await.map_err(|e| e.0)) {
+                let _ = overview.try_set(Some(o));
+            }
+        });
+    };
+    reload();
+    let start = move |()| {
+        busy.set(true);
+        error.set(None);
+        note.set(None);
+        spawn_local(async move {
+            match api::playable_audio_run(None, None).await {
+                Ok(run) => {
+                    let _ = note.try_set(Some(audio_run_note(run)));
+                    reload();
+                }
+                Err(e) => {
+                    let _ = error.try_set(Some(e.0));
+                }
+            }
+            let _ = busy.try_set(false);
+        });
+    };
+    let stop = move |()| {
+        busy.set(true);
+        error.set(None);
+        note.set(None);
+        spawn_local(async move {
+            match api::playable_audio_stop().await {
+                Ok(n) => {
+                    let _ = note.try_set(Some(format!(
+                        "Stopped. {} waiting {} taken off the queue; a file that is running ends its run.",
+                        count_label(n),
+                        if n == 1 { "file was" } else { "files were" }
+                    )));
+                    reload();
+                }
+                Err(e) => {
+                    let _ = error.try_set(Some(e.0));
+                }
+            }
+            let _ = busy.try_set(false);
+        });
+    };
+
+    view! {
+        <section class="provider-section audio-tracks">
+            <div class="section-head">
+                <div>
+                    <h3>"Playable sound track"</h3>
+                    <p class="muted">
+                        "A film or an episode whose main sound track is DTS or TrueHD plays a "
+                        "commentary on a phone and on many TVs. Skadi adds an AC3 copy of the main "
+                        "track to such a file. New imports get it by themselves. The files already "
+                        "in the library get it when you start it here."
+                    </p>
+                </div>
+                <div class="page-head-actions">
+                    <Button variant="default" disabled=busy on_click=Callback::new(move |()| reload())>
+                        "Refresh"
+                    </Button>
+                </div>
+            </div>
+            {move || error.get().map(|e| view! {
+                <Alert color=token::BAD class:check-error=true>{e}</Alert>
+            })}
+            {move || note.get().map(|n| view! { <p class="check-note">{n}</p> })}
+            {load.status_n(SkeletonKind::Rows, Some(2), Callback::new(move |()| reload()))}
+            {move || overview.get().map(|o| {
+                let (files, _) = audio_needs_total(&o.needs);
+                let queued = o.queued;
+                let failures = o.failures.clone();
+                view! {
+                    {(!o.enabled).then(|| view! {
+                        <Alert color=token::GOLD>
+                            "The setting import.add_playable_audio is off: queued files wait until it is on."
+                        </Alert>
+                    })}
+                    <p class="audio-needs">{audio_needs_line(&o)}</p>
+                    {audio_queue_line(&o).map(|l| view! {
+                        <p class="audio-queue">"So far: "{l}"."</p>
+                    })}
+                    <div class="checks">
+                        {(files > 0).then(|| view! {
+                            <Button variant="primary" loading=busy on_click=Callback::new(start)>
+                                {format!("Add the track to {} {}", count_label(files),
+                                    if files == 1 { "file" } else { "files" })}
+                            </Button>
+                        })}
+                        {(queued > 0).then(|| view! {
+                            <Button variant="default" loading=busy on_click=Callback::new(stop)>
+                                "Stop"
+                            </Button>
+                        })}
+                    </div>
+                    {(!failures.is_empty()).then(|| view! {
+                        <h3 class="storage-subhead">"Failed"</h3>
+                        <p class="muted">
+                            "These files are unchanged. A new start tries them again."
+                        </p>
+                        <ul class="audio-failures">
+                            {failures.into_iter().map(|f| view! {
+                                <li>
+                                    <strong>{f.title.unwrap_or_else(|| "An item that is gone".into())}</strong>
+                                    ": "{f.message}
+                                </li>
+                            }).collect_view()}
+                        </ul>
+                    })}
+                }
+            })}
+        </section>
+    }
+}
+
+/// "Add a playable sound track" for one film or one show (SKADI-T-0836), on
+/// its Manage tab. Nothing for a role that may not start the pass.
+#[component]
+pub fn AddAudioTrackButton(kind: &'static str, parent: String) -> impl IntoView {
+    let role = use_context::<crate::subnav::RoleCtx>().and_then(|r| r.0.get_untracked());
+    let allowed = crate::surface::may_send(
+        role.as_deref(),
+        "POST",
+        &format!("{}/library/audio-tracks/run", api::API_BASE),
+    );
+    let busy = RwSignal::new(false);
+    let msg = RwSignal::new(String::new());
+    allowed.then(|| {
+        let on_click = move |()| {
+            let parent = parent.clone();
+            busy.set(true);
+            spawn_local(async move {
+                let said = match api::playable_audio_run(Some(kind), Some(&parent)).await {
+                    Ok(run) => audio_run_note(run),
+                    Err(e) => e.0,
+                };
+                let _ = msg.try_set(said);
+                let _ = busy.try_set(false);
+            });
+        };
+        view! {
+            <Button variant="default" size="xs" loading=busy
+                title="Adds an AC3 copy of a DTS or TrueHD main track, so phones and TVs play the film and not a commentary"
+                on_click=Callback::new(on_click)>
+                "Add a playable sound track"
+            </Button>
+            <span class="muted audio-track-said">{move || msg.get()}</span>
+        }
+    })
 }
 
 /// The library check (SKADI-T-0794): its last runs, the rows it set to

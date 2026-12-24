@@ -173,6 +173,27 @@ async fn main() {
         .expect("build audiobooks module"),
     );
 
+    // The playable sound track (SKADI-T-0836): the domains register for the
+    // admin's pass as their workers do in the daemon. No worker runs here, so
+    // a file that a spec queues stays queued.
+    {
+        use skadi_api::audio_track::{AudioTrackJobRunner, AudioTrackSource, AudioTrackWorker};
+        let sources: [Arc<dyn AudioTrackSource>; 2] = [
+            Arc::new(skadi_movies::audio_track::MovieAudioTrackSource::new(
+                store.clone(),
+            )),
+            Arc::new(skadi_tv::audio_track::EpisodeAudioTrackSource::new(
+                store.clone(),
+            )),
+        ];
+        for source in sources {
+            let _ = AudioTrackWorker::new(
+                AudioTrackJobRunner::new(store.clone(), source),
+                skadi_api::audio_track::DEFAULT_INTERVAL,
+            );
+        }
+    }
+
     // Install mock services into the process-global. No supervisor here — it
     // would clobber these with the module's empty-provider services.
     let repo_arc: Arc<dyn MoviesRepo> = Arc::new(store.clone());
@@ -427,6 +448,7 @@ mod seed {
             .route("/e2e/orphans", post(seed_orphans))
             .route("/e2e/catalog", axum::routing::get(catalog_ids))
             .route("/e2e/owned", post(seed_owned))
+            .route("/e2e/sound-tracks", post(seed_sound_tracks))
             .with_state(store)
     }
 
@@ -441,6 +463,62 @@ mod seed {
             "series": catalog::SHOWS.iter().map(|s| s.tvdb).collect::<Vec<_>>(),
             "books": catalog::BOOKS.iter().map(|b| b.asin).collect::<Vec<_>>(),
         }))
+    }
+
+    /// One film edition whose record gets a file and its main sound track.
+    #[derive(serde::Deserialize)]
+    struct SoundTrackRow {
+        /// An edition id.
+        acquirable_ref: String,
+        /// The codec of the main sound track (`dts`, `ac3`). `null` takes the
+        /// file and its media info off the record again.
+        codec: Option<String>,
+        #[serde(default)]
+        size_bytes: u64,
+    }
+
+    /// `POST /e2e/sound-tracks`: give each edition a file on record (an MKV
+    /// under `/e2e-library`) with this main sound track and size, or take it
+    /// off (SKADI-T-0836). No file is written: the admin's pass counts and
+    /// queues from the record, and no worker runs here.
+    async fn seed_sound_tracks(
+        State(store): State<Store>,
+        Json(rows): Json<Vec<SoundTrackRow>>,
+    ) -> Json<usize> {
+        use skadi_importer::AcquirableRef;
+        use skadi_movies::repo::MoviesRepo;
+        let mut done = 0;
+        for r in rows {
+            let aref = AcquirableRef(r.acquirable_ref);
+            let mut edition = store
+                .get_edition_by_ref(&aref)
+                .await
+                .expect("read edition")
+                .unwrap_or_else(|| panic!("no edition {}", aref.0));
+            match r.codec {
+                Some(codec) => {
+                    edition.file = Some(skadi_core::FileRef {
+                        path: format!("/e2e-library/{}/film.mkv", aref.0).into(),
+                    });
+                    edition.media_info = Some(skadi_core::MediaInfo {
+                        audio: Some(skadi_core::AudioInfo {
+                            codec: Some(codec),
+                            channels: Some(6),
+                            ..Default::default()
+                        }),
+                        size_bytes: Some(r.size_bytes),
+                        ..Default::default()
+                    });
+                }
+                None => {
+                    edition.file = None;
+                    edition.media_info = None;
+                }
+            }
+            store.upsert_edition(&edition).await.expect("write edition");
+            done += 1;
+        }
+        Json(done)
     }
 
     /// One item to mark as on disk.

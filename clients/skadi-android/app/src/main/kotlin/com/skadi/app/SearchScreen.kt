@@ -356,6 +356,9 @@ private fun kindWord(kind: String): String = when (kind) {
 @Composable
 private fun SearchRow(e: SearchEntry, art: Any?, onClick: () -> Unit) {
     val shape = RoundedCornerShape(4.dp)
+    // A title of the library opens its page: the art moves there. A
+    // download plays, and has no page.
+    val shared = if (e.play == null) artKey(e.kind, e.id) else null
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -368,10 +371,10 @@ private fun SearchRow(e: SearchEntry, art: Any?, onClick: () -> Unit) {
                 model = art,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.width(40.dp).height(60.dp).clip(shape),
+                modifier = Modifier.sharedArt(shared).width(40.dp).height(60.dp).clip(shape),
             )
         } else {
-            ArtPlaceholder(Modifier.width(40.dp).height(60.dp), shape, poster = false)
+            ArtPlaceholder(Modifier.sharedArt(shared).width(40.dp).height(60.dp), shape, poster = false)
         }
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {

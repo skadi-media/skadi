@@ -52,6 +52,9 @@ data class NavState(
     /** Every opened screen, of every tab. */
     val entries: List<NavEntry> get() = stacks.values.flatten()
 
+    /** The screen on the display. */
+    val shown: Shown get() = Shown(tab, top, generation(tab))
+
     /** Open a screen on top of the current one. The screen that is already
      *  on top is not opened a second time (a double tap). */
     fun open(dest: String, vararg args: String): NavState {
@@ -106,5 +109,42 @@ data class NavState(
             }
             NavState(saved[0], stacks, generations, saved[1].toInt())
         }.getOrElse { start(fallback) }
+    }
+}
+
+/**
+ * The screen on the display (SKADI-T-0827): the top entry of the tab's
+ * stack, or with no entry the tab's first screen at its generation.
+ */
+data class Shown(val tab: String, val entry: NavEntry?, val generation: Int)
+
+/** How the display goes from one screen to the next one. */
+enum class NavChange {
+    /** The same screen. */
+    None,
+
+    /** A different tab, or the tab's first screen started again. */
+    Tab,
+
+    /** A screen opened on top of the one shown. */
+    Push,
+
+    /** The top screen closed. */
+    Pop,
+}
+
+/**
+ * The change from [from] to [to]. Entry ids grow as screens open, so a
+ * higher id on the same tab is a screen that opened later.
+ */
+fun navChange(from: Shown, to: Shown): NavChange {
+    if (from == to) return NavChange.None
+    if (from.tab != to.tab) return NavChange.Tab
+    val a = from.entry
+    val b = to.entry
+    return when {
+        a == null && b == null -> NavChange.Tab
+        b != null && (a == null || b.id > a.id) -> NavChange.Push
+        else -> NavChange.Pop
     }
 }

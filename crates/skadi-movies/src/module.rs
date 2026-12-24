@@ -261,7 +261,8 @@ impl MoviesModule {
             store: self.store.clone(),
             status: Arc::new(
                 MovieStatusSink::new(repo.clone(), Arc::new(self.store.clone()))
-                    .with_storage(Arc::new(self.store.clone())),
+                    .with_storage(Arc::new(self.store.clone()))
+                    .with_audio_track_jobs(Arc::new(self.store.clone())),
             ),
             indexers: providers.indexers.clone(),
             downloaders: providers.downloaders.clone(),
@@ -489,6 +490,17 @@ impl DomainModule for MoviesModule {
                 self.store.clone(),
             ))],
             Arc::new(skadi_library_scan::DefaultProber),
+        )));
+        // The playable sound track (SKADI-T-0835): always spawned, idle unless
+        // `import.add_playable_audio` is on and a film waits in the queue.
+        workers.push(Box::new(skadi_api::audio_track::AudioTrackWorker::new(
+            skadi_api::audio_track::AudioTrackJobRunner::new(
+                self.store.clone(),
+                Arc::new(crate::audio_track::MovieAudioTrackSource::new(
+                    self.store.clone(),
+                )),
+            ),
+            skadi_api::audio_track::DEFAULT_INTERVAL,
         )));
         // Storage sweep (SKADI-T-0773): size, links and identity of every file
         // the domain holds, the files that are gone and the files with no record.

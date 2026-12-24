@@ -24,6 +24,9 @@ pub struct MovieStatusSink {
     /// Where an imported file's storage facts go (SKADI-T-0773). `None` = not
     /// recorded here; the storage sweep finds the file later.
     storage: Option<Arc<dyn LibraryFileRepo>>,
+    /// Where an imported file is queued for a playable sound track
+    /// (SKADI-T-0835). `None` = not queued here.
+    audio_jobs: Option<Arc<dyn skadi_store::AudioTrackJobRepo>>,
 }
 
 impl MovieStatusSink {
@@ -33,6 +36,7 @@ impl MovieStatusSink {
             repo,
             history,
             storage: None,
+            audio_jobs: None,
         }
     }
 
@@ -41,6 +45,14 @@ impl MovieStatusSink {
     #[must_use]
     pub fn with_storage(mut self, storage: Arc<dyn LibraryFileRepo>) -> Self {
         self.storage = Some(storage);
+        self
+    }
+
+    /// Queue each imported file whose probe shows a sound track a phone
+    /// cannot decode, for the job that adds a playable one (SKADI-T-0835).
+    #[must_use]
+    pub fn with_audio_track_jobs(mut self, jobs: Arc<dyn skadi_store::AudioTrackJobRepo>) -> Self {
+        self.audio_jobs = Some(jobs);
         self
     }
 
@@ -199,8 +211,17 @@ impl StatusSink for MovieStatusSink {
     ) -> Result<()> {
         let id = decode(acquirable)?;
         if let Some(mut edition) = self.repo.get_edition(id).await? {
-            edition.media_info = Some(media_info);
+            edition.media_info = Some(media_info.clone());
             self.repo.upsert_edition(&edition).await?;
+            if let Some(jobs) = &self.audio_jobs {
+                skadi_api::audio_track::queue_if_needed(
+                    jobs.as_ref(),
+                    skadi_core::MediaKind::Movie,
+                    &acquirable.0,
+                    &media_info,
+                )
+                .await;
+            }
         }
         Ok(())
     }
@@ -376,6 +397,55 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].path, path);
         assert_eq!(items[0].acquirable_ref, row.acquirable_ref);
+    }
+
+    /// An import whose probe shows DTS is queued for the playable sound
+    /// track; one that every phone plays is not (SKADI-T-0835).
+    #[tokio::test]
+    async fn an_import_with_a_dts_track_is_queued_for_a_playable_one() {
+        use skadi_store::{AudioTrackJobRepo, AudioTrackJobState};
+        let (_d, store) = fresh_store().await;
+        let edition = seed_movie_with_edition(&store).await;
+        let store_arc = Arc::new(store);
+        let sink = MovieStatusSink::new(store_arc.clone(), store_arc.clone())
+            .with_audio_track_jobs(store_arc.clone());
+        let info = |codec: &str| skadi_core::MediaInfo {
+            audio: Some(skadi_core::AudioInfo {
+                codec: Some(codec.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let aref = edition.acquirable_ref();
+
+        sink.set_media_info(&aref, info("ac3")).await.unwrap();
+        assert!(store_arc.audio_track_job(&aref.0).await.unwrap().is_none());
+
+        sink.set_media_info(&aref, info("dts")).await.unwrap();
+        let job = store_arc.audio_track_job(&aref.0).await.unwrap().unwrap();
+        assert_eq!(
+            (job.kind.as_str(), job.state),
+            ("movie", AudioTrackJobState::Queued)
+        );
+
+        // The source the worker uses finds that edition's file, or none.
+        use skadi_api::audio_track::AudioTrackSource as _;
+        let source = crate::audio_track::MovieAudioTrackSource::new((*store_arc).clone());
+        let located = source.locate(&aref.0).await.unwrap();
+        assert_eq!(located.map(|l| l.path), edition.file.map(|f| f.path));
+        source
+            .store_media_info(&aref.0, info("eac3"))
+            .await
+            .unwrap();
+        let row = store_arc.get_edition(edition.id).await.unwrap().unwrap();
+        assert_eq!(row.media_info, Some(info("eac3")));
+        assert!(
+            source
+                .locate("00000000-0000-0000-0000-000000000000")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

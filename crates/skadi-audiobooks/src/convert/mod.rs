@@ -35,7 +35,8 @@
 //! failed book is tried again after a day, at most three times; a skipped book
 //! (one the conversion cannot apply to) is not tried again.
 
-pub mod ffmpeg;
+/// The `ffmpeg` runner, shared with the video sound track job.
+pub use skadi_api::ffmpeg;
 pub mod plan;
 
 use std::path::{Path, PathBuf};

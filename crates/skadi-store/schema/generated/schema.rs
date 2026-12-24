@@ -340,3 +340,18 @@ diesel::table! {
         number -> Nullable<Integer>,
     }
 }
+
+diesel::table! {
+    use diesel::sql_types::{Integer, Nullable, Text};
+    use diesel_dualdb::sql_types::Timestamp;
+
+    audio_track_jobs (acquirable_ref) {
+        acquirable_ref -> Text,
+        kind -> Text,
+        state -> Text,
+        attempts -> Integer,
+        message -> Nullable<Text>,
+        queued_at -> Timestamp,
+        updated_at -> Timestamp,
+    }
+}

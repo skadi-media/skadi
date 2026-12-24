@@ -11,6 +11,7 @@
 use diesel_migrations::{EmbeddedMigrations, embed_migrations};
 
 pub mod acquirable;
+pub mod audio_track;
 pub mod episode;
 pub mod http;
 pub mod import;

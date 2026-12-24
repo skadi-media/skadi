@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- A film or an episode whose main sound track is DTS, TrueHD or MLP gets one more sound track after the import: an AC3 copy of the main track, at most 5.1, directly after it. Phones and many TVs cannot decode DTS and played the first track they could, often a commentary. The file is written again as a new file with every other stream copied, checked, and then put in the place of the old one; the main track and its default flag stay, and a failure keeps the old file. One file at a time. Settings: `import.add_playable_audio` (on by default) and `import.add_playable_audio_concurrency` (1). A running file shows in Activity as "adding audio", and the result is in the item's trace. Only MKV and MP4 files, and only new imports: files already in the library are not changed by this. This adds the table `audio_track_jobs` (a migration runs at start), and the image's ffmpeg gets the AC-3 encoder and the Matroska muxer (SKADI-T-0835, SKADI-A-0007).
+
 ## [0.3.0] - 2026-12-23
 
 ### Added

@@ -23,6 +23,9 @@ pub struct EpisodeStatusSink {
     /// Where an imported file's storage facts go (SKADI-T-0773). `None` = not
     /// recorded here; the storage sweep finds the file later.
     storage: Option<Arc<dyn LibraryFileRepo>>,
+    /// Where an imported file is queued for a playable sound track
+    /// (SKADI-T-0835). `None` = not queued here.
+    audio_jobs: Option<Arc<dyn skadi_store::AudioTrackJobRepo>>,
 }
 
 impl EpisodeStatusSink {
@@ -32,6 +35,7 @@ impl EpisodeStatusSink {
             repo,
             history,
             storage: None,
+            audio_jobs: None,
         }
     }
 
@@ -40,6 +44,14 @@ impl EpisodeStatusSink {
     #[must_use]
     pub fn with_storage(mut self, storage: Arc<dyn LibraryFileRepo>) -> Self {
         self.storage = Some(storage);
+        self
+    }
+
+    /// Queue each imported file whose probe shows a sound track a phone
+    /// cannot decode, for the job that adds a playable one (SKADI-T-0835).
+    #[must_use]
+    pub fn with_audio_track_jobs(mut self, jobs: Arc<dyn skadi_store::AudioTrackJobRepo>) -> Self {
+        self.audio_jobs = Some(jobs);
         self
     }
 
@@ -219,8 +231,17 @@ impl StatusSink for EpisodeStatusSink {
             return Ok(());
         };
         if let Some(mut episode) = self.repo.get_episode(id).await? {
-            episode.media_info = Some(media_info);
+            episode.media_info = Some(media_info.clone());
             self.repo.upsert_episode(&episode).await?;
+            if let Some(jobs) = &self.audio_jobs {
+                skadi_api::audio_track::queue_if_needed(
+                    jobs.as_ref(),
+                    skadi_core::MediaKind::Series,
+                    &episode.acquirable_ref().0,
+                    &media_info,
+                )
+                .await;
+            }
         }
         Ok(())
     }

@@ -10,6 +10,7 @@
 pub mod access_log;
 pub mod appdist;
 pub mod assets;
+pub mod audio_track;
 pub mod auth;
 pub mod backup;
 pub mod blocklist;
@@ -24,6 +25,7 @@ pub mod domains;
 pub mod error;
 pub mod etag;
 pub mod events;
+pub mod ffmpeg;
 pub mod fs;
 pub mod health;
 pub mod health_checks;

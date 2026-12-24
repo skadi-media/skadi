@@ -53,6 +53,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import com.skadi.core.NavEntry
+import com.skadi.core.NavState
 import com.skadi.core.OfflineVideoStore
 import com.skadi.core.SkadiApi
 import com.skadi.core.VideoProgress
@@ -259,35 +261,18 @@ private fun Paired(baseUrl: String, token: String) {
     // and clipped the labels. It is a status row on Home instead — the place
     // that already answers "what is happening right now".
     val tabs = Tab.entries
-    var tab by rememberSaveable { mutableStateOf(Tab.Home) }
+    // Where the app is (SKADI-T-0825): the tab, and each tab's stack of
+    // opened screens. It was a pile of flags checked in a fixed order, and a
+    // title opened from New, Home or Wanted switched the tab, so Back went
+    // to that library's wall. Now a screen opens on top of the screen you
+    // are on. The players are not on the stack: see `playingVideo`.
+    var nav by rememberSaveable(stateSaver = NavSaver) { mutableStateOf(NavState.start(Tab.Home.name)) }
+    val tab = Tab.entries.firstOrNull { it.name == nav.tab } ?: Tab.Home
     var playingFid by rememberSaveable { mutableStateOf<String?>(null) }
-    var showStorage by rememberSaveable { mutableStateOf(false) }
-    // Add-media overlay (SKADI-T-0601), keyed by the kind the current tab implies.
-    var showAdd by rememberSaveable { mutableStateOf<String?>(null) }
-    var showWanted by rememberSaveable { mutableStateOf(false) }
-    var showDownloads by rememberSaveable { mutableStateOf(false) }
     var changingPassword by rememberSaveable { mutableStateOf(false) }
-    var showServer by rememberSaveable { mutableStateOf(false) }
-    // Settings (SKADI-T-0721): the gear on every tab's top bar, for every role.
-    var showSettings by rememberSaveable { mutableStateOf(false) }
-    val openSettings = { showSettings = true }
-    // A show another tab asked the TV tab to open (SKADI-T-0608).
-    var tvRequest by remember { mutableStateOf<Pair<String, Int>?>(null) }
-    val openSeries: (String, Int?) -> Unit = { sid, season ->
-        showWanted = false
-        tvRequest = sid to (season ?: 1)
-        tab = Tab.Tv
-    }
-    // A film or a book the New tab asked to open (SKADI-T-0746).
-    var movieRequest by remember { mutableStateOf<String?>(null) }
-    var bookRequest by remember { mutableStateOf<String?>(null) }
-    val openImport: (String, String, Int?) -> Unit = { kind, id, season ->
-        when (kind) {
-            "series" -> openSeries(id, season)
-            "audiobook" -> { bookRequest = id; tab = Tab.Audiobooks }
-            else -> { movieRequest = id; tab = Tab.Movies }
-        }
-    }
+    // A narrator tapped on a book that a different screen opened: the Books
+    // tab shows the search (SKADI-T-0604).
+    var booksQuery by remember { mutableStateOf<String?>(null) }
     // This week's new imports for the badge: polled while the app is open,
     // and set again by the New tab each time it loads.
     var newCount by remember { mutableStateOf(0) }
@@ -305,6 +290,32 @@ private fun Paired(baseUrl: String, token: String) {
     // and every tab's state with it — back from the player landed on the show
     // list instead of the episode you came from (SKADI-T-0586).
     val tabState = rememberSaveableStateHolder()
+    // Every change of place goes through here: a screen that left the stack
+    // loses its kept state, and a tab that was asked to start again loses
+    // the state of its first screen.
+    val go: (NavState) -> Unit = { next ->
+        val kept = next.entries.map { it.id }.toSet()
+        nav.entries.filter { it.id !in kept }.forEach { tabState.removeState(entryKey(it)) }
+        tabs.forEach { t ->
+            val was = nav.generation(t.name)
+            if (next.generation(t.name) != was) tabState.removeState(rootKey(t.name, was))
+        }
+        nav = next
+    }
+    val back: () -> Unit = { nav.back()?.let(go) }
+    val openSettings = { go(nav.open("settings")) }
+    val openSeries: (String, Int?) -> Unit = { sid, season ->
+        go(nav.open("series", sid, (season ?: 1).toString()))
+    }
+    // A film, a show or a book from New (SKADI-T-0746).
+    val openImport: (String, String, Int?) -> Unit = { kind, id, season ->
+        when (kind) {
+            "series" -> openSeries(id, season)
+            "audiobook" -> go(nav.open("book", id))
+            else -> go(nav.open("movie", id))
+        }
+    }
+    val playVideo: (String, String, String) -> Unit = { url, title, key -> playingVideo = Triple(url, title, key) }
 
     // What follows the episode being watched, resolved from the series once
     // per video (SKADI-T-0585): the Next button in the player, and where the
@@ -354,52 +365,42 @@ private fun Paired(baseUrl: String, token: String) {
         PlayerScreen(fid = fid, onBack = { playingFid = null })
         return
     }
-    if (showSettings) {
-        BackHandler { showSettings = false }
-        SettingsScreen(onBack = { showSettings = false })
-        return
-    }
-    if (showStorage) {
-        BackHandler { showStorage = false }
-        StorageScreen(onBack = { showStorage = false })
-        return
-    }
-    if (showServer) {
-        BackHandler { showServer = false }
-        ServerScreen(baseUrl = baseUrl, token = token, onBack = { showServer = false })
-        return
-    }
-    if (showDownloads) {
-        BackHandler { showDownloads = false }
-        CompositionLocalProvider(LocalOpenSettings provides openSettings) {
-            DownloadsScreen(
-                baseUrl = baseUrl,
-                token = token,
-                onWanted = { showWanted = true },
-                onServer = { showServer = true },
-            )
-        }
-        return
-    }
+    // Back closes the top screen of the stack. It is declared before the
+    // screens: a screen's own BackHandler (an open episode, a collection)
+    // is composed later, so it runs first.
+    BackHandler(enabled = nav.top != null) { back() }
     if (changingPassword) {
         PasswordDialog(
             api = remember(baseUrl, token) { SkadiApi(baseUrl, token) },
             onDismiss = { changingPassword = false },
         )
     }
-    if (showWanted) {
-        BackHandler { showWanted = false }
-        WantedScreen(baseUrl = baseUrl, token = token, onBack = { showWanted = false }, onOpenSeries = openSeries)
-        return
-    }
-    showAdd?.let { kind ->
-        BackHandler { showAdd = null }
-        AddMediaScreen(
-            baseUrl = baseUrl,
-            token = token,
-            initial = AddKind.valueOf(kind),
-            onBack = { showAdd = null },
-        )
+    val top = nav.top
+    // The screens that take the whole display, with no tab bar. They open
+    // in the order you opened them, and Back closes them in that order.
+    if (top != null && top.dest in FULL_SCREEN) {
+        tabState.SaveableStateProvider(entryKey(top)) {
+            when (top.dest) {
+                "settings" -> SettingsScreen(onBack = back)
+                "storage" -> StorageScreen(onBack = back)
+                "server" -> ServerScreen(baseUrl = baseUrl, token = token, onBack = back)
+                "downloads" -> CompositionLocalProvider(LocalOpenSettings provides openSettings) {
+                    DownloadsScreen(
+                        baseUrl = baseUrl,
+                        token = token,
+                        onWanted = { go(nav.open("wanted")) },
+                        onServer = { go(nav.open("server")) },
+                    )
+                }
+                "wanted" -> WantedScreen(baseUrl = baseUrl, token = token, onBack = back, onOpenSeries = openSeries)
+                "add" -> AddMediaScreen(
+                    baseUrl = baseUrl,
+                    token = token,
+                    initial = runCatching { AddKind.valueOf(top.arg(0).orEmpty()) }.getOrDefault(AddKind.Movies),
+                    onBack = back,
+                )
+            }
+        }
         return
     }
 
@@ -419,7 +420,8 @@ private fun Paired(baseUrl: String, token: String) {
                         val selected = t == tab
                         NavigationBarItem(
                             selected = selected,
-                            onClick = { tab = t },
+                            // The selected tab again: back to its first screen.
+                            onClick = { go(nav.select(t.name)) },
                             icon = {
                                 val badge = if (t == Tab.New) com.skadi.core.newImportsBadge(newCount) else null
                                 if (badge != null) {
@@ -448,11 +450,12 @@ private fun Paired(baseUrl: String, token: String) {
                     if (canAdd) NavigationBarItem(
                         selected = false,
                         onClick = {
-                            showAdd = when (tab) {
+                            val kind = when (tab) {
                                 Tab.Audiobooks -> AddKind.Audiobooks
                                 Tab.Tv -> AddKind.Tv
                                 else -> AddKind.Movies
-                            }.name
+                            }
+                            go(nav.open("add", kind.name))
                         },
                         icon = { Icon(Icons.Filled.Add, contentDescription = "Add media") },
                         label = { Text("Add", maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelSmall, fontSize = 10.sp) },
@@ -467,53 +470,96 @@ private fun Paired(baseUrl: String, token: String) {
     ) { inset ->
         Box(modifier = Modifier.fillMaxSize().padding(inset)) {
             CompositionLocalProvider(LocalOpenSettings provides openSettings) {
-                tabState.SaveableStateProvider(tab.name) {
-                    when (tab) {
-                        Tab.Home -> HomeScreen(
+                // Each screen keeps its own state (query, season, scroll
+                // position) under its own key, so a tab is as you left it
+                // and a screen below the top one is as you left it.
+                val key = top?.let { entryKey(it) } ?: rootKey(tab.name, nav.generation(tab.name))
+                tabState.SaveableStateProvider(key) {
+                    when (top?.dest) {
+                        // A title opened from a different screen: its page,
+                        // on top of that screen.
+                        "movie" -> MoviesScreen(
                             baseUrl = baseUrl,
                             token = token,
-                            isAdmin = admin,
-                            onOpenDownloads = { showDownloads = true },
-                            onManageStorage = { showStorage = true },
-                            onChangePassword = { changingPassword = true },
-                            onSignOut = unpair,
-                            onPlayVideo = { url, title, key -> playingVideo = Triple(url, title, key) },
-                            onPlayBook = { playingFid = it },
-                            onOpenSeries = { sid, season -> openSeries(sid, season) },
+                            onPlay = playVideo,
+                            pinned = top.arg(0).orEmpty(),
+                            onClose = back,
                         )
-                        Tab.New -> NewScreen(
-                            baseUrl = baseUrl,
-                            token = token,
-                            onOpen = openImport,
-                            onCount = { newCount = it },
+                        "series" -> SeriesDetailScreen(
+                            api = api,
+                            seriesId = top.arg(0).orEmpty(),
+                            initialSeason = top.arg(1)?.toIntOrNull(),
+                            onPlay = playVideo,
+                            onBack = back,
                         )
-                        Tab.Audiobooks -> LibraryScreen(
+                        "book" -> LibraryScreen(
                             baseUrl = baseUrl,
                             token = token,
                             onPlay = { playingFid = it },
-                            request = bookRequest,
-                            onRequestConsumed = { bookRequest = null },
+                            pinned = top.arg(0).orEmpty(),
+                            onClose = back,
+                            onNarrator = { name ->
+                                booksQuery = name
+                                // The first screen of Books, whatever was open there.
+                                val books = Tab.Audiobooks.name
+                                val there = if (nav.tab == books) nav else nav.select(books)
+                                go(if (there.top != null || nav.tab == books) there.select(books) else there)
+                            },
                         )
-                        Tab.Movies -> MoviesScreen(
-                            baseUrl = baseUrl,
-                            token = token,
-                            onPlay = { url, title, key -> playingVideo = Triple(url, title, key) },
-                            request = movieRequest,
-                            onRequestConsumed = { movieRequest = null },
-                        )
-                        Tab.Tv -> TvScreen(
-                            baseUrl = baseUrl,
-                            token = token,
-                            onPlay = { url, title, key -> playingVideo = Triple(url, title, key) },
-                            request = tvRequest,
-                            onRequestConsumed = { tvRequest = null },
-                        )
+                        else -> when (tab) {
+                            Tab.Home -> HomeScreen(
+                                baseUrl = baseUrl,
+                                token = token,
+                                isAdmin = admin,
+                                onOpenDownloads = { go(nav.open("downloads")) },
+                                onManageStorage = { go(nav.open("storage")) },
+                                onChangePassword = { changingPassword = true },
+                                onSignOut = unpair,
+                                onPlayVideo = playVideo,
+                                onPlayBook = { playingFid = it },
+                                onOpenSeries = { sid, season -> openSeries(sid, season) },
+                            )
+                            Tab.New -> NewScreen(
+                                baseUrl = baseUrl,
+                                token = token,
+                                onOpen = openImport,
+                                onCount = { newCount = it },
+                            )
+                            Tab.Audiobooks -> LibraryScreen(
+                                baseUrl = baseUrl,
+                                token = token,
+                                onPlay = { playingFid = it },
+                                queryRequest = booksQuery,
+                                onQueryConsumed = { booksQuery = null },
+                            )
+                            Tab.Movies -> MoviesScreen(baseUrl = baseUrl, token = token, onPlay = playVideo)
+                            Tab.Tv -> TvScreen(baseUrl = baseUrl, token = token, onPlay = playVideo)
+                        }
                     }
                 }
             }
         }
     }
 }
+
+/** The screens of the stack that take the whole display, with no tab bar. */
+private val FULL_SCREEN = setOf("settings", "storage", "server", "downloads", "wanted", "add")
+
+/** The key of a stack entry's kept state. */
+private fun entryKey(e: NavEntry) = "entry:${e.id}"
+
+/** The key of the kept state of a tab's first screen. */
+private fun rootKey(tab: String, generation: Int) = "tab:$tab:$generation"
+
+/** [NavState] through rotation and process death. A saved tab that this
+ *  build does not have starts at Home. */
+private val NavSaver = androidx.compose.runtime.saveable.Saver<NavState, ArrayList<String>>(
+    save = { it.encode() },
+    restore = { saved ->
+        NavState.decode(saved, Tab.Home.name).takeIf { s -> Tab.entries.any { it.name == s.tab } }
+            ?: NavState.start(Tab.Home.name)
+    },
+)
 
 /** The episode after the one being watched: what to play, and how Home should record it. */
 private class NextUp(val target: Triple<String, String, String>, val label: String, val record: WatchRecord)

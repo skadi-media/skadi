@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Android: Back returns to the screen you came from (SKADI-T-0825). A film, a show or a book opened from New, Home or Wanted opens on top of that screen, and Back returns to it at the same scroll position; before, the app went to that library's tab and Back went to its wall. Each tab keeps what you opened on it. A tap on the selected tab returns to its first screen. Settings, Storage, Server, Downloads and Wanted open in the order you opened them and close in that order. Back from a player returns to the screen that started it, as before. The place survives rotation and a restart of the app by the system (SKADI-A-0008).
+
 ### Added
 - Android: video progress is the member's, on every device (SKADI-T-0817). The app reports where you are to the server while a film or an episode plays, when the player closes and at the end. Home shows the films and episodes you started on the web, and they resume at the saved place. The phone keeps a copy, so Home and resume work with no connection; a play made offline is sent when the phone reaches the server again, and the later play wins. "Remove from Home" on the phone removes the item on the web as well. The first sync sends the progress the phone held from before, each item with its own play time. Sign-out deletes the video progress from the phone, so the next member sees their own.
 

@@ -88,10 +88,17 @@ fun LibraryScreen(
     baseUrl: String,
     token: String,
     onPlay: (String) -> Unit,
-    /** A book to open, asked for by another tab (the New tab, SKADI-T-0746);
-     *  consumed once via [onRequestConsumed]. */
-    request: String? = null,
-    onRequestConsumed: () -> Unit = {},
+    /** Show the page of this one book and nothing else: the book was opened
+     *  from a different screen (New, Search), and is on that screen's stack
+     *  (SKADI-T-0825). Back from the page calls [onClose]. */
+    pinned: String? = null,
+    onClose: () -> Unit = {},
+    /** With [pinned]: a tap on a narrator. The app goes to the Books tab and
+     *  gives the name back as [queryRequest]. */
+    onNarrator: ((String) -> Unit)? = null,
+    /** A search to show on the wall; consumed once via [onQueryConsumed]. */
+    queryRequest: String? = null,
+    onQueryConsumed: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val api = remember(baseUrl, token) { SkadiApi(baseUrl, token) }
@@ -116,10 +123,8 @@ fun LibraryScreen(
     val sheetScope = rememberCoroutineScope()
     var refreshing by remember { mutableStateOf(false) }
     // A tapped book opens its page; Listen / Download live there (SKADI-T-0586).
-    var openBook by rememberSaveable { mutableStateOf<String?>(null) }
-    LaunchedEffect(request) {
-        request?.let { openBook = it; onRequestConsumed() }
-    }
+    var openBook by rememberSaveable { mutableStateOf<String?>(pinned) }
+    val closeBook = { if (pinned != null) onClose() else openBook = null }
     // Explore (SKADI-T-0604): an author's or a series' whole body of work.
     var openAuthor by rememberSaveable { mutableStateOf<String?>(null) }
     var openSeries by rememberSaveable { mutableStateOf<String?>(null) }
@@ -145,6 +150,12 @@ fun LibraryScreen(
     var mode by rememberSaveable { mutableStateOf("all") } // all | downloaded | series | authors
     LaunchedEffect(online) { if (!online) mode = "downloaded" }
     var query by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(queryRequest) {
+        queryRequest?.let {
+            openBook = null; openAuthor = null; openSeries = null; mode = "all"; query = it
+            onQueryConsumed()
+        }
+    }
     val expanded = remember { mutableStateListOf<String>() }
 
     // Long-press management sheet. The controller actions on it — watch
@@ -208,7 +219,7 @@ fun LibraryScreen(
         val b = allBooks.firstOrNull { it.id == id }
         val fid = b?.importedFileId
         if (b != null) {
-            androidx.activity.compose.BackHandler { openBook = null }
+            androidx.activity.compose.BackHandler { closeBook() }
             BookDetailScreen(
                 book = b,
                 api = api,
@@ -216,11 +227,20 @@ fun LibraryScreen(
                 downloading = fid?.let { downloading[it] },
                 onPlay = { onPlay(it) },
                 onDownload = { DownloadCenter.start(context, b, it) },
-                onBack = { openBook = null },
-                onNarrator = { n -> openBook = null; openAuthor = null; openSeries = null; mode = "all"; query = n },
+                onBack = closeBook,
+                onNarrator = { n ->
+                    if (pinned != null) onNarrator?.invoke(n)
+                    else { openBook = null; openAuthor = null; openSeries = null; mode = "all"; query = n }
+                },
             )
             return
         }
+    }
+    if (pinned != null) {
+        // The page of one book, and the list is not here yet or the book
+        // left the library. Never the wall.
+        if (loading) Loading() else EmptyState("This book is not in the library now.")
+        return
     }
     openAuthor?.let { name ->
         androidx.activity.compose.BackHandler { openAuthor = null }

@@ -19,6 +19,7 @@
 //! two fields stay `None`, which already means "not saying" everywhere in the
 //! codebase. A host without it is less complete, not broken.
 
+use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -319,34 +320,63 @@ pub fn chapters(path: &Path) -> Vec<crate::markers::VideoChapter> {
     if !available() {
         return Vec::new();
     }
-    let Ok(mut child) = Command::new("ffprobe")
-        .args(["-v", "quiet", "-print_format", "json", "-show_chapters"])
-        .arg(path)
+    let mut cmd = Command::new("ffprobe");
+    cmd.args(["-v", "quiet", "-print_format", "json", "-show_chapters"])
+        .arg(path);
+    match run_bounded(&mut cmd, PROBE_TIMEOUT) {
+        Ok(json) => crate::markers::parse_ffprobe_chapters(&json),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Why a bounded run gave no output.
+#[derive(Debug, PartialEq, Eq)]
+enum RunError {
+    /// Still running at the deadline, and killed.
+    TimedOut,
+    /// Did not start, exited with an error, or its output could not be read.
+    Failed,
+}
+
+/// Run `cmd` for at most `timeout` and return what it wrote to stdout.
+///
+/// A thread reads stdout while the child runs. A pipe holds 64 KiB at most, and
+/// a child that fills it blocks until someone reads: waiting for the exit first
+/// hung every probe of a file with many tracks (SKADI-T-0839). The wait polls
+/// because the read has no time limit of its own: a file on a stalled NFS mount
+/// would block the whole grading pass.
+fn run_bounded(cmd: &mut Command, timeout: Duration) -> Result<String, RunError> {
+    let mut child = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-    else {
-        return Vec::new();
-    };
-    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
-    loop {
+        .map_err(|_| RunError::Failed)?;
+    let mut stdout = child.stdout.take().ok_or(RunError::Failed)?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout.read_to_end(&mut buf).map(|_| buf)
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(25));
             }
-            _ => {
+            Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Vec::new();
+                return Err(RunError::TimedOut);
             }
+            Err(_) => return Err(RunError::Failed),
         }
+    };
+    if !status.success() {
+        return Err(RunError::Failed);
     }
-    match child.wait_with_output() {
-        Ok(out) if out.status.success() => {
-            crate::markers::parse_ffprobe_chapters(&String::from_utf8_lossy(&out.stdout))
-        }
-        _ => Vec::new(),
+    match reader.join() {
+        Ok(Ok(out)) => Ok(String::from_utf8_lossy(&out).into_owned()),
+        _ => Err(RunError::Failed),
     }
 }
 
@@ -356,44 +386,24 @@ pub fn probe(path: &Path) -> Option<Supplement> {
     if !available() {
         return None;
     }
-    let mut child = Command::new("ffprobe")
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_streams",
-            "-show_format",
-        ])
-        .arg(path)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-
-    // Poll rather than `wait_with_output`, which has no timeout: a file on a
-    // stalled NFS mount would block the whole grading pass.
-    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                tracing::warn!(?path, "ffprobe timed out; leaving its fields unknown");
-                return None;
-            }
-            Err(_) => return None,
+    let mut cmd = Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_streams",
+        "-show_format",
+    ])
+    .arg(path);
+    let text = match run_bounded(&mut cmd, PROBE_TIMEOUT) {
+        Ok(text) => text,
+        Err(RunError::TimedOut) => {
+            tracing::warn!(?path, "ffprobe timed out; leaving its fields unknown");
+            return None;
         }
-    }
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+        Err(RunError::Failed) => return None,
+    };
     let s = parse(&text);
     (!s.is_empty()).then_some(s)
 }
@@ -401,6 +411,36 @@ pub fn probe(path: &Path) -> Option<Supplement> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn output_larger_than_a_pipe_does_not_hang_the_run() {
+        // 1 MiB: far more than a pipe holds, so the child cannot exit until
+        // something reads it (SKADI-T-0839).
+        let mut cmd = Command::new("head");
+        cmd.args(["-c", "1048576", "/dev/zero"]);
+        let out = run_bounded(&mut cmd, Duration::from_secs(10));
+        assert_eq!(out.map(|s| s.len()), Ok(1_048_576));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_past_its_time_limit_is_killed() {
+        let started = std::time::Instant::now();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let out = run_bounded(&mut cmd, Duration::from_millis(200));
+        assert_eq!(out, Err(RunError::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_exits_with_an_error_gives_no_output() {
+        let mut cmd = Command::new("false");
+        let out = run_bounded(&mut cmd, Duration::from_secs(10));
+        assert_eq!(out, Err(RunError::Failed));
+    }
 
     #[test]
     fn the_audio_streams_own_bitrate_wins_over_the_container() {

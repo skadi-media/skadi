@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-29
+
 ### Fixed
 - A file with a lot of track data (many audio or subtitle tracks) no longer hangs its `ffprobe` check until the 75 s limit. The server waited for `ffprobe` to exit before it read the output, and `ffprobe` waited for a reader. A season pack of such files ran past the import's time limit and was tried again without end (SKADI-T-0839).
 

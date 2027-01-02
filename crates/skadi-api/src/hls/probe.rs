@@ -8,6 +8,10 @@
 //! reads the first video packet there: a seek lands on the keyframe at or
 //! before the mark, so the answers are keyframes about a segment apart. Each
 //! seek reads one block, not the file.
+//!
+//! That is still some 500 seeks for an episode, 16 s on a network share. A
+//! Matroska file lists its keyframes in an index, which [`mkv_index`] reads in
+//! a few reads; the seeks are for a file without a usable one (SKADI-T-0840).
 
 use std::path::Path;
 use std::process::Stdio;
@@ -15,15 +19,22 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use super::mkv_index;
+
 /// The length a segment aims for, in seconds. Real segments start on the
 /// keyframe at or before each mark, so they vary around this.
 pub const SEGMENT_SECS: f64 = 6.0;
 
 /// How long one probe may take before it is abandoned (a stalled mount).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long reading a file's own index may take before the seeks take over.
+const INDEX_TIMEOUT: Duration = Duration::from_secs(20);
+/// An index with a longer stretch than this without a keyframe is not used:
+/// it may have entries missing.
+const INDEX_MAX_GAP: f64 = 2.0 * SEGMENT_SECS;
 
 /// One audio track of the file, in the file's order (`0:a:N` in ffmpeg).
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct AudioTrack {
     /// Lowercased codec name (`ac3`, `dts`, `truehd`, `aac`).
     pub codec: String,
@@ -45,7 +56,7 @@ pub fn default_audio(tracks: &[AudioTrack]) -> usize {
 }
 
 /// The file as the stream sees it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
 pub struct Probe {
     /// Length in seconds.
     pub duration: f64,
@@ -84,7 +95,35 @@ pub async fn probe(ffprobe: &Path, file: &Path) -> Result<Probe, String> {
     if !has_video {
         return Err("the file has no video stream".into());
     }
-    let marks = marks(duration);
+    let started = std::time::Instant::now();
+    let (source, cuts) = match index_cuts(ffprobe, file, duration).await {
+        Ok(cuts) => ("index", cuts),
+        Err(why) => {
+            tracing::debug!(file = %file.display(), why, "no usable keyframe index: seeking");
+            let found = keyframes_at(ffprobe, file, &marks(duration)).await?;
+            ("seeks", cut_points(&found, duration))
+        }
+    };
+    tracing::info!(
+        file = %file.display(),
+        source,
+        segments = cuts.len(),
+        ms = started.elapsed().as_millis(),
+        "stream keyframes"
+    );
+    Ok(Probe {
+        duration,
+        cuts,
+        audio,
+    })
+}
+
+/// The first keyframe `ffprobe` meets after a seek to each of `marks`.
+pub(super) async fn keyframes_at(
+    ffprobe: &Path,
+    file: &Path,
+    marks: &[f64],
+) -> Result<Vec<f64>, String> {
     let intervals = marks
         .iter()
         .map(|t| format!("{t:.3}%+#1"))
@@ -107,11 +146,63 @@ pub async fn probe(ffprobe: &Path, file: &Path) -> Result<Probe, String> {
         file,
     )
     .await?;
-    Ok(Probe {
-        duration,
-        cuts: cut_points(&keyframes(&packets), duration),
-        audio,
-    })
+    Ok(keyframes(&packets))
+}
+
+/// The cuts from the file's own index, the same ones the seeks would find,
+/// or why it cannot be used.
+pub(super) async fn index_cuts(
+    ffprobe: &Path,
+    file: &Path,
+    duration: f64,
+) -> Result<Vec<f64>, String> {
+    let path = file.to_path_buf();
+    let read = tokio::task::spawn_blocking(move || mkv_index::keyframes(&path));
+    let index = tokio::time::timeout(INDEX_TIMEOUT, read)
+        .await
+        .map_err(|_| "reading the index took too long".to_string())?
+        .map_err(|e| format!("reading the index failed: {e}"))??;
+    let cuts = cuts_from_index(&index, duration)?;
+    // The index is the word of whatever wrote the file. Ask ffprobe about the
+    // first, the middle and the last cut: a wrong one would start a segment
+    // where no player can. Just past the cut, so rounding cannot land the
+    // seek on the keyframe before.
+    let checks = [cuts[0], cuts[cuts.len() / 2], cuts[cuts.len() - 1]];
+    let marks: Vec<f64> = checks.iter().map(|t| t + 0.01).collect();
+    let found = keyframes_at(ffprobe, file, &marks).await?;
+    for c in checks {
+        if !found.iter().any(|k| (k - c).abs() < 0.01) {
+            return Err(format!(
+                "the index has a keyframe at {c:.3} s, the file not"
+            ));
+        }
+    }
+    Ok(cuts)
+}
+
+/// Of the keyframes an index lists (ascending), the one at or before each
+/// mark: where a seek to the mark would land.
+fn cuts_from_index(index: &[f64], duration: f64) -> Result<Vec<f64>, String> {
+    let (Some(&first), Some(&last)) = (index.first(), index.last()) else {
+        return Err("the index lists no keyframe".into());
+    };
+    if last > duration + 1.0 {
+        return Err(format!(
+            "the index runs to {last:.1} s, the file to {duration:.1} s"
+        ));
+    }
+    let gap = index
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .fold(first.max(duration - last), f64::max);
+    if gap > INDEX_MAX_GAP {
+        return Err(format!("the index has a gap of {gap:.1} s"));
+    }
+    let at_marks: Vec<f64> = marks(duration)
+        .into_iter()
+        .map(|m| index[index.partition_point(|t| *t <= m).max(1) - 1])
+        .collect();
+    Ok(cut_points(&at_marks, duration))
 }
 
 const STREAMS_ARGS: &[&str] = &[
@@ -232,7 +323,7 @@ fn parse_streams(json: &str) -> Result<(f64, Vec<AudioTrack>, bool), String> {
 }
 
 /// The times to seek to: 0, then every [`SEGMENT_SECS`] before the end.
-fn marks(duration: f64) -> Vec<f64> {
+pub(super) fn marks(duration: f64) -> Vec<f64> {
     let mut out = Vec::new();
     let mut t = 0.0;
     while t < duration {
@@ -257,7 +348,7 @@ fn keyframes(csv: &str) -> Vec<f64> {
 /// Segment starts from keyframe times: sorted, without repeats (two marks in
 /// one long GOP find the same keyframe), and before the end. A file with no
 /// keyframe found is one segment.
-fn cut_points(keyframes: &[f64], duration: f64) -> Vec<f64> {
+pub(super) fn cut_points(keyframes: &[f64], duration: f64) -> Vec<f64> {
     let mut v: Vec<f64> = keyframes
         .iter()
         .copied()
@@ -290,6 +381,28 @@ mod tests {
         assert_eq!(cut_points(&[], 40.0), vec![0.0]);
         // A keyframe at or past the end is not a segment.
         assert_eq!(cut_points(&[0.0, 40.0], 40.0), vec![0.0]);
+    }
+
+    #[test]
+    fn an_index_gives_the_keyframe_at_or_before_each_mark() {
+        let index = [0.005, 2.0, 5.9, 6.0, 8.0, 11.9, 17.0];
+        assert_eq!(
+            cuts_from_index(&index, 20.0).unwrap(),
+            vec![0.005, 6.0, 11.9, 17.0]
+        );
+    }
+
+    #[test]
+    fn a_doubtful_index_is_not_used() {
+        let gap = |i: &[f64], d| cuts_from_index(i, d).unwrap_err();
+        assert!(gap(&[], 20.0).contains("no keyframe"));
+        // In the middle, at the start and at the end.
+        assert!(gap(&[0.0, 12.5], 20.0).contains("gap"));
+        assert!(gap(&[12.5, 20.0], 24.0).contains("gap"));
+        assert!(gap(&[0.0, 6.0], 20.0).contains("gap"));
+        // An index of a longer film than this one.
+        assert!(gap(&[0.0, 10.0, 20.0, 30.0], 20.0).contains("runs to"));
+        assert!(cuts_from_index(&[0.0, 12.0], 24.0).is_ok());
     }
 
     #[test]

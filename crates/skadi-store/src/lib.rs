@@ -39,6 +39,7 @@ mod repo;
 mod schema;
 mod schema_version;
 mod settings;
+mod stream_probes;
 mod trace;
 mod worker_status;
 
@@ -72,6 +73,7 @@ pub use playback_progress::{PlaybackProgress, PlaybackProgressRepo};
 pub use repo::{DomainState, DomainStateRepo};
 pub use schema_version::{MIGRATIONS_TABLE, SchemaStatus};
 pub use settings::{SettingRecord, SettingsRepo};
+pub use stream_probes::{StreamProbeKey, StreamProbeRepo};
 pub use trace::{TraceEvent, TraceRepo};
 pub use worker_status::{WorkerStatus, WorkerStatusRepo};
 

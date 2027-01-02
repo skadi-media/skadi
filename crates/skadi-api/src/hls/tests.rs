@@ -277,6 +277,135 @@ async fn a_segment_is_made_on_demand_and_the_file_is_untouched() {
     ));
 }
 
+/// A stand-in `ffprobe` that logs its seeks, one line per run, and finds a
+/// keyframe every `gop` seconds of a 30 s file.
+#[cfg(unix)]
+fn logging_ffprobe(dir: &Path, gop: usize) -> PathBuf {
+    let p = dir.join("logging-ffprobe");
+    let csv: String = (0..30)
+        .step_by(gop)
+        .map(|t| format!("{t}.000000,K_\\n"))
+        .collect();
+    script(
+        &p,
+        &format!(
+            r#"prev=""
+for a in "$@"; do
+  if [ "$prev" = "-read_intervals" ]; then echo "$a" >> '{log}'; fi
+  prev="$a"
+done
+case "$*" in
+*-read_intervals*) printf '{csv}' ;;
+*) printf '%s' '{{"streams":[{{"codec_type":"video"}},{{"codec_type":"audio","codec_name":"ac3","channels":6}}],"format":{{"duration":"30.0"}}}}' ;;
+esac"#,
+            log = dir.join("seeks.log").display()
+        ),
+    );
+    p
+}
+
+/// How many places each `ffprobe` run sought to.
+fn seeks(dir: &Path) -> Vec<usize> {
+    std::fs::read_to_string(dir.join("seeks.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.split(',').count())
+        .collect()
+}
+
+fn mkv_with_keyframes(dir: &Path, ms: &[u64]) -> PathBuf {
+    let f = dir.join("film.mkv");
+    let cues: Vec<(u64, u64)> = ms.iter().map(|t| (*t, 2)).collect();
+    std::fs::write(&f, mkv_index::tests::mkv(&cues)).unwrap();
+    f
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_mkv_index_replaces_the_seeks_but_for_three_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = mkv_with_keyframes(tmp.path(), &[0, 5000, 10_000, 15_000, 20_000, 25_000]);
+    let ffprobe = logging_ffprobe(tmp.path(), 5);
+    let svc = HlsService::new(settings(tmp.path(), Path::new("ffmpeg"), &ffprobe));
+    let p = svc.probe(&file).await.unwrap();
+    assert_eq!(p.cuts, vec![0.0, 5.0, 10.0, 15.0, 20.0]);
+    assert_eq!(seeks(tmp.path()), vec![3]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_wrong_or_missing_index_falls_back_to_the_seeks() {
+    // The index says every 5 s; ffprobe finds keyframes every 6 s.
+    let tmp = tempfile::tempdir().unwrap();
+    let file = mkv_with_keyframes(tmp.path(), &[0, 5000, 10_000, 15_000, 20_000, 25_000]);
+    let ffprobe = logging_ffprobe(tmp.path(), 6);
+    let svc = HlsService::new(settings(tmp.path(), Path::new("ffmpeg"), &ffprobe));
+    let p = svc.probe(&file).await.unwrap();
+    assert_eq!(p.cuts, vec![0.0, 6.0, 12.0, 18.0, 24.0]);
+    assert_eq!(seeks(tmp.path()), vec![3, 5], "the check, then every mark");
+
+    // A gap over 12 s, and a file that is no Matroska: no check is needed.
+    for make in [
+        (|d: &Path| mkv_with_keyframes(d, &[0, 6000, 24_000])) as fn(&Path) -> PathBuf,
+        media,
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = make(tmp.path());
+        let ffprobe = logging_ffprobe(tmp.path(), 6);
+        let svc = HlsService::new(settings(tmp.path(), Path::new("ffmpeg"), &ffprobe));
+        assert_eq!(svc.probe(&file).await.unwrap().cuts.len(), 5);
+        assert_eq!(seeks(tmp.path()), vec![5]);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_saved_probe_outlives_a_restart_until_the_file_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = media(tmp.path());
+    let ffprobe = logging_ffprobe(tmp.path(), 6);
+    let url = format!("sqlite://{}", tmp.path().join("t.db").display());
+    let store = skadi_store::Store::connect(&url).unwrap();
+    store.run_migrations().await.unwrap();
+    // A new service each time: nothing in memory.
+    let svc = || {
+        HlsService::new(settings(tmp.path(), Path::new("ffmpeg"), &ffprobe))
+            .with_saved_probes(Arc::new(store.clone()))
+    };
+    let first = svc().probe(&file).await.unwrap();
+    assert_eq!(seeks(tmp.path()).len(), 1);
+    assert_eq!(svc().probe(&file).await.unwrap(), first);
+    assert_eq!(seeks(tmp.path()).len(), 1, "from the database");
+
+    // Another size.
+    std::fs::write(&file, b"a longer cut of the film").unwrap();
+    svc().probe(&file).await.unwrap();
+    assert_eq!(seeks(tmp.path()).len(), 2);
+    // The same size, another time.
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(60))
+        .unwrap();
+    svc().probe(&file).await.unwrap();
+    assert_eq!(seeks(tmp.path()).len(), 3);
+}
+
+/// The store is a cache: with its table gone, a stream still starts.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_broken_store_does_not_stop_a_stream() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = media(tmp.path());
+    let ffprobe = logging_ffprobe(tmp.path(), 6);
+    let url = format!("sqlite://{}", tmp.path().join("empty.db").display());
+    let store = skadi_store::Store::connect(&url).unwrap();
+    let svc = HlsService::new(settings(tmp.path(), Path::new("ffmpeg"), &ffprobe))
+        .with_saved_probes(Arc::new(store));
+    assert_eq!(svc.probe(&file).await.unwrap().cuts.len(), 5);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_seek_starts_ffmpeg_at_the_segment_without_waiting_for_earlier_ones() {
@@ -627,6 +756,14 @@ async fn real_ffmpeg_turns_ac3_into_stereo_aac_and_copies_the_video() {
     let before = std::fs::read(&file).unwrap();
     let svc = HlsService::new(settings(tmp.path(), &ffmpeg, &ffprobe));
     let probe = svc.probe(&file).await.unwrap();
+    // ffmpeg wrote Cues: they were used, and give what the seeks give.
+    let d = probe.duration;
+    let index = probe::index_cuts(&ffprobe, &file, d).await.unwrap();
+    let sought = probe::keyframes_at(&ffprobe, &file, &probe::marks(d))
+        .await
+        .unwrap();
+    assert_eq!(index, probe::cut_points(&sought, d));
+    assert_eq!(probe.cuts, index);
     assert_eq!(probe.audio.len(), 1);
     assert_eq!(probe.audio[0].codec, "ac3");
     assert!(probe.segments() >= 4, "{probe:?}");

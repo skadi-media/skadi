@@ -1,0 +1,1 @@
+CREATE TABLE stream_probes (path TEXT PRIMARY KEY NOT NULL, size_bytes BIGINT NOT NULL, mtime_ms BIGINT NOT NULL, probe JSONB NOT NULL);

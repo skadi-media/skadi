@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Web: a film or an episode that needs the browser stream starts sooner (SKADI-T-0840). The server needs the places of the keyframes before it can start, and looked for them with about 500 seeks in an episode: 11 to 16 seconds on a network share. It now reads them from the index that an MKV file has. A file with no usable index, and an MP4, still takes the seeks. The result is saved in the database, so each file takes them one time, until the file changes.
+
 ## [0.3.2] - 2026-12-29
 
 ### Fixed

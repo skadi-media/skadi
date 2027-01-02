@@ -132,6 +132,13 @@ ffmpeg 6 and later read `-segment_times` as durations from the first video
 packet, earlier versions as timestamps; the daemon asks `ffmpeg -version` once
 and writes them the way it reads them.
 
+Before the first segment, the daemon finds the keyframes of the file. It reads
+them from the index of an MKV file, in about a second. For an MP4, or an MKV
+with no usable index, it seeks through the file, which can take 20 seconds on a
+network share. It saves the result in the database (`stream_probes`) until the
+file changes. The log line `stream keyframes` gives the source (`index` or
+`seeks`) and the time (SKADI-T-0840).
+
 Segments are made by ffmpeg on demand, from the asked segment on, so a seek
 does not wait for the segments before it. One ffmpeg runs per file and track
 for all its viewers (two when viewers are far apart). It stops when it is 10

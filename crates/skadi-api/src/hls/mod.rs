@@ -23,6 +23,7 @@
 //!   oldest segments go; under the floor no `ffmpeg` starts, and the answer
 //!   says why.
 
+mod mkv_index;
 pub mod probe;
 
 use std::collections::{HashMap, HashSet};
@@ -37,6 +38,7 @@ use axum::response::{IntoResponse, Response};
 use uuid::Uuid;
 
 pub use probe::{AudioTrack, Probe, SEGMENT_SECS};
+use skadi_store::{StreamProbeKey, StreamProbeRepo};
 
 use crate::error::ErrorBody;
 
@@ -319,6 +321,8 @@ pub struct HlsService {
     state: Arc<Mutex<State>>,
     /// Asked of the ffmpeg once, before its first run.
     cut_times: Arc<tokio::sync::OnceCell<CutTimes>>,
+    /// Where probes are kept over a restart; `None` keeps them in memory only.
+    saved: Option<Arc<dyn StreamProbeRepo>>,
 }
 
 /// Why a stream request failed.
@@ -348,6 +352,21 @@ impl IntoResponse for HlsError {
     }
 }
 
+/// The file as the store knows it; `None` (not saved) where the system gives
+/// no modification time.
+fn probe_key(file: &Path, meta: &std::fs::Metadata) -> Option<StreamProbeKey> {
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?;
+    Some(StreamProbeKey {
+        path: file.to_str()?.to_string(),
+        size_bytes: i64::try_from(meta.len()).ok()?,
+        mtime_ms: i64::try_from(mtime.as_millis()).ok()?,
+    })
+}
+
 /// The name of segment `n` in a stream folder.
 fn segment_name(n: usize) -> String {
     format!("{n:05}.ts")
@@ -372,7 +391,16 @@ impl HlsService {
             settings: Arc::new(settings),
             state: Arc::new(Mutex::new(State::default())),
             cut_times: Arc::new(tokio::sync::OnceCell::new()),
+            saved: None,
         }
+    }
+
+    /// Keep what a probe finds in `repo`, so a file is probed once and not
+    /// once per restart (SKADI-T-0840).
+    #[must_use]
+    pub fn with_saved_probes(mut self, repo: Arc<dyn StreamProbeRepo>) -> Self {
+        self.saved = Some(repo);
+        self
     }
 
     /// How this ffmpeg reads `-segment_times`, from its version.
@@ -417,7 +445,8 @@ impl HlsService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The probe of `file`, from memory when the file has not changed.
+    /// The probe of `file`: from memory or the store when the file has not
+    /// changed, else made now.
     async fn probe(&self, file: &Path) -> Result<Arc<Probe>, HlsError> {
         let meta = tokio::fs::metadata(file)
             .await
@@ -432,11 +461,17 @@ impl HlsService {
                 return Ok(c.probe.clone());
             }
         }
-        let probe = Arc::new(
-            probe::probe(&self.settings.ffprobe, file)
-                .await
-                .map_err(HlsError::Failed)?,
-        );
+        let key = probe_key(file, &meta);
+        let probe = match self.saved_probe(key.as_ref()).await {
+            Some(p) => Arc::new(p),
+            None => {
+                let p = probe::probe(&self.settings.ffprobe, file)
+                    .await
+                    .map_err(HlsError::Failed)?;
+                self.save_probe(key.as_ref(), &p).await;
+                Arc::new(p)
+            }
+        };
         let mut st = self.lock();
         if st.probes.len() >= PROBE_CACHE
             && let Some(oldest) = st
@@ -456,6 +491,37 @@ impl HlsService {
             },
         );
         Ok(probe)
+    }
+
+    /// The stored probe for `key`. The store is a cache: an error or a row
+    /// this version cannot read is a miss.
+    async fn saved_probe(&self, key: Option<&StreamProbeKey>) -> Option<Probe> {
+        let found = match self.saved.as_ref()?.stream_probe(key?).await {
+            Ok(v) => v?,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read a saved stream probe");
+                return None;
+            }
+        };
+        serde_json::from_value::<Probe>(found)
+            .ok()
+            .filter(|p| !p.cuts.is_empty())
+    }
+
+    async fn save_probe(&self, key: Option<&StreamProbeKey>, probe: &Probe) {
+        let (Some(repo), Some(key)) = (self.saved.as_ref(), key) else {
+            return;
+        };
+        let saved = match serde_json::to_value(probe) {
+            Ok(v) => repo
+                .save_stream_probe(key, &v)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(error) = saved {
+            tracing::warn!(error, "could not save a stream probe");
+        }
     }
 
     /// `GET …/stream.m3u8`: the playlist of `file` with audio track `audio`,

@@ -794,7 +794,8 @@ async fn run_daemon(logs: skadi_api::logbuf::LogBuffer) -> Result<()> {
     let hls = skadi_api::hls::HlsService::new(
         skadi_api::hls::HlsSettings::from_config(&config_view)
             .context("reading the playback.hls_* settings")?,
-    );
+    )
+    .with_saved_probes(Arc::new(store.clone()));
     let movies_http = MoviesHttp::new(module.store(), provider.clone(), module.runner())
         .with_posters(posters.clone())
         .with_hls(hls.clone());

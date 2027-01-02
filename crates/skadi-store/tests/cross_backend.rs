@@ -24,7 +24,7 @@ use skadi_store::{
     ConfigRepo, ConfigSource, DomainState, DomainStateRepo, DownloadJobRepo, DownloadJobStatus,
     ImportState, LibraryCheckChange, LibraryCheckOutcome, LibraryCheckRepo, LibraryCheckRun,
     LibraryFileRepo, LibraryFileStat, MediaQueue, NewDownloadJob, ProbeState, SetAsideOutcome,
-    SetAsidePolicy, StorageProbeRepo, Store,
+    SetAsidePolicy, StorageProbeRepo, Store, StreamProbeKey, StreamProbeRepo,
 };
 
 fn unique_sqlite_url() -> String {
@@ -839,6 +839,36 @@ async fn assert_library_check_contract(store: &Store, label: &str) {
 /// The download queue per media type (SKADI-T-0787): each queue is claimed on
 /// its own, in priority then age order, with a full queue, an empty queue and
 /// mixed rows, and a row with no type in the film queue.
+/// A saved stream probe (SKADI-T-0840): the JSON comes back with the same
+/// numbers, and only for the file as it was.
+async fn assert_stream_probe_contract(store: &Store, label: &str) {
+    let key = |size_bytes, mtime_ms| StreamProbeKey {
+        path: "/library/film.mkv".into(),
+        size_bytes,
+        mtime_ms,
+    };
+    let old = serde_json::json!({"duration": 3045.184, "cuts": [0.0, 4.005, 1801.258]});
+    let new = serde_json::json!({"duration": 10.5, "cuts": [0.042]});
+    let big = 5_000_000_000;
+    store.save_stream_probe(&key(big, 1), &old).await.unwrap();
+    assert_eq!(
+        store.stream_probe(&key(big, 1)).await.unwrap(),
+        Some(old),
+        "{label}"
+    );
+    store.save_stream_probe(&key(big, 2), &new).await.unwrap();
+    assert_eq!(
+        store.stream_probe(&key(big, 1)).await.unwrap(),
+        None,
+        "{label}"
+    );
+    assert_eq!(
+        store.stream_probe(&key(big, 2)).await.unwrap(),
+        Some(new),
+        "{label}"
+    );
+}
+
 async fn assert_download_queue_contract(store: &Store, label: &str) {
     let mut ids = std::collections::HashMap::new();
     for (name, category, priority) in [
@@ -1282,6 +1312,7 @@ async fn backends_behave_identically() {
         assert_library_files_contract(&store, label).await;
         assert_storage_probe_contract(&store, label).await;
         assert_library_check_contract(&store, label).await;
+        assert_stream_probe_contract(&store, label).await;
         assert_download_queue_contract(&store, label).await;
         assert_set_aside_contract(&store, label).await;
         assert_unimported_finished_contract(&store, label).await;

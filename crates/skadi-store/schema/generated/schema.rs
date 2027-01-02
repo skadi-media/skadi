@@ -356,3 +356,15 @@ diesel::table! {
         origin -> Text,
     }
 }
+
+diesel::table! {
+    use diesel::sql_types::{BigInt, Text};
+    use diesel_dualdb::sql_types::Json;
+
+    stream_probes (path) {
+        path -> Text,
+        size_bytes -> BigInt,
+        mtime_ms -> BigInt,
+        probe -> Json,
+    }
+}
